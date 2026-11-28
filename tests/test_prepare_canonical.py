@@ -12,6 +12,7 @@ import pytest
 
 from uk_address_matcher import (
     AddressMatcher,
+    ExactMatchStage,
     SplinkStage,
     prepare_canonical_folder,
 )
@@ -27,6 +28,7 @@ from uk_address_matcher.cleaning.pipelines import _clean_data_pre_term_frequenci
 from uk_address_matcher.logging import progress as progress_helpers
 from uk_address_matcher.logging.progress import _ProgressBar
 from uk_address_matcher.prepare_canonical import (
+    DISTRICT_ENDINGS_FILENAME,
     MAX_CHUNK_COUNT,
     _coerce_prepare_input_to_relation,
     _PreparedCanonical,
@@ -264,7 +266,8 @@ def test_prepared_local_keys_span_cleaning_and_output_chunks(con, tmp_path):
 @pytest.mark.parametrize("num_of_chunks", [1, 2, 10])
 def test_larger_road_batches_preserve_fallback_scope(con, num_of_chunks):
     source = con.sql("""
-        SELECT *, regexp_extract_all(clean_full_address, '[0-9]+') AS numeric_tokens
+        SELECT *, regexp_extract_all(clean_full_address, '[0-9]+') AS numeric_tokens,
+            string_split(clean_full_address, ' ') AS clean_full_address_tokens
         FROM (
             SELECT alias_id AS ukam_address_id,
                 CASE WHEN alias_id IN (1, 9) THEN 'shared-property'
@@ -298,7 +301,7 @@ def test_larger_road_batches_preserve_fallback_scope(con, num_of_chunks):
         == source.order("ukam_address_id").select("ukam_address_id").fetchall()
     )
 
-    roads, keys, _ = chunking_strategies._derive_postcode_features(
+    roads, keys, _, _ = chunking_strategies._derive_postcode_features(
         source,
         con,
         include_local_keys=True,
@@ -350,7 +353,8 @@ def test_postcode_features_use_cleaning_chunk_count(con, tmp_path, caplog, prepa
 def test_shared_road_batches_preserve_local_keys(con):
     source = con.sql("""
         SELECT *, 99 AS batch_id, ['KEPT', 'PAYLOAD'] AS extra_payload,
-            regexp_extract_all(clean_full_address, '[0-9]+') AS numeric_tokens
+            regexp_extract_all(clean_full_address, '[0-9]+') AS numeric_tokens,
+            string_split(clean_full_address, ' ') AS clean_full_address_tokens
         FROM (VALUES
             (1, 'A', 'MEADOW COTTAGE 2 TEST ROAD', 'ZZ1 1ZZ'),
             (2, 'A', 'MEADOW COTTAGE ALTERNATE 2 TEST ROAD', 'ZZ1 1ZZ'),
@@ -370,7 +374,7 @@ def test_shared_road_batches_preserve_local_keys(con):
     road_columns = ", ".join(expected_roads.columns)
     expected_road_rows = expected_roads.order(road_columns).fetchall()
     with _CanonicalIntermediates(con) as storage:
-        roads, keys, _ = chunking_strategies._derive_postcode_features(
+        roads, keys, _, _ = chunking_strategies._derive_postcode_features(
             source,
             con,
             include_local_keys=True,
@@ -397,7 +401,8 @@ def test_shared_road_batches_preserve_local_keys(con):
 def test_district_singletons_share_complete_postcode_batches(con):
     source = con.sql("""
         SELECT row_number() OVER () AS ukam_address_id, *,
-            []::VARCHAR[] AS numeric_tokens
+            []::VARCHAR[] AS numeric_tokens,
+            string_split(clean_full_address, ' ') AS clean_full_address_tokens
         FROM (VALUES
             ('1', 'UNIQUE LOCAL PHRASE', 'ZZ1 1ZZ'),
             ('1', 'UNIQUE LOCAL PHRASE', 'ZZ1 2ZZ'),
@@ -427,7 +432,7 @@ def test_district_singletons_share_complete_postcode_batches(con):
         SELECT 'UNTOUCHED GLOBAL PHRASE', ['base-trigram'], 'trigram'
     """)
     baseline_rows = con.table("singleton_global_index").fetchall()
-    roads, keys, updated_index = chunking_strategies._derive_postcode_features(
+    roads, keys, updated_index, _ = chunking_strategies._derive_postcode_features(
         source,
         con,
         include_local_keys=True,
@@ -478,6 +483,76 @@ def test_district_singletons_share_complete_postcode_batches(con):
         "missing": [],
     }
     assert con.table("singleton_global_index").fetchall() == baseline_rows
+
+
+@pytest.mark.parametrize("num_of_chunks", [1, 3])
+def test_district_endings_count_distinct_uprns_across_all_aliases(con, num_of_chunks):
+    source = con.sql("""
+        WITH aliases AS (
+            SELECT uprn, district || CASE WHEN uprn % 2 = 0 THEN ' 1ZZ'
+                    ELSE ' 2ZZ' END AS postcode,
+                CASE
+                    WHEN district = 'ZZ1' AND uprn <= 75 THEN '8 MIDDLE BRIDGE BRIDGE'
+                    WHEN district = 'ZZ2' AND uprn <= 76 THEN '8 MIDDLE PONTYCLUN CLUN'
+                    WHEN district = 'ZZ3' THEN '8 MIDDLE HAMLET'
+                    WHEN district = 'ZZ4' AND uprn <= 76 THEN '8 MIDDLE AB12 VALE'
+                    ELSE '8 MIDDLE X 7'
+                END AS clean_full_address
+            FROM (VALUES ('ZZ1', 100), ('ZZ2', 100), ('ZZ3', 99), ('ZZ4', 100))
+                districts(district, population)
+            CROSS JOIN LATERAL range(1, population + 1) properties(uprn)
+            UNION ALL
+            SELECT uprn, 'ZZ1 1ZZ', '8 MIDDLE BRIDGE BRIDGE' FROM range(1, 76) t(uprn)
+            UNION ALL
+            SELECT uprn, 'ZZ2 1ZZ', '9 MIDDLE CLUN GROVE' FROM range(1, 77) t(uprn)
+            UNION ALL
+            SELECT uprn, 'ZZ5 1ZZ EXTRA', '8 MIDDLE INVALID TOWN'
+            FROM range(1, 101) t(uprn)
+        )
+        SELECT uprn AS unique_id, postcode, clean_full_address,
+            string_split(clean_full_address, ' ') AS clean_full_address_tokens
+        FROM aliases
+    """)
+    _, _, _, district_endings = chunking_strategies._derive_postcode_features(
+        source,
+        con,
+        include_local_keys=False,
+        include_road_catalogue=False,
+        num_of_chunks=num_of_chunks,
+        show_progress="off",
+    )
+    assert district_endings.order("district").fetchall() == [
+        ("ZZ2", ["CLUN", "GROVE", "PONTYCLUN"]),
+        ("ZZ4", ["VALE"]),
+    ]
+
+
+@pytest.mark.parametrize("prepared", [False, True])
+def test_matcher_loads_district_endings_with_chunked_matching(con, tmp_path, prepared):
+    source = con.sql("""
+        SELECT uprn::VARCHAR AS unique_id,
+            uprn || ' SAMPLE PONTYCLUN CLUN' AS address_concat,
+            'CF72 1AA' AS postcode, uprn <= 75 AS eligible
+        FROM range(1, 101) properties(uprn)
+    """)
+    if prepared:
+        prepare_canonical_folder(source, tmp_path, con=con, show_progress="off")
+
+    matcher = AddressMatcher(
+        canonical_addresses=tmp_path if prepared else source,
+        # A match-time filter on a prepared bundle should not alter the profile.
+        canonical_address_filter="eligible" if prepared else None,
+        addresses_to_match=source.filter("unique_id::INT <= 12"),
+        con=con,
+        stages=[ExactMatchStage(), SplinkStage()],
+        cleaning_num_chunks=2,
+        matching_num_chunks=3,
+        show_progress="off",
+    )
+    with matcher.match() as result:
+        assert result.matches(all_columns=True, include_unmatched=False).filter(
+            "locality_end_tokens = ['PONTYCLUN', 'CLUN']"
+        ).count("*").fetchall() == [(12,)]
 
 
 def test_prepared_district_singletons_use_district_scoped_lookup(con, tmp_path):
@@ -1475,6 +1550,7 @@ def test_prepare_remote_csv_input_writes_remote_output(monkeypatch, add_debug_fe
         columns=["candidate_phrase", "terminal_token"],
         row_count=2,
     )
+    district_endings = _fake_relation(columns=["district", "endings"], row_count=1)
 
     monkeypatch.setattr(
         chunking_strategies,
@@ -1499,7 +1575,12 @@ def test_prepare_remote_csv_input_writes_remote_output(monkeypatch, add_debug_fe
     monkeypatch.setattr(
         chunking_strategies,
         "_derive_postcode_features",
-        lambda data, con, **kwargs: (roadlike_places, clean_relation, None),
+        lambda data, con, **kwargs: (
+            roadlike_places,
+            clean_relation,
+            None,
+            district_endings,
+        ),
     )
     monkeypatch.setattr(
         chunking_strategies,
@@ -1556,6 +1637,7 @@ def test_prepare_remote_csv_input_writes_remote_output(monkeypatch, add_debug_fe
     assert _written("s3://bucket/output/prepared/ukam_inverted_index.parquet")
     assert _written("s3://bucket/output/prepared/ukam_canonical_addresses.parquet")
     assert _written("s3://bucket/output/prepared/roadlike_places.parquet")
+    assert _written(f"s3://bucket/output/prepared/{DISTRICT_ENDINGS_FILENAME}")
     assert any(
         "ukam_manifest.json" in call.args[0]
         for call in con.execute.call_args_list
@@ -1599,6 +1681,7 @@ def test_prepare_remote_output_writes_chunked_paths(monkeypatch, add_debug_featu
         columns=["candidate_phrase", "terminal_token"],
         row_count=2,
     )
+    district_endings = _fake_relation(columns=["district", "endings"], row_count=1)
 
     chunk_queries = []
     for row_count in (2, 1):
@@ -1632,7 +1715,12 @@ def test_prepare_remote_output_writes_chunked_paths(monkeypatch, add_debug_featu
     monkeypatch.setattr(
         chunking_strategies,
         "_derive_postcode_features",
-        lambda data, con, **kwargs: (roadlike_places, clean_relation, None),
+        lambda data, con, **kwargs: (
+            roadlike_places,
+            clean_relation,
+            None,
+            district_endings,
+        ),
     )
     monkeypatch.setattr(
         chunking_strategies,
@@ -1792,12 +1880,17 @@ def test_overwrite_clears_stale_files(con, canonical_data):
         stale_chunk_dir.mkdir(parents=True, exist_ok=True)
         (stale_chunk_dir / "old_chunk.parquet").write_text("stale")
 
+        stale_profile = Path(tmp) / DISTRICT_ENDINGS_FILENAME
+        stale_profile.unlink()
+        stale_profile.mkdir()
+
         prepare_canonical_folder(
             canonical_data, output_folder=tmp, con=con, overwrite=True
         )
 
         assert not stale.exists()
         assert not stale_chunk_dir.exists()
+        assert stale_profile.is_file()
         assert (Path(tmp) / "ukam_manifest.json").exists()
         assert (Path(tmp) / "ukam_canonical_addresses.parquet").exists()
 
@@ -1811,6 +1904,7 @@ def test_manifest_contains_expected_fields(prepared_folder):
     assert manifest["row_counts"]["canonical_addresses"] == 3
     assert manifest["row_counts"]["canonical_output_chunks"] == 1
     assert manifest["row_counts"]["roadlike_places"] > 0
+    assert manifest["row_counts"]["district_endings"] == 0
     assert manifest["preparation_options"] == {"add_debug_features": False}
 
     # Per-file metadata
@@ -1825,6 +1919,10 @@ def test_manifest_contains_expected_fields(prepared_folder):
     assert "sha256" in road_meta
     assert "columns" in road_meta
     assert len(road_meta["columns"]) > 0
+    assert manifest["files"][DISTRICT_ENDINGS_FILENAME]["columns"] == [
+        "district",
+        "endings",
+    ]
 
 
 def test_manifest_version_mismatch_warns(con, prepared_folder):
@@ -1996,7 +2094,8 @@ def test_corrupt_parquet_raises(con, prepared_folder):
         load_prepared_canonical_data(prepared_folder, con=con)
 
 
-def test_load_remote_folder_reads_chunked_layout_and_applies_filter():
+@pytest.mark.parametrize("has_profile", [True, False])
+def test_load_remote_folder_reads_chunked_layout_and_applies_filter(has_profile):
     folder_uri = "s3://test-bucket/prepared"
 
     addresses_rel = MagicMock()
@@ -2012,6 +2111,7 @@ def test_load_remote_folder_reads_chunked_layout_and_applies_filter():
     idx_rel = MagicMock()
     idx_rel.limit.return_value = idx_rel
     idx_rel.fetchone.return_value = (1,)
+    profile_rel = MagicMock()
 
     con = MagicMock()
 
@@ -2022,6 +2122,10 @@ def test_load_remote_folder_reads_chunked_layout_and_applies_filter():
             return idx_rel
         if path == f"{folder_uri}/ukam_canonical_addresses_chunks/*.parquet":
             return addresses_rel
+        if path == f"{folder_uri}/{DISTRICT_ENDINGS_FILENAME}":
+            if has_profile:
+                return profile_rel
+            raise duckdb.IOException("HTTP 404")
         raise AssertionError(f"Unexpected path: {path}")
 
     con.read_parquet.side_effect = _read_parquet_side_effect
@@ -2036,6 +2140,7 @@ def test_load_remote_folder_reads_chunked_layout_and_applies_filter():
     assert result.addresses is filtered_addresses_rel
     assert result.term_frequencies is tf_rel
     assert result.inverted_index is idx_rel
+    assert result.district_endings is (profile_rel if has_profile else None)
     addresses_rel.filter.assert_called_once_with("postcode = 'SW1A2AA'")
 
 
@@ -2067,6 +2172,8 @@ def test_load_remote_folder_reads_single_dataset_directory_layout():
             raise FileNotFoundError("Path is a directory-like prefix")
         if path == f"{folder_uri}/ukam_canonical_addresses.parquet/*.parquet":
             return addresses_rel
+        if path == f"{folder_uri}/{DISTRICT_ENDINGS_FILENAME}":
+            raise FileNotFoundError(path)
         raise AssertionError(f"Unexpected path: {path}")
 
     con.read_parquet.side_effect = _read_parquet_side_effect
@@ -2103,6 +2210,8 @@ def test_load_remote_folder_rolls_back_and_falls_back_to_single_file():
             raise FileNotFoundError("No files found for chunk glob")
         if path == f"{folder_uri}/ukam_canonical_addresses.parquet":
             return addresses_rel
+        if path == f"{folder_uri}/{DISTRICT_ENDINGS_FILENAME}":
+            raise FileNotFoundError(path)
         raise AssertionError(f"Unexpected path: {path}")
 
     con.read_parquet.side_effect = _read_parquet_side_effect
