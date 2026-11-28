@@ -269,7 +269,9 @@ MESSY_INVERTED_INDEX_LOOKUP_STRATEGIES = [
 ]
 
 
-def _derive_district_singleton_trigrams():
+def _derive_district_singleton_trigrams(*, token_column: str = "clean_full_address"):
+    token_array_expression = _token_array_expression(token_column)
+
     @pipeline_stage(
         name="derive_district_singleton_trigrams",
         description="Collect district-singleton trigrams",
@@ -279,20 +281,20 @@ def _derive_district_singleton_trigrams():
         return [
             CTEStep(
                 "tokenised",
-                """
+                f"""
                 SELECT unique_id, split_part(postcode, ' ', 1) AS district,
-                    string_split(trim(clean_full_address), ' ') AS __tokens
-                FROM {input}
+                    {token_array_expression} AS __tokens
+                FROM {{input}}
                 WHERE unique_id IS NOT NULL AND trim(unique_id::VARCHAR) <> ''
                     AND regexp_full_match(postcode,
-                        '[A-Z]{1,2}[0-9]{1,2}[A-Z]? [0-9][A-Z]{2}')
+                        '[A-Z]{{1,2}}[0-9]{{1,2}}[A-Z]? [0-9][A-Z]{{2}}')
                 """,
             ),
             CTEStep(
                 "phrases",
                 f"""
                 SELECT unique_id, district,
-                    unnest(list_distinct({ADJACENT_TRIGRAM_KEYS.keys_sql_expr})) AS phrase
+                    unnest({ADJACENT_TRIGRAM_KEYS.keys_sql_expr}) AS phrase
                 FROM {{tokenised}}
                 """,
             ),
@@ -302,7 +304,7 @@ def _derive_district_singleton_trigrams():
                 SELECT district, phrase, min(unique_id) AS unique_id
                 FROM {phrases}
                 GROUP BY district, phrase
-                HAVING count(DISTINCT unique_id) = 1
+                HAVING min(unique_id) = max(unique_id)
                 """,
             ),
         ]
@@ -372,24 +374,26 @@ def _build_inverted_index_from_keys(strategy: PhysicalIndexStrategy):
     )
     def _stage():
         return f"""
-        WITH unnested_keys AS (
-            SELECT unique_id, unnest(__index_keys) AS key
-            FROM {{input}}
+        WITH distinct_pairs AS (
+            SELECT DISTINCT key, unique_id
+            FROM (
+                SELECT unique_id, unnest(__index_keys) AS key
+                FROM {{input}}
+            )
         ),
         grouped AS (
             SELECT
                 key,
-                list(DISTINCT unique_id ORDER BY unique_id) AS unique_ids,
-                COUNT(DISTINCT unique_id) AS count_unique_ids
-            FROM unnested_keys
+                list(unique_id) AS unique_ids
+            FROM distinct_pairs
             GROUP BY key
+            HAVING count(unique_id) BETWEEN 1 AND {maximum_posting_size}
         )
         SELECT
             key,
-            unique_ids,
+            list_sort(unique_ids) AS unique_ids,
             '{strategy.name}' AS index_strategy
         FROM grouped
-        WHERE count_unique_ids BETWEEN 1 AND {maximum_posting_size}
         """
 
     return _stage
@@ -409,20 +413,23 @@ def _build_inverted_index_from_scalar_keys(strategy: PhysicalIndexStrategy):
     )
     def _stage():
         return f"""
-        WITH grouped AS (
+        WITH distinct_pairs AS (
+            SELECT DISTINCT key, unique_id
+            FROM {{input}}
+        ),
+        grouped AS (
             SELECT
                 key,
-                list(DISTINCT unique_id ORDER BY unique_id) AS unique_ids,
-                COUNT(DISTINCT unique_id) AS count_unique_ids
-            FROM {{input}}
+                list(unique_id) AS unique_ids
+            FROM distinct_pairs
             GROUP BY key
+            HAVING count(unique_id) BETWEEN 1 AND {maximum_posting_size}
         )
         SELECT
             key,
-            unique_ids,
+            list_sort(unique_ids) AS unique_ids,
             '{strategy.name}' AS index_strategy
         FROM grouped
-        WHERE count_unique_ids BETWEEN 1 AND {maximum_posting_size}
         """
 
     return _stage

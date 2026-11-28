@@ -520,7 +520,7 @@ def roadlike_place_prepared_candidate_sql(
         terminal_width_join = f"""
             INNER JOIN supported_widths
                 ON supported_widths.terminal_token = list_extract(
-                    address_tokens, ends.end_position
+                    address_tokens, candidate_sources.end_position
                 )
                AND supported_widths.candidate_width = widths.width
                {width_district_join}
@@ -530,13 +530,13 @@ def roadlike_place_prepared_candidate_sql(
                 ON supported_phrases.candidate_phrase = array_to_string(
                     list_slice(
                         address_tokens,
-                        starts.start_position,
-                        starts.start_position + widths.width - 1
+                        candidate_sources.start_position,
+                        candidate_sources.start_position + widths.width - 1
                     ),
                     ' '
                 )
                AND supported_phrases.terminal_token = list_extract(
-                    address_tokens, starts.start_position + widths.width - 1
+                    address_tokens, candidate_sources.start_position + widths.width - 1
                 )
                {phrase_district_join}
         """
@@ -569,35 +569,42 @@ def roadlike_place_prepared_candidate_sql(
         ){width_support_cte}, terminal_shapes AS (
             SELECT DISTINCT numeric_anchor, address_tokens{template_district_key}
             FROM candidate_sources
+        ), terminal_ends AS (
+            SELECT
+                *,
+                unnest(list_filter(
+                    range(numeric_anchor + 2, array_length(address_tokens) + 1),
+                    lambda position: regexp_matches(
+                        list_extract(address_tokens, position),
+                        {road_terminal_pattern}
+                    )
+                )) AS end_position
+            FROM terminal_shapes
         ), terminal_candidate_windows AS (
             SELECT
                 {template_district_projection}
                 numeric_anchor,
                 address_tokens,
                 array_length(address_tokens) - numeric_anchor AS tail_length,
-                ends.end_position - widths.width + 1 AS candidate_start_position,
+                candidate_sources.end_position - widths.width + 1
+                    AS candidate_start_position,
                 widths.width AS candidate_width,
-                ends.end_position AS candidate_end_position,
+                candidate_sources.end_position AS candidate_end_position,
                 array_to_string(
                     list_slice(
                         address_tokens,
-                        ends.end_position - widths.width + 1,
-                        ends.end_position
+                        candidate_sources.end_position - widths.width + 1,
+                        candidate_sources.end_position
                     ),
                     ' '
                 ) AS candidate_phrase,
-                list_extract(address_tokens, ends.end_position) AS terminal_token
-            FROM terminal_shapes AS candidate_sources
-            CROSS JOIN unnest(list_filter(
-                range(numeric_anchor + 2, array_length(address_tokens) + 1),
-                lambda position: regexp_matches(
-                    list_extract(address_tokens, position),
-                    {road_terminal_pattern}
-                )
-            )) AS ends(end_position)
+                list_extract(
+                    address_tokens, candidate_sources.end_position
+                ) AS terminal_token
+            FROM terminal_ends AS candidate_sources
             CROSS JOIN (VALUES (2), (3)) AS widths(width)
             {terminal_width_join}
-            WHERE ends.end_position - widths.width + 1 > numeric_anchor
+            WHERE candidate_sources.end_position - widths.width + 1 > numeric_anchor
         ), terminal_candidates AS (
             SELECT
                 source.address_id {source_scope_projection},
@@ -612,6 +619,14 @@ def roadlike_place_prepared_candidate_sql(
         ), terminal_addresses AS (
             SELECT DISTINCT address_id {scope_projection}
             FROM terminal_candidates
+        ), fallback_starts AS (
+            SELECT
+                candidate_sources.*,
+                unnest(range(
+                    numeric_anchor + 1, array_length(address_tokens) + 1
+                )) AS start_position
+            FROM candidate_sources
+            ANTI JOIN terminal_addresses USING (address_id {scope_projection})
         ), fallback_candidate_windows AS (
             SELECT
                 candidate_sources.address_id {candidate_scope_projection},
@@ -620,30 +635,27 @@ def roadlike_place_prepared_candidate_sql(
                 rightmost_numeric_value,
                 numeric_anchor,
                 array_length(address_tokens) - numeric_anchor AS tail_length,
-                starts.start_position AS candidate_start_position,
+                candidate_sources.start_position AS candidate_start_position,
                 widths.width AS candidate_width,
-                starts.start_position + widths.width - 1 AS candidate_end_position,
+                candidate_sources.start_position + widths.width - 1
+                    AS candidate_end_position,
                 array_to_string(
                     list_slice(
                         address_tokens,
-                        starts.start_position,
-                        starts.start_position + widths.width - 1
+                        candidate_sources.start_position,
+                        candidate_sources.start_position + widths.width - 1
                     ),
                     ' '
                 ) AS candidate_phrase,
                 list_extract(
-                    address_tokens, starts.start_position + widths.width - 1
+                    address_tokens, candidate_sources.start_position + widths.width - 1
                 ) AS terminal_token
-            FROM candidate_sources
-            ANTI JOIN terminal_addresses USING (address_id {scope_projection})
-            CROSS JOIN range(
-                numeric_anchor + 1, array_length(address_tokens) + 1
-            ) AS starts(start_position)
+            FROM fallback_starts AS candidate_sources
             CROSS JOIN (VALUES (2), (3)) AS widths(width)
             {fallback_width_join}
             WHERE (
                 allow_truncated_windows
-                OR starts.start_position + widths.width - 1
+                OR candidate_sources.start_position + widths.width - 1
                     <= array_length(address_tokens)
             )
         {fallback_filter_ctes}
@@ -772,6 +784,14 @@ def roadlike_place_candidate_sql(source_relation: str) -> str:
                     END
                 )) AS numeric_anchor
             FROM addresses
+        ), anchor_starts AS (
+            SELECT
+                anchors.*,
+                unnest(range(
+                    numeric_anchor + 1, array_length(address_tokens) + 1
+                )) AS start_position
+            FROM anchors
+            WHERE numeric_anchor IS NOT NULL
         ), candidate_windows AS (
             SELECT
                 address_id,
@@ -780,27 +800,23 @@ def roadlike_place_candidate_sql(source_relation: str) -> str:
                 list_extract(address_tokens, numeric_anchor) AS rightmost_numeric_value,
                 numeric_anchor,
                 array_length(address_tokens) - numeric_anchor AS tail_length,
-                starts.start_position AS candidate_start_position,
+                start_position AS candidate_start_position,
                 widths.width AS candidate_width,
-                starts.start_position + widths.width - 1 AS candidate_end_position,
+                start_position + widths.width - 1 AS candidate_end_position,
                 array_to_string(
                     list_slice(
                         address_tokens,
-                        starts.start_position,
-                        starts.start_position + widths.width - 1
+                        start_position,
+                        start_position + widths.width - 1
                     ),
                     ' '
                 ) AS candidate_phrase,
                 list_extract(
-                    address_tokens, starts.start_position + widths.width - 1
+                    address_tokens, start_position + widths.width - 1
                 ) AS terminal_token
-            FROM anchors
-            CROSS JOIN range(
-                numeric_anchor + 1, array_length(address_tokens) + 1
-            ) AS starts(start_position)
+            FROM anchor_starts
             CROSS JOIN (VALUES (2), (3)) AS widths(width)
-            WHERE numeric_anchor IS NOT NULL
-              AND starts.start_position + widths.width - 1
+            WHERE start_position + widths.width - 1
                     <= array_length(address_tokens)
         ), candidate_terminals AS (
             SELECT
@@ -838,6 +854,11 @@ def roadlike_place_catalog_sql(
 ) -> str:
     """Aggregate candidate recurrence evidence required by the road scorer."""
     district_column = "postcode_district," if by_postcode_district else ""
+    distinct_districts_expr = (
+        "CASE WHEN postcode_district IS NULL THEN 0::BIGINT ELSE 1::BIGINT END"
+        if by_postcode_district
+        else "count(DISTINCT postcode_district)"
+    )
     terminal_partition = (
         "postcode_district, terminal_token" if by_postcode_district else "terminal_token"
     )
@@ -849,9 +870,9 @@ def roadlike_place_catalog_sql(
                 terminal_token,
                 count(*) AS phrase_support,
                 count(DISTINCT address_id) AS phrase_addresses,
-                approx_count_distinct(rightmost_numeric_value) AS distinct_numbers,
-                approx_count_distinct(full_postcode) AS distinct_postcodes,
-                approx_count_distinct(postcode_district) AS distinct_districts
+                count(DISTINCT rightmost_numeric_value) AS distinct_numbers,
+                count(DISTINCT full_postcode) AS distinct_postcodes,
+                {distinct_districts_expr} AS distinct_districts
             FROM {candidate_relation}
             GROUP BY {district_column} candidate_phrase, terminal_token
         )
@@ -864,8 +885,10 @@ def roadlike_place_catalog_sql(
             distinct_numbers,
             distinct_postcodes,
             distinct_districts,
-            sum(phrase_support) OVER (PARTITION BY {terminal_partition})
-                AS terminal_support,
+            CAST(
+                sum(phrase_support) OVER (PARTITION BY {terminal_partition})
+                AS BIGINT
+            ) AS terminal_support,
             count(*) OVER (PARTITION BY {terminal_partition})
                 AS terminal_distinct_phrases
         FROM candidate_stats

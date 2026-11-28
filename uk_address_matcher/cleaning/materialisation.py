@@ -103,6 +103,14 @@ class _CanonicalIntermediates:
         self._files: dict[str, list[Path]] = {}
         self._native: set[str] = set()
         self._views: set[str] = set()
+        try:
+            threads = int(
+                con.execute("SELECT current_setting('threads')").fetchall()[0][0]
+            )
+        except Exception:
+            threads = 1
+        self._per_thread_enabled = threads >= 16
+        self._row_group_size = 65536 if threads >= 32 else 122880
 
     def __enter__(self):
         return self
@@ -138,14 +146,28 @@ class _CanonicalIntermediates:
         append: bool = False,
         partition_by: str | None = None,
         order_by: str | None = None,
+        row_id_column: tuple[str, int] | None = None,
+        per_thread: bool = True,
     ) -> DuckDBPyRelation:
+        if row_id_column is not None and (append or partition_by is not None):
+            raise ValueError(
+                "row_id_column is only supported for single non-partitioned writes"
+            )
         if not all(_parquet_preserves_type(kind) for kind in relation.types):
             if name in self._files:
                 raise TypeError("Cannot append incompatible types to Parquet storage")
+            target_relation = relation
+            if row_id_column is not None:
+                row_id_name, row_id_offset = row_id_column
+                quoted_row_id = _quote_identifier(row_id_name)
+                target_relation = self.con.sql(
+                    f"SELECT CAST({row_id_offset} + ROW_NUMBER() OVER () AS INTEGER) "
+                    f"AS {quoted_row_id}, * FROM ({relation.sql_query()})"
+                )
             if append:
-                relation.insert_into(name)
+                target_relation.insert_into(name)
             else:
-                relation.create(name)
+                target_relation.create(name)
                 self._native.add(name)
             return _relation_from_registered_alias(self.con, name)
         if append and name not in self._files:
@@ -158,33 +180,66 @@ class _CanonicalIntermediates:
         directory = self.directory / name
         directory.mkdir(exist_ok=append)
         previous = self._files.get(name, [])
-        destination = (
-            directory if partition_by else directory / f"{len(previous)}.parquet"
+        use_per_thread = (
+            per_thread
+            and self._per_thread_enabled
+            and partition_by is None
+            and order_by is None
+            and row_id_column is None
         )
+        if partition_by:
+            destination = directory
+        elif use_per_thread:
+            destination = directory / f"batch_{len(previous)}"
+            destination.mkdir(exist_ok=False)
+        else:
+            destination = directory / f"{len(previous)}.parquet"
         sql = relation.sql_query()
         if order_by:
             sql = f"SELECT * FROM ({sql}) ORDER BY {_quote_identifier(order_by)}"
-        partition = (
-            f", PARTITION_BY ({_quote_identifier(partition_by)}), "
-            "WRITE_PARTITION_COLUMNS TRUE"
-            if partition_by
-            else ""
+        extra_options = []
+        if partition_by:
+            extra_options.append(
+                f"PARTITION_BY ({_quote_identifier(partition_by)}), "
+                "WRITE_PARTITION_COLUMNS TRUE"
+            )
+        elif use_per_thread:
+            extra_options.append("PER_THREAD_OUTPUT TRUE")
+        options_sql = (
+            ", " + ", ".join(extra_options) if extra_options else ""
         )
         escaped = str(destination).replace("'", "''")
         try:
             self.con.execute(
                 f"COPY ({sql}) TO '{escaped}' "
-                f"(FORMAT PARQUET, COMPRESSION SNAPPY, ROW_GROUP_SIZE 122880{partition})"
+                f"(FORMAT PARQUET, COMPRESSION LZ4_RAW, "
+                f"ROW_GROUP_SIZE {self._row_group_size}{options_sql})"
             ).fetchall()
             paths = (
-                sorted(directory.rglob("*.parquet")) if partition_by else [destination]
+                sorted(destination.rglob("*.parquet"))
+                if (partition_by or use_per_thread)
+                else [destination]
             )
             if not paths:
-                # Partitioned COPY emits no file for empty input.
-                directory.rmdir()
-                return self.write(relation, name, order_by=order_by)
+                # Partitioned or per-thread COPY emitted no file for empty input.
+                if use_per_thread:
+                    shutil.rmtree(destination, ignore_errors=True)
+                    destination = directory / f"{len(previous)}.parquet"
+                    escaped = str(destination).replace("'", "''")
+                    self.con.execute(
+                        f"COPY ({sql}) TO '{escaped}' "
+                        f"(FORMAT PARQUET, COMPRESSION LZ4_RAW, "
+                        f"ROW_GROUP_SIZE {self._row_group_size})"
+                    ).fetchall()
+                    paths = [destination]
+                else:
+                    directory.rmdir()
+                    return self.write(
+                        relation, name, order_by=order_by, row_id_column=row_id_column
+                    )
             expected = dict(zip(relation.columns, relation.types, strict=True))
-            for path in paths:
+            paths_to_check = paths[:1] if per_thread else paths
+            for path in paths_to_check:
                 stored = self.con.read_parquet(str(path), hive_partitioning=False)
                 actual = dict(zip(stored.columns, stored.types, strict=True))
                 if actual != expected or len(stored.columns) != len(relation.columns):
@@ -192,9 +247,32 @@ class _CanonicalIntermediates:
                         "Intermediate Parquet schema did not round-trip exactly"
                     )
             files = [*previous, *paths]
-            stored = self.con.read_parquet(
-                [str(path) for path in files], hive_partitioning=False
-            ).project(", ".join(map(_quote_identifier, relation.columns)))
+            quoted_columns = ", ".join(map(_quote_identifier, relation.columns))
+            if row_id_column is not None:
+                row_id_name, row_id_offset = row_id_column
+                quoted_row_id = _quote_identifier(row_id_name)
+                row_id_expr = (
+                    f"CAST({row_id_offset} + file_row_number + 1 AS INTEGER) "
+                    f"AS {quoted_row_id}"
+                )
+                if relation.columns and relation.columns[0] == "unique_id":
+                    rest = ", ".join(map(_quote_identifier, relation.columns[1:]))
+                    projection = (
+                        f'"unique_id", {row_id_expr}, {rest}'
+                        if rest
+                        else f'"unique_id", {row_id_expr}'
+                    )
+                else:
+                    projection = f"{row_id_expr}, {quoted_columns}"
+                stored = self.con.read_parquet(
+                    [str(path) for path in files],
+                    hive_partitioning=False,
+                    file_row_number=True,
+                ).project(projection)
+            else:
+                stored = self.con.read_parquet(
+                    [str(path) for path in files], hive_partitioning=False
+                ).project(quoted_columns)
             self.con.execute(
                 f"CREATE {'OR REPLACE ' if append else ''}TEMPORARY VIEW "
                 f"{_quote_identifier(name)} AS {stored.sql_query()}"
@@ -203,7 +281,10 @@ class _CanonicalIntermediates:
             return _relation_from_registered_alias(self.con, name)
         except BaseException:
             if append:
-                destination.unlink(missing_ok=True)
+                if use_per_thread:
+                    shutil.rmtree(destination, ignore_errors=True)
+                else:
+                    destination.unlink(missing_ok=True)
             else:
                 shutil.rmtree(directory, ignore_errors=True)
             raise
