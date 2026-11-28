@@ -58,7 +58,7 @@ def _derive_local_key_tokens(*, numericless_only: bool = True):
             "lexical_flags",
             """
             SELECT input.*, list_transform(__local_tokens, lambda token:
-                length(token) >= 2 AND NOT regexp_matches(token, '[0-9]'))
+                length(token) >= 2 AND NOT (token GLOB '*[0-9]*'))
                 AS __local_lexical
             FROM {local_tokens} input
             """,
@@ -156,6 +156,7 @@ def _separate_distinguishing_start_tokens_from_with_respect_to_adjacent_records(
     include_input_columns: bool = True,
     carry_neighbour_tokens: bool = True,
     use_precomputed_tokens: bool = False,
+    partition_column: str | None = None,
 ):
     """Split each address around its longest suffix shared by a local neighbour."""
     token_expression = (
@@ -163,11 +164,15 @@ def _separate_distinguishing_start_tokens_from_with_respect_to_adjacent_records(
         if use_precomputed_tokens
         else "string_split(clean_full_address, ' ')::VARCHAR[]"
     )
+    partition_select = f"\n        {partition_column}," if partition_column else ""
+    partition_clause = (
+        f"PARTITION BY {partition_column}\n        " if partition_column else ""
+    )
     tokenised_addresses_sql = f"""
     SELECT
         ukam_address_id,
         unique_id,
-        clean_full_address,
+        clean_full_address,{partition_select}
         {token_expression} AS __tokens
     FROM {{input}} AS input_address
     """
@@ -193,14 +198,14 @@ def _separate_distinguishing_start_tokens_from_with_respect_to_adjacent_records(
         lead({neighbour_value}, 3) OVER address_order AS __lead_3_{neighbour_suffix}
     FROM {tokenised_addresses} AS tokenised
     WINDOW address_order AS (
-        ORDER BY
+        {partition_clause}ORDER BY
             reverse(clean_full_address),
             CAST(unique_id AS VARCHAR),
             ukam_address_id
     )
     """.replace("{neighbour_value}", neighbour_value).replace(
         "{neighbour_suffix}", neighbour_suffix
-    )
+    ).replace("{partition_clause}", partition_clause)
 
     nearest_distinct_neighbours_sql = """
     SELECT
@@ -459,31 +464,41 @@ def _parse_out_sub_premise():
         rf"regexp_extract({address_for_parsing}, '\b(?:{descriptors})S?\s+.*', 0)"
     )
     split_identifier = rf"^\s*([0-9]{{1,4}}[A-Z]?)\s+AT\s+{building_number}(?:\s|$)"
-    explicit_sql = rf"""
+    explicit_prep_sql = rf"""
     SELECT input.*,
         {address_for_parsing} AS __sub_premise_address,
-        CASE WHEN regexp_matches({first_descriptor}, '{qualified_unit}')
-            THEN regexp_extract({first_descriptor}, '{qualified_unit}',
+        {first_descriptor} AS __first_descriptor
+    FROM {{input}} input
+    """
+    explicit_sql = rf"""
+    SELECT * EXCLUDE (__first_descriptor),
+        CASE WHEN __first_descriptor <> ''
+              AND regexp_matches(__first_descriptor, '{qualified_unit}')
+            THEN regexp_extract(__first_descriptor, '{qualified_unit}',
                 ['descriptor', 'identifier', 'tail'])
             ELSE regexp_extract(
-            CASE WHEN regexp_matches(upper(input.original_address_concat),
-                    '{scottish_flat}')
+            CASE WHEN contains(original_address_concat, '/')
+                  AND regexp_matches(upper(original_address_concat), '{scottish_flat}')
                 THEN regexp_extract(
-                    {_address_for_parsing("upper(input.original_address_concat)")},
+                    {_address_for_parsing("upper(original_address_concat)")},
                     '\bF?FLAT\s+.*', 0)
-                WHEN regexp_matches({address_for_parsing},
+                WHEN regexp_matches(__sub_premise_address,
                     '{prefix}(?:{descriptors})S?\s+(?:{identifier})\b')
-                    THEN {address_for_parsing}
-                ELSE regexp_extract({address_for_parsing},
+                    THEN __sub_premise_address
+                ELSE regexp_extract(__sub_premise_address,
                     '\b(?:F?FLAT|UNIT|SUITE|OFFICE|WORKSHOP|WAREHOUSE)S?\s+.*', 0)
             END,
             '{prefix}({descriptors})S?\s+({identifier})\b(.*)',
             ['descriptor', 'identifier', 'tail']
         ) END AS __sub_premise_match
-    FROM {{input}} input
+    FROM {{explicit_prep}}
     """
     identifier_sql = rf"""
     SELECT * EXCLUDE (__sub_premise_match),
+        nullif(regexp_extract(__sub_premise_address, '{floor_positions}', 1), '')
+            AS __floor_pos_match,
+        nullif(regexp_extract(__sub_premise_address, '{leading_bare_floor_position}', 1), '')
+            AS __leading_bare_floor_match,
         nullif(regexp_extract(__sub_premise_address, '{leading_sub_premise_floor}', 1),
             '') AS __leading_sub_premise_floor,
         nullif(replace(regexp_replace(__sub_premise_match.descriptor, 'S$', ''),
@@ -521,9 +536,11 @@ def _parse_out_sub_premise():
                 THEN regexp_replace(__sub_premise_match.tail, '^\s+[A-Z]\s*', '')
             ELSE __sub_premise_match.tail
         END AS __sub_premise_tail,
-        nullif(regexp_extract(__sub_premise_address,
-            '{explicit_flat_pattern}\s+(\d{{1,4}})(?:\s|[A-Za-z/]|$)', 1), '')
-            AS __flat_number_candidate,
+        CASE
+            WHEN contains(__sub_premise_address, 'FLAT')
+            THEN nullif(regexp_extract(__sub_premise_address,
+                '{explicit_flat_pattern}\s+(\d{{1,4}})(?:\s|[A-Za-z/]|$)', 1), '')
+        END AS __flat_number_candidate,
         CASE WHEN __descriptor = 'FLAT' THEN coalesce(
             nullif(regexp_extract(__sub_premise_match.identifier, '([A-Z])$', 1), ''),
             nullif(regexp_extract(__identifier, '([A-Z])$', 1), '')
@@ -532,75 +549,62 @@ def _parse_out_sub_premise():
     """
     final_base_sql = f"""
     SELECT
-        i.*,
+        i.* EXCLUDE (__floor_pos_match, __leading_bare_floor_match),
         CASE
-            WHEN NULLIF(
-                regexp_extract(i.__sub_premise_address, '{floor_positions}', 1),
-                ''
-            ) IN ('LOWER GROUND', 'LOWER GROUND FLOOR')
+            WHEN __floor_pos_match IN ('LOWER GROUND', 'LOWER GROUND FLOOR')
                 THEN 'BASEMENT'
-            WHEN regexp_extract(
-                i.__sub_premise_address, '{floor_positions}', 1
-            ) IN ('ATTIC', 'ATTIC FLOOR')
+            WHEN __floor_pos_match IN ('ATTIC', 'ATTIC FLOOR')
                 THEN 'TOP FLOOR'
-            WHEN NULLIF(
-                regexp_extract(i.__sub_premise_address, '{floor_positions}', 1),
-                ''
-            ) = 'LOWER FLOOR'
+            WHEN __floor_pos_match = 'LOWER FLOOR'
                 THEN 'LOWER FLOOR'
-            WHEN NULLIF(
-                regexp_extract(
-                    i.__sub_premise_address,
-                    '{leading_bare_floor_position}',
-                    1
-                ),
-                ''
-            ) IS NOT NULL
-                THEN CONCAT(
-                    NULLIF(
-                        regexp_extract(
-                            i.__sub_premise_address,
-                            '{leading_bare_floor_position}',
-                            1
-                        ),
-                        ''
-                    ),
-                    ' FLOOR'
-                )
+            WHEN __leading_bare_floor_match IS NOT NULL
+                THEN CONCAT(__leading_bare_floor_match, ' FLOOR')
             WHEN __leading_sub_premise_floor IS NOT NULL
                 THEN __leading_sub_premise_floor || ' FLOOR'
-            ELSE NULLIF(
-                regexp_extract(i.__sub_premise_address, '{floor_positions}', 1),
-                ''
-            )
+            ELSE __floor_pos_match
         END AS flat_positional,
 
         coalesce(
                 __flat_letter_candidate,
-                nullif(regexp_extract(__sub_premise_address, '{block_letter}', 1), ''),
-                nullif(regexp_extract(__sub_premise_address,
-                    '{leading_num_letter}', 2), ''),
-                nullif(regexp_extract(__sub_premise_address,
-                    '{num_letter_anywhere}', 2), '')
+                CASE WHEN contains(__sub_premise_address, 'BLOCK')
+                    THEN nullif(regexp_extract(__sub_premise_address, '{block_letter}', 1), '')
+                END,
+                CASE WHEN __sub_premise_address GLOB '*[0-9]*'
+                    THEN nullif(regexp_extract(__sub_premise_address,
+                        '{leading_num_letter}', 2), '')
+                END,
+                CASE WHEN __sub_premise_address GLOB '*[0-9]*'
+                    THEN nullif(regexp_extract(__sub_premise_address,
+                        '{num_letter_anywhere}', 2), '')
+                END
         ) AS flat_letter,
         CASE
             WHEN __flat_number_candidate IS NOT NULL
                 AND (
                     len(regexp_extract_all(__sub_premise_address, '{count_numbers}')) >= 2
-                    OR regexp_matches(__sub_premise_address, '{block_letter}')
+                    OR (contains(__sub_premise_address, 'BLOCK')
+                        AND regexp_matches(__sub_premise_address, '{block_letter}'))
                     OR regexp_matches(__sub_premise_address,
                         '{explicit_flat_pattern}\\s+\\d{{1,4}}\\s*[A-Za-z]\\b')
-                    OR regexp_matches(upper(original_address_concat), '{scottish_flat}')
+                    OR (contains(original_address_concat, '/')
+                        AND regexp_matches(upper(original_address_concat), '{scottish_flat}'))
                     OR (
                         NOT regexp_matches(__sub_premise_address,
                             '{floor_first_address_pattern}')
-                        AND NOT regexp_matches(upper(original_address_concat),
-                            '{flat_number_delimiter_pattern}')
+                        AND NOT (
+                            (contains(original_address_concat, ',')
+                             OR contains(original_address_concat, ';'))
+                            AND regexp_matches(upper(original_address_concat),
+                                '{flat_number_delimiter_pattern}')
+                        )
                     )
                 )
                 THEN coalesce(
-                    nullif(regexp_extract(upper(original_address_concat),
-                        '{scottish_flat}', 2), ''), __flat_number_candidate)
+                    CASE WHEN contains(original_address_concat, '/')
+                        THEN nullif(regexp_extract(upper(original_address_concat),
+                            '{scottish_flat}', 2), '')
+                    END,
+                    __flat_number_candidate)
         END AS flat_number,
         CASE WHEN __descriptor IN ({business_descriptors})
             THEN __descriptor END AS business_unit_type,
@@ -668,7 +672,12 @@ def _parse_out_sub_premise():
         + "|".join(_premise_role_segment_pattern(role, range_separator) for role in roles)
         + ")"
     )
+    role_guard = " OR ".join(
+        f"contains(upper(coalesce(input.clean_full_address, '')), '{role}')"
+        for role in roles
+    )
     steps = [
+        CTEStep("explicit_prep", explicit_prep_sql),
         CTEStep("explicit", explicit_sql),
         CTEStep("identifier", identifier_sql),
         CTEStep("final_base", final_base_sql),
@@ -677,10 +686,15 @@ def _parse_out_sub_premise():
         CTEStep(
             "role_segments",
             f"""
-            SELECT input.*, regexp_extract_all(
-                upper(coalesce(input.clean_full_address, '')),
-                '{segment_pattern}', 0
-            ) AS __premise_segments
+            SELECT input.*,
+                CASE
+                    WHEN {role_guard}
+                    THEN regexp_extract_all(
+                        upper(coalesce(input.clean_full_address, '')),
+                        '{segment_pattern}', 0
+                    )
+                    ELSE []::VARCHAR[]
+                END AS __premise_segments
             FROM {{floor_keys}} AS input
             """,
         ),

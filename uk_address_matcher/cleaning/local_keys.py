@@ -26,22 +26,30 @@ def _canonical_local_key_statistics():
             "background",
             """
             SELECT postcode, count(DISTINCT unique_id) AS n_uprns
-            FROM {input} GROUP BY postcode
+            FROM {input}
+            WHERE postcode IS NOT NULL
+            GROUP BY postcode
+            HAVING count(DISTINCT unique_id) >= 2
             """,
         ),
         CTEStep(
             "occurrences",
             """
             SELECT input.ukam_address_id, input.unique_id, input.postcode,
+                background.n_uprns,
                 occurrence.pos, occurrence.kind, occurrence.key
-            FROM {input} input, UNNEST(local_key_tokens) entries(occurrence)
+            FROM {input} input
+            JOIN {background} background USING (postcode),
+                UNNEST(local_key_tokens) entries(occurrence)
         """,
         ),
         CTEStep(
             "frequencies",
             """
             SELECT postcode, kind, key, count(DISTINCT unique_id) AS df_uprns
-            FROM {occurrences} GROUP BY postcode, kind, key
+            FROM {occurrences}
+            GROUP BY postcode, kind, key
+            HAVING count(DISTINCT unique_id) <= 3
         """,
         ),
         CTEStep(
@@ -55,7 +63,6 @@ def _canonical_local_key_statistics():
                 AS local_key_index
             FROM {{occurrences}} occurrences
             JOIN {{frequencies}} frequencies USING (postcode, kind, key)
-            JOIN {{background}} background USING (postcode)
             WHERE {_canonical_local_key_gate("")}
             GROUP BY ukam_address_id
         """,
@@ -100,6 +107,24 @@ def prepare_source_local_keys(
     ).run()
     con.execute(f'CREATE TEMP VIEW "{table_name}" AS {prepared.sql_query()}').fetchall()
     return con.table(table_name)
+
+
+def _canonical_local_key_index_relation(
+    con: duckdb.DuckDBPyConnection,
+    canonical: duckdb.DuckDBPyRelation,
+) -> duckdb.DuckDBPyRelation:
+    """Build lazy canonical (ukam_address_id, local_key_index) relation without temp table leak."""
+    base = canonical.project("ukam_address_id, unique_id, postcode, clean_full_address")
+    prepared = create_sql_pipeline(
+        con,
+        input_rel=base,
+        stage_specs=[
+            _derive_local_key_tokens(numericless_only=False),
+            _canonical_local_key_statistics,
+        ],
+        pipeline_name="Prepare canonical postcode-wide keys",
+    ).run()
+    return prepared.project("ukam_address_id, local_key_index")
 
 
 def prepare_canonical_local_keys(

@@ -10,7 +10,10 @@ from typing import TYPE_CHECKING, Literal, Optional
 
 from duckdb import DuckDBPyConnection, DuckDBPyRelation
 
-from uk_address_matcher.cleaning.local_keys import prepare_canonical_local_keys
+from uk_address_matcher.cleaning.local_keys import (
+    _canonical_local_key_index_relation,
+    prepare_canonical_local_keys,
+)
 from uk_address_matcher.cleaning.materialisation import (
     _CanonicalIntermediates,
     _input_has_collation,
@@ -95,6 +98,8 @@ def _materialise_relation(
     temporary: bool = False,
     partition_by: str | None = None,
     order_by: str | None = None,
+    row_id_column: tuple[str, int] | None = None,
+    per_thread: bool = True,
 ) -> DuckDBPyRelation:
     if not append:
         _drop_materialised_relation(con, table_name, _storage)
@@ -105,6 +110,15 @@ def _materialise_relation(
             append=append,
             partition_by=partition_by,
             order_by=order_by,
+            row_id_column=row_id_column,
+            per_thread=per_thread,
+        )
+    if row_id_column is not None:
+        row_id_name, row_id_offset = row_id_column
+        quoted_row_id = '"' + row_id_name.replace('"', '""') + '"'
+        relation = con.sql(
+            f"SELECT CAST({row_id_offset} + ROW_NUMBER() OVER () AS INTEGER) "
+            f"AS {quoted_row_id}, * FROM ({relation.sql_query()})"
         )
     if append:
         relation.insert_into(table_name)
@@ -595,6 +609,7 @@ def _derive_postcode_features(
     progress_mode = resolve_progress_mode(show_progress)
     uid = _uid()
     candidate_sources_table = f"__ukam_roadlike_candidate_sources_{uid}"
+    filtered_singletons_table = f"__ukam_district_singleton_filtered_{uid}"
     catalogue_table = f"__ukam_roadlike_places_{uid}"
     local_key_table = f"__ukam_local_key_features_{uid}"
     singleton_table = f"__ukam_district_singleton_trigrams_{uid}"
@@ -725,28 +740,34 @@ def _derive_postcode_features(
                     total_chunks=total_batches,
                 )
         if singleton_trigram_index is not None:
-            updated_inverted_index = _materialise_relation(
+            _materialise_relation(
                 con,
                 con.sql(f"""
-                    WITH existing_index AS NOT MATERIALIZED (
-                        {singleton_trigram_index.sql_query()}
-                    )
-                    SELECT key, unique_ids, index_strategy FROM existing_index
-                    UNION ALL
                     SELECT singleton.district || '|' || singleton.phrase AS key,
                         [singleton.unique_id] AS unique_ids,
                         '{TRIGRAM_SINGLETON_DISTRICT_INDEX.name}' AS index_strategy
                     FROM {singleton_table} AS singleton
                     ANTI JOIN (
-                        SELECT key FROM existing_index
+                        SELECT key FROM ({singleton_trigram_index.sql_query()})
                         WHERE index_strategy = 'trigram'
                     ) AS global_trigrams
                         ON singleton.phrase = global_trigrams.key
                 """),
-                updated_index_table,
+                filtered_singletons_table,
                 _storage=_storage,
                 temporary=True,
             )
+            con.execute(f"""
+                CREATE OR REPLACE TEMPORARY VIEW {updated_index_table} AS
+                SELECT key, unique_ids, index_strategy
+                FROM ({singleton_trigram_index.sql_query()})
+                UNION ALL
+                SELECT key, unique_ids, index_strategy
+                FROM {filtered_singletons_table}
+            """).fetchall()
+            if _storage is not None:
+                _storage.retain_view(updated_index_table)
+            updated_inverted_index = con.table(updated_index_table)
         if output_path is not None and include_road_catalogue:
             escaped_output_path = str(output_path).replace("'", "''")
             con.execute(
@@ -756,6 +777,7 @@ def _derive_postcode_features(
     except BaseException:
         _drop_materialised_relation(con, local_key_table, _storage)
         _drop_materialised_relation(con, catalogue_table, _storage)
+        _drop_materialised_relation(con, filtered_singletons_table, _storage)
         _drop_materialised_relation(con, updated_index_table, _storage)
         raise
     finally:
@@ -835,57 +857,75 @@ def clean_data_pre_term_frequencies(
     )
 
     try:
-        raw_input = con.sql(f"""
-            SELECT
-                *,
-                CAST(abs(hash(address_concat)) % {total_chunks} AS INTEGER)
-                    AS {chunk_index_column}
-            FROM {input_name}
-        """)
-        _materialise_relation(
-            con,
-            raw_input,
-            chunked_input_name,
-            _storage=_storage,
-            partition_by=chunk_index_column,
-        )
+        if total_chunks == 1:
+            chunk_row_counts = {0: total_rows}
+            chunk_offsets = [0]
+        else:
+            raw_input = con.sql(f"""
+                SELECT
+                    *,
+                    CAST(abs(hash(address_concat)) % {total_chunks} AS INTEGER)
+                        AS {chunk_index_column}
+                FROM {input_name}
+            """)
+            _materialise_relation(
+                con,
+                raw_input,
+                chunked_input_name,
+                _storage=_storage,
+                partition_by=chunk_index_column,
+            )
 
-        chunk_row_counts = dict(
-            con.execute(f"""
-            SELECT {chunk_index_column}, COUNT(*) AS row_count
-            FROM {chunked_input_name}
-            GROUP BY {chunk_index_column}
-            ORDER BY {chunk_index_column}
-        """).fetchall()
-        )
-        chunk_offsets = []
-        current_offset = 0
-        for chunk_index in range(total_chunks):
-            chunk_offsets.append(current_offset)
-            current_offset += chunk_row_counts.get(chunk_index, 0)
+            chunk_row_counts = dict(
+                con.execute(f"""
+                SELECT {chunk_index_column}, COUNT(*) AS row_count
+                FROM {chunked_input_name}
+                GROUP BY {chunk_index_column}
+                ORDER BY {chunk_index_column}
+            """).fetchall()
+            )
+            chunk_offsets = []
+            current_offset = 0
+            for chunk_index in range(total_chunks):
+                chunk_offsets.append(current_offset)
+                current_offset += chunk_row_counts.get(chunk_index, 0)
 
         source_columns = tuple(
             column for column in address_table.columns if column != "ukam_address_id"
         )
         source_projection = ", ".join(f'"{column}"' for column in source_columns)
+        use_file_row_id = (
+            _storage is not None and "file_row_number" not in source_columns
+        )
 
         for chunk_index in range(total_chunks):
-            chunk_query = con.sql(f"""
-            SELECT
-                CAST({chunk_offsets[chunk_index]} + ROW_NUMBER() OVER () AS INTEGER)
-                    AS ukam_address_id,
-                {source_projection}
-            FROM {chunked_input_name}
-            WHERE {chunk_index_column} = {chunk_index}
-            """)
             chunk_table = f"__ukam_chunk_input_{uid}_{chunk_index}"
-            chunk = _materialise_relation(
-                con,
-                chunk_query,
-                chunk_table,
-                _storage=_storage,
+            source_sql = (
+                f"SELECT {source_projection} FROM {input_name}"
+                if total_chunks == 1
+                else (
+                    f"SELECT {source_projection} FROM {chunked_input_name} "
+                    f"WHERE {chunk_index_column} = {chunk_index}"
+                )
             )
-            chunk_row_count = chunk.count("*").fetchall()[0][0]
+            if use_file_row_id:
+                chunk = con.sql(source_sql)
+                chunk_row_count = chunk_row_counts.get(chunk_index, 0)
+            else:
+                chunk_query = con.sql(f"""
+                SELECT
+                    CAST({chunk_offsets[chunk_index]} + ROW_NUMBER() OVER () AS INTEGER)
+                        AS ukam_address_id,
+                    *
+                FROM ({source_sql}) AS chunk_source
+                """)
+                chunk = _materialise_relation(
+                    con,
+                    chunk_query,
+                    chunk_table,
+                    _storage=_storage,
+                )
+                chunk_row_count = chunk.count("*").fetchall()[0][0]
 
             # Apply debug options only on the first iteration.
             processed_chunk = _clean_data_pre_term_frequencies(
@@ -903,7 +943,17 @@ def clean_data_pre_term_frequencies(
                     )
                 )
             chunk_name = f"{cleaned_chunk_prefix}{chunk_index}"
-            _materialise_relation(con, processed_chunk, chunk_name, _storage=_storage)
+            _materialise_relation(
+                con,
+                processed_chunk,
+                chunk_name,
+                _storage=_storage,
+                row_id_column=(
+                    ("ukam_address_id", chunk_offsets[chunk_index])
+                    if use_file_row_id
+                    else None
+                ),
+            )
             if _owned_chunks is not None:
                 # Explicitly transfer owned tables and inclusive ID bounds to
                 # finishing; arbitrary caller-owned relations are never enrolled.
@@ -925,7 +975,8 @@ def clean_data_pre_term_frequencies(
                 total_chunks=total_chunks,
             )
 
-            _drop_materialised_relation(con, chunk_table, _storage)
+            if not use_file_row_id:
+                _drop_materialised_relation(con, chunk_table, _storage)
     except BaseException:
         _drop_tables_with_prefix(con, cleaned_chunk_prefix, _storage)
         raise
@@ -1332,7 +1383,7 @@ def derive_inverted_index(
                     escaped_path = str(key_path).replace("'", "''")
                     con.execute(f"""
                         COPY ({scalar_keys.sql_query()}) TO '{escaped_path}'
-                        (FORMAT PARQUET, PARTITION_BY (key_bucket), COMPRESSION SNAPPY)
+                        (FORMAT PARQUET, PARTITION_BY (key_bucket), COMPRESSION LZ4_RAW)
                     """).fetchall()
                 logger.debug("%s: keys staged", stage_label)
 
@@ -1418,9 +1469,7 @@ def _canonical_local_key_features(
     con: DuckDBPyConnection,
     source: DuckDBPyRelation,
 ) -> DuckDBPyRelation:
-    inputs = source.project("ukam_address_id, unique_id, postcode, clean_full_address")
-    features = prepare_canonical_local_keys(con, inputs)
-    return features.project("ukam_address_id, local_key_index")
+    return _canonical_local_key_index_relation(con, source)
 
 
 def _attach_canonical_features(
@@ -1430,6 +1479,7 @@ def _attach_canonical_features(
     *,
     road_features: DuckDBPyRelation | None = None,
     batch_rows: int | None = _CANONICAL_LOCAL_KEY_BATCH_ROWS,
+    materialise: bool = True,
     _storage: _CanonicalIntermediates | None = None,
 ) -> DuckDBPyRelation:
     if batch_rows is not None and batch_rows < 1:
@@ -1437,6 +1487,7 @@ def _attach_canonical_features(
     clustered_table = f"__ukam_local_key_clustered_{_uid()}"
     enriched_table = f"__ukam_canonical_with_local_keys_{_uid()}"
     original_table = table_name
+    defer_feature_cleanup = batch_rows is None and not materialise
     try:
         features = con.table(table_name)
         if road_features is not None:
@@ -1454,7 +1505,7 @@ def _attach_canonical_features(
                 features,
                 clustered_table,
                 _storage=_storage,
-                order_by="ukam_address_id",
+                order_by="ukam_address_id" if batch_rows is not None else None,
             )
             _drop_materialised_relation(con, table_name, _storage)
             table_name = clustered_table
@@ -1474,6 +1525,8 @@ def _attach_canonical_features(
                 FROM ({canonical.sql_query()}) AS canonical
                 LEFT JOIN {table_name} AS features USING (ukam_address_id)
             """)
+            if not materialise:
+                return joined
             _materialise_relation(
                 con,
                 joined,
@@ -1517,16 +1570,22 @@ def _attach_canonical_features(
         return con.table(enriched_table)
     except BaseException:
         _drop_materialised_relation(con, enriched_table, _storage)
+        if defer_feature_cleanup:
+            _drop_materialised_relation(con, original_table, _storage)
+            _drop_materialised_relation(con, clustered_table, _storage)
         raise
     finally:
-        _drop_materialised_relation(con, original_table, _storage)
-        _drop_materialised_relation(con, clustered_table, _storage)
+        if not defer_feature_cleanup:
+            _drop_materialised_relation(con, original_table, _storage)
+            _drop_materialised_relation(con, clustered_table, _storage)
 
 
 def _canonical_distinguishing_features(
     con: DuckDBPyConnection,
     source: DuckDBPyRelation,
     debug_options: DebugOptions | None,
+    *,
+    partition_column: str | None = None,
 ) -> DuckDBPyRelation:
     return (
         create_sql_pipeline(
@@ -1534,7 +1593,9 @@ def _canonical_distinguishing_features(
             input_rel=source,
             stage_specs=[
                 _separate_distinguishing_start_tokens_from_with_respect_to_adjacent_records(
-                    include_input_columns=False, use_precomputed_tokens=True
+                    include_input_columns=False,
+                    use_precomputed_tokens=True,
+                    partition_column=partition_column,
                 ),
                 _derive_distinguishing_token_components,
             ],
@@ -1559,12 +1620,36 @@ def _adjacent_range_case(first: int, last: int) -> str:
     )
 
 
+def _adjacent_literal_range_case(
+    splitters: list[str | None], first: int, last: int
+) -> str:
+    if first == last:
+        return str(first)
+    middle = (first + last) // 2
+    value = splitters[middle]
+    if value is None:
+        return (
+            f"CASE WHEN range_key IS NOT NULL "
+            f"THEN ({_adjacent_literal_range_case(splitters, first, middle)}) "
+            f"ELSE ({_adjacent_literal_range_case(splitters, middle + 1, last)}) END"
+        )
+    escaped = "'" + value.replace("'", "''") + "'"
+    return (
+        f"CASE WHEN range_key IS NOT NULL AND range_key < {escaped} "
+        f"THEN ({_adjacent_literal_range_case(splitters, first, middle)}) "
+        f"ELSE ({_adjacent_literal_range_case(splitters, middle + 1, last)}) END"
+    )
+
+
 def _materialise_canonical_distinguishing_features(
     con: DuckDBPyConnection,
     source: DuckDBPyRelation,
     table_name: str,
     debug_options: DebugOptions | None = None,
     _storage: _CanonicalIntermediates | None = None,
+    *,
+    batch_rows: int | None = _CANONICAL_ADJACENT_BATCH_ROWS,
+    order_output: bool = True,
 ) -> DuckDBPyRelation:
     """Limit the adjacent window's working set using contiguous address ranges.
 
@@ -1572,30 +1657,85 @@ def _materialise_canonical_distinguishing_features(
     neighbours outside that range are deliberately omitted. Equal addresses stay
     together, so the batch size is a target rather than a hard memory bound.
     """
+    if batch_rows is not None and batch_rows < 1:
+        raise ValueError("batch_rows must be at least 1")
     rows = source.count("*").fetchall()[0][0]
-    batch_count = (rows + _CANONICAL_ADJACENT_BATCH_ROWS - 1) // (
-        _CANONICAL_ADJACENT_BATCH_ROWS
+    batch_count = (
+        1 if batch_rows is None else (rows + batch_rows - 1) // batch_rows
     )
-    collation, order, null_order = next(
+    collation, order, null_order, threads = next(
         iter(
             con.execute("""
         SELECT current_setting('default_collation'),
-            current_setting('default_order'), current_setting('default_null_order')
+            current_setting('default_order'),
+            current_setting('default_null_order'),
+            current_setting('threads')
     """).fetchall()
         ),
-        None,
+        ("", "ASC", "NULLS_LAST", 1),
     )
     # Other types (notably HUGEINT) may change values when written to Parquet.
     unique_id_type = str(source.types[source.columns.index("unique_id")])
     columns = "ukam_address_id, unique_id, clean_full_address, clean_full_address_tokens"
-    if (
-        batch_count <= 1
-        or unique_id_type not in {"VARCHAR", "BIGINT", "INTEGER"}
-        or collation not in ("", "binary")
-        or order not in ("ASC", "ASCENDING")
-        or null_order not in ("NULLS_LAST", "NULLS_LAST_ON_ASC_FIRST_ON_DESC")
-        or _input_has_collation(con, source.project(columns))
-    ):
+    order_by = "ukam_address_id" if order_output else None
+    can_range_partition = (
+        unique_id_type in {"VARCHAR", "BIGINT", "INTEGER"}
+        and collation in ("", "binary")
+        and order in ("ASC", "ASCENDING")
+        and null_order in ("NULLS_LAST", "NULLS_LAST_ON_ASC_FIRST_ON_DESC")
+        and not _input_has_collation(con, source.project(columns))
+    )
+    if batch_count <= 1 or not can_range_partition:
+        if batch_rows is None and can_range_partition and rows >= 250_000 and int(threads) >= 4:
+            # Partition the in-memory WINDOW across range buckets so DuckDB
+            # evaluates independent partitions in parallel without disk shuffles.
+            partition_count = min(max(int(threads), 16), 256)
+            modulus = max(1, rows // 65_536)
+            fractions = ", ".join(
+                str(i / partition_count) for i in range(1, partition_count)
+            )
+            source_sql = source.project(columns).sql_query()
+            splitters = con.execute(f"""
+                SELECT quantile_disc(range_key, [{fractions}])
+                FROM (
+                    SELECT reverse(clean_full_address) AS range_key
+                    FROM ({source_sql}) AS source
+                    WHERE hash(ukam_address_id) % {modulus} = 0
+                ) AS sample
+            """).fetchall()[0][0]
+            if splitters and len(splitters) == partition_count - 1:
+                part_case = _adjacent_literal_range_case(
+                    splitters, 0, partition_count - 1
+                )
+                adjacent_input = con.sql(f"""
+                    SELECT
+                        ukam_address_id,
+                        unique_id,
+                        clean_full_address,
+                        clean_full_address_tokens,
+                        {part_case} AS __ukam_adj_part
+                    FROM (
+                        SELECT
+                            ukam_address_id,
+                            unique_id,
+                            clean_full_address,
+                            clean_full_address_tokens,
+                            reverse(clean_full_address) AS range_key
+                        FROM ({source_sql}) AS source
+                    ) AS keyed
+                """)
+                return _materialise_relation(
+                    con,
+                    _canonical_distinguishing_features(
+                        con,
+                        adjacent_input,
+                        debug_options,
+                        partition_column="__ukam_adj_part",
+                    ),
+                    table_name,
+                    _storage=_storage,
+                    order_by=order_by,
+                )
         # Consolidate global UNION input; Parquet batches already have this boundary.
         adjacent_input = con.sql(f"""
             WITH adjacent_input AS MATERIALIZED (
@@ -1610,7 +1750,7 @@ def _materialise_canonical_distinguishing_features(
             _canonical_distinguishing_features(con, adjacent_input, debug_options),
             table_name,
             _storage=_storage,
-            order_by="ukam_address_id",
+            order_by=order_by,
         )
 
     uid = _uid()
@@ -1628,7 +1768,6 @@ def _materialise_canonical_distinguishing_features(
                 SELECT reverse(clean_full_address) AS range_key
                 FROM ({source_sql}) AS source
                 WHERE hash(ukam_address_id) % {modulus} = 0
-                LIMIT 131072
             ) AS sample
         """).fetchall()
         with TemporaryDirectory(prefix="ukam-adjacent-batches-") as directory:
@@ -1663,7 +1802,7 @@ def _materialise_canonical_distinguishing_features(
                         table_name,
                         _storage=_storage,
                         append=index > 0,
-                        order_by="ukam_address_id",
+                        order_by=order_by,
                     )
                 finally:
                     _drop_table_and_registered_aliases(con, input_table)
@@ -1694,6 +1833,7 @@ def prepare_data_for_matching(
     _precleaned_addresses: bool = False,
     _drop_columns: Collection[str] = (),
     _owned_chunks: dict[str, int] | None = None,
+    _adjacent_batch_rows: int | None = _CANONICAL_ADJACENT_BATCH_ROWS,
     debug_options: DebugOptions | None = None,
     show_progress: ShowProgress = "auto",
     _storage: _CanonicalIntermediates | None = None,
@@ -1804,6 +1944,8 @@ def prepare_data_for_matching(
                 cleaned_address_table,
                 distinguishing_table_name,
                 debug_options,
+                batch_rows=_adjacent_batch_rows,
+                order_output=num_of_chunks > 1,
                 _storage=_storage,
             )
             logger.debug("Adjacent-record distinguishing tokens derived")
@@ -1923,6 +2065,7 @@ def prepare_data_for_matching(
                 processed_table,
                 _storage=_storage,
                 append=chunk_index > 0,
+                per_thread=total_chunks == 1,
             )
 
             # Global TF and adjacent features are already materialised. Once

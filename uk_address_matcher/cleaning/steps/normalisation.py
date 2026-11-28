@@ -203,45 +203,185 @@ def _upper_case_address_and_postcode() -> str:
     ),
     tags=["cleaning", "normalisation"],
 )
-def _clean_address_string_first_pass() -> str:
-    fn_call = construct_nested_call(
-        "clean_full_address",
-        [
-            strip_latin_accents,
-            remove_commas_periods,
-            remove_brackets,
-            split_subpremise_descriptor_number,
-            remove_apostrophes,
-            remove_curly_apostrophes,
-            replace_en_dash_with_space,
-            replace_non_breaking_space_with_space,
-            replace_non_numeric_adjacent_underscores,
-            remove_multiple_spaces,
-            replace_fwd_slash_with_dash,
-            standarise_num_dash_num,
-            separate_letter_num,
-            move_flat_block_letter_before_number,
-            standarise_num_letter,
-            join_room_identifier_suffix,
-            move_flat_to_front,
-            merge_split_flat_number,
-            remove_repeated_tokens,
-            trim,
-        ],
-    )
-    sql = f"""
-    WITH cleaned AS (
-        SELECT
-            *,
-            {fn_call} AS __clean_address
-        FROM {{input}}
-    )
-    SELECT
-        * EXCLUDE (__clean_address, clean_full_address),
-        __clean_address AS clean_full_address
-    FROM cleaned
-    """
-    return sql
+def _clean_address_string_first_pass() -> list[CTEStep]:
+    subpremise_split = split_subpremise_descriptor_number("__s")
+    underscore_fix = replace_non_numeric_adjacent_underscores("__s")
+    multi_space_fix = remove_multiple_spaces("__s")
+    num_dash_fix = standarise_num_dash_num("__s")
+    letter_num_fix = separate_letter_num("__s")
+    block_flat_fix = move_flat_block_letter_before_number("__s")
+    num_letter_fix = standarise_num_letter("__s")
+    room_suffix_fix = join_room_identifier_suffix("__s")
+    flat_front_fix = move_flat_to_front("__s")
+    split_flat_fix = merge_split_flat_number("__s")
+    repeated_fix = remove_repeated_tokens("__s")
+
+    return [
+        CTEStep(
+            "p1",
+            """
+            SELECT
+                *,
+                translate(
+                    strip_accents(clean_full_address),
+                    ',.[]()' || chr(8211) || chr(160),
+                    '        '
+                ) AS __s
+            FROM {input}
+            """,
+        ),
+        CTEStep(
+            "p2",
+            f"""
+            SELECT
+                * EXCLUDE (__s),
+                translate(
+                    CASE
+                        WHEN __s GLOB '*[0-9]*' AND (
+                            contains(__s, 'FLAT') OR contains(__s, 'UNIT')
+                            OR contains(__s, 'ROOM') OR contains(__s, 'SUITE')
+                            OR contains(__s, 'OFFICE') OR contains(__s, 'STUDIO')
+                            OR contains(__s, 'APARTMENT') OR contains(__s, 'MAISONETTE')
+                            OR contains(__s, 'PENTHOUSE') OR contains(__s, 'WORKSHOP')
+                            OR contains(__s, 'WAREHOUSE')
+                        ) THEN {subpremise_split}
+                        ELSE __s
+                    END,
+                    '/' || chr(39) || chr(8217),
+                    '-'
+                ) AS __s
+            FROM {{p1}}
+            """,
+        ),
+        CTEStep(
+            "p3",
+            f"""
+            SELECT
+                * EXCLUDE (__s),
+                CASE
+                    WHEN contains(__s, '_') THEN {underscore_fix}
+                    ELSE __s
+                END AS __s
+            FROM {{p2}}
+            """,
+        ),
+        CTEStep(
+            "p4",
+            f"""
+            SELECT
+                * EXCLUDE (__s),
+                CASE
+                    WHEN contains(__s, '  ')
+                      OR contains(__s, chr(9))
+                      OR contains(__s, chr(10))
+                      OR contains(__s, chr(12))
+                      OR contains(__s, chr(13))
+                    THEN {multi_space_fix}
+                    ELSE __s
+                END AS __s
+            FROM {{p3}}
+            """,
+        ),
+        CTEStep(
+            "p5",
+            f"""
+            SELECT
+                * EXCLUDE (__s),
+                CASE
+                    WHEN __s GLOB '*[0-9]*' AND (
+                        contains(__s, '-')
+                        OR contains(upper(__s), 'TO')
+                        OR contains(upper(__s), 'THR')
+                    ) THEN {num_dash_fix}
+                    ELSE __s
+                END AS __s
+            FROM {{p4}}
+            """,
+        ),
+        CTEStep(
+            "p6",
+            f"""
+            SELECT
+                * EXCLUDE (__s),
+                CASE
+                    WHEN __s GLOB '*[0-9]*' THEN {letter_num_fix}
+                    ELSE __s
+                END AS __s
+            FROM {{p5}}
+            """,
+        ),
+        CTEStep(
+            "p7",
+            f"""
+            SELECT
+                * EXCLUDE (__s),
+                CASE
+                    WHEN contains(__s, 'BLOCK') AND contains(__s, 'FLAT')
+                    THEN {block_flat_fix}
+                    ELSE __s
+                END AS __s
+            FROM {{p6}}
+            """,
+        ),
+        CTEStep(
+            "p8",
+            f"""
+            SELECT
+                * EXCLUDE (__s),
+                CASE
+                    WHEN __s GLOB '*[0-9]*' THEN {num_letter_fix}
+                    ELSE __s
+                END AS __s
+            FROM {{p7}}
+            """,
+        ),
+        CTEStep(
+            "p9",
+            f"""
+            SELECT
+                * EXCLUDE (__s),
+                CASE
+                    WHEN contains(__s, 'ROOM') THEN {room_suffix_fix}
+                    ELSE __s
+                END AS __s
+            FROM {{p8}}
+            """,
+        ),
+        CTEStep(
+            "p10",
+            f"""
+            SELECT
+                * EXCLUDE (__s),
+                CASE
+                    WHEN contains(__s, 'FLAT ') THEN {flat_front_fix}
+                    ELSE __s
+                END AS __s
+            FROM {{p9}}
+            """,
+        ),
+        CTEStep(
+            "p11",
+            f"""
+            SELECT
+                * EXCLUDE (__s),
+                CASE
+                    WHEN contains(__s, 'FLAT') AND contains(__s, 'AT')
+                    THEN {split_flat_fix}
+                    ELSE __s
+                END AS __s
+            FROM {{p10}}
+            """,
+        ),
+        CTEStep(
+            "final",
+            f"""
+            SELECT
+                * EXCLUDE (__s, clean_full_address),
+                trim({repeated_fix}) AS clean_full_address
+            FROM {{p11}}
+            """,
+        ),
+    ]
 
 
 @pipeline_stage(
@@ -264,13 +404,18 @@ def _strip_country_suffix() -> str:
     sql = f"""
     SELECT
         * EXCLUDE (clean_full_address),
-        TRIM(
-            regexp_replace(
-                ' ' || TRIM(clean_full_address),
-                '{suffix_regex}',
-                ''
+        CASE
+            WHEN right(TRIM(clean_full_address), 2) IN (
+                'OM', 'IN', 'ND', 'UK', 'ES', 'DS', 'IA', 'ST'
+            ) THEN TRIM(
+                regexp_replace(
+                    ' ' || TRIM(clean_full_address),
+                    '{suffix_regex}',
+                    ''
+                )
             )
-        ) AS clean_full_address
+            ELSE TRIM(clean_full_address)
+        END AS clean_full_address
     FROM {{input}}
     """
     return sql

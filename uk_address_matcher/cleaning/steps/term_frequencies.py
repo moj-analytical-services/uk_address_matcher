@@ -110,27 +110,52 @@ def _add_term_frequencies_to_address_tokens():
 def _add_term_frequencies_to_address_tokens_using_registered_df():
     """Attach precomputed token frequencies from ``__ukam__tmp_rel_tok_freq``."""
 
+    slot_count = 8
     base_sql = """
     SELECT * FROM {input}
     """
 
-    token_input_sql = """
+    # Fast streaming path for typical addresses (1..8 non-numeric tokens):
+    # avoids exploding to hundreds of millions of rows and re-aggregating.
+    slot_entries = ",\n            ".join(
+        f"CASE WHEN len(base.address_without_numbers_tokenised) >= {i} "
+        f"THEN struct_pack("
+        f"tok := base.address_without_numbers_tokenised[{i}], "
+        f"rel_freq := COALESCE(f{i}.rel_freq, 5e-5)"
+        f") END"
+        for i in range(1, slot_count + 1)
+    )
+    slot_joins = "\n    ".join(
+        f"LEFT JOIN __ukam__tmp_rel_tok_freq AS f{i}\n"
+        f"        ON base.address_without_numbers_tokenised[{i}] = f{i}.token"
+        for i in range(1, slot_count + 1)
+    )
+    short_rows_sql = f"""
     SELECT
-        ukam_address_id,
-        address_without_numbers_tokenised
-    FROM {base}
+        base.* EXCLUDE (address_without_numbers_tokenised),
+        list_filter([
+            {slot_entries}
+        ], lambda x: x IS NOT NULL) AS token_rel_freq_arr
+    FROM {{base}} AS base
+    {slot_joins}
+    WHERE len(base.address_without_numbers_tokenised) BETWEEN 1 AND {slot_count}
     """
 
-    # 1. Explode to rows - we only need ID, Token, and Index
+    # Fallback path only for unusually long addresses (>8 non-numeric tokens).
+    long_base_sql = f"""
+    SELECT *
+    FROM {{base}}
+    WHERE len(address_without_numbers_tokenised) > {slot_count}
+    """
+
     exploded_tokens_sql = """
     SELECT
         ukam_address_id,
         UNNEST(address_without_numbers_tokenised) AS token,
         GENERATE_SUBSCRIPTS(address_without_numbers_tokenised, 1) AS token_idx
-    FROM {token_input}
+    FROM {long_base}
     """
 
-    # 2. Join to frequencies - keep only the frequency and token position.
     joined_scalars_sql = """
     SELECT
         e.ukam_address_id,
@@ -141,7 +166,6 @@ def _add_term_frequencies_to_address_tokens_using_registered_df():
         ON e.token = __ukam__tmp_rel_tok_freq.token
     """
 
-    # 3. Aggregate frequencies back into each address's original token order.
     reaggregated_freqs_sql = """
     SELECT
         ukam_address_id,
@@ -153,25 +177,32 @@ def _add_term_frequencies_to_address_tokens_using_registered_df():
     GROUP BY ukam_address_id
     """
 
-    # 4. Zip the frequencies back to the original token list.
-    final_sql = """
+    long_rows_sql = """
     SELECT
         base.* EXCLUDE (address_without_numbers_tokenised),
         list_transform(
             list_zip(base.address_without_numbers_tokenised, agg.freq_arr),
             lambda x: struct_pack(tok := x[1], rel_freq := x[2])
         ) AS token_rel_freq_arr
-    FROM {base} AS base
+    FROM {long_base} AS base
     INNER JOIN {reaggregated_freqs} AS agg
         ON base.ukam_address_id = agg.ukam_address_id
     """
 
+    final_sql = """
+    SELECT * FROM {short_rows}
+    UNION ALL
+    SELECT * FROM {long_rows}
+    """
+
     steps = [
         CTEStep("base", base_sql),
-        CTEStep("token_input", token_input_sql),
+        CTEStep("short_rows", short_rows_sql),
+        CTEStep("long_base", long_base_sql),
         CTEStep("exploded_tokens", exploded_tokens_sql),
         CTEStep("joined_scalars", joined_scalars_sql),
         CTEStep("reaggregated_freqs", reaggregated_freqs_sql),
+        CTEStep("long_rows", long_rows_sql),
         CTEStep("final", final_sql),
     ]
 
@@ -342,46 +373,52 @@ def _use_first_unusual_token_if_no_numeric_token():
 def _separate_unusual_tokens():
     """Split token list into frequency bands for matching heuristics."""
 
-    sql = """
+    filtered_sql = """
     SELECT
         *,
-        list_transform(
-            list_filter(
-                list_select(
-                    token_rel_freq_arr,
-                    list_grade_up(
-                        list_transform(
-                            token_rel_freq_arr,
-                            lambda x, i: struct_pack(
-                                rel_freq := x.rel_freq, token_idx := i
-                            )
-                        )
-                    )
-                ),
-                lambda x: x.rel_freq < 1e-4 AND x.rel_freq >= 5e-5
+        list_filter(
+            list_transform(
+                token_rel_freq_arr,
+                lambda x, i: struct_pack(
+                    rel_freq := x.rel_freq, token_idx := i, tok := x.tok
+                )
             ),
-            lambda x: x.tok
-        ) AS unusual_tokens_arr,
-        list_transform(
-            list_filter(
-                list_select(
-                    token_rel_freq_arr,
-                    list_grade_up(
-                        list_transform(
-                            token_rel_freq_arr,
-                            lambda x, i: struct_pack(
-                                rel_freq := x.rel_freq, token_idx := i
-                            )
-                        )
-                    )
-                ),
-                lambda x: x.rel_freq < 1e-7
+            lambda x: x.rel_freq < 1e-4 AND x.rel_freq >= 5e-5
+        ) AS __unusual_candidates,
+        list_filter(
+            list_transform(
+                token_rel_freq_arr,
+                lambda x, i: struct_pack(
+                    rel_freq := x.rel_freq, token_idx := i, tok := x.tok
+                )
             ),
-            lambda x: x.tok
-        ) AS extremely_unusual_tokens_arr
+            lambda x: x.rel_freq < 1e-7
+        ) AS __extremely_unusual_candidates
     FROM {input}
     """
-    return sql
+
+    final_sql = """
+    SELECT
+        * EXCLUDE (__unusual_candidates, __extremely_unusual_candidates),
+        CASE
+            WHEN len(__unusual_candidates) <= 1
+                THEN list_transform(__unusual_candidates, lambda x: x.tok)
+            ELSE list_transform(list_sort(__unusual_candidates), lambda x: x.tok)
+        END AS unusual_tokens_arr,
+        CASE
+            WHEN len(__extremely_unusual_candidates) <= 1
+                THEN list_transform(__extremely_unusual_candidates, lambda x: x.tok)
+            ELSE list_transform(
+                list_sort(__extremely_unusual_candidates), lambda x: x.tok
+            )
+        END AS extremely_unusual_tokens_arr
+    FROM {filtered}
+    """
+
+    return [
+        CTEStep("filtered", filtered_sql),
+        CTEStep("final", final_sql),
+    ]
 
 
 @pipeline_stage(

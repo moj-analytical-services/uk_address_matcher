@@ -2315,7 +2315,7 @@ def test_resolve_memory_profile_rejects_unknown_value(con):
         ("16gb", None, 10, 4, 1_000_000),
         ("32gb", None, 10, 8, 5_000_000),
         ("64gb", None, 10, 12, 5_000_000),
-        ("uncapped", None, 1, None, None),
+        ("uncapped", None, 1, 64, None),
         ("64gb", 4, 4, 12, 5_000_000),
         ("16gb", 1, 1, 4, 1_000_000),
     ],

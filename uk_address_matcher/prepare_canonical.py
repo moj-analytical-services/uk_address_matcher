@@ -167,6 +167,7 @@ class _MemoryProfileSettings:
     cleaning_num_chunks: int
     export_max_threads: int | None
     attach_batch_rows: int | None
+    adjacent_batch_rows: int | None = 4_000_000
 
 
 _GIB = 1024**3
@@ -176,24 +177,28 @@ _MEMORY_PROFILES: dict[str, _MemoryProfileSettings] = {
         cleaning_num_chunks=10,
         export_max_threads=4,
         attach_batch_rows=1_000_000,
+        adjacent_batch_rows=4_000_000,
     ),
     "32gb": _MemoryProfileSettings(
         name="32gb",
         cleaning_num_chunks=10,
         export_max_threads=8,
         attach_batch_rows=5_000_000,
+        adjacent_batch_rows=4_000_000,
     ),
     "64gb": _MemoryProfileSettings(
         name="64gb",
         cleaning_num_chunks=10,
         export_max_threads=12,
         attach_batch_rows=5_000_000,
+        adjacent_batch_rows=4_000_000,
     ),
     "uncapped": _MemoryProfileSettings(
         name="uncapped",
         cleaning_num_chunks=1,
-        export_max_threads=None,
+        export_max_threads=64,
         attach_batch_rows=None,
+        adjacent_batch_rows=None,
     ),
 }
 
@@ -703,22 +708,37 @@ def prepare_canonical_folder(
         else cleaning_num_chunks
     )
     _validate_chunk_count(resolved_chunks, name="cleaning_num_chunks")
-    with _CanonicalIntermediates(con) as storage:
-        _prepare_canonical_folder(
-            data,
-            output_folder,
-            con=con,
-            num_of_chunks=resolved_chunks,
-            memory_profile_settings=resolved_profile,
-            output_chunk_count=output_chunk_count,
-            derive_distinguishing_wrt_adjacent_records=(
-                derive_distinguishing_wrt_adjacent_records
-            ),
-            overwrite=overwrite,
-            add_debug_features=add_debug_features,
-            show_progress=show_progress,
-            _storage=storage,
-        )
+    original_preserve_order: bool | None = None
+    try:
+        setting = con.execute(
+            "SELECT current_setting('preserve_insertion_order')"
+        ).fetchall()
+        if setting and isinstance(setting[0][0], bool):
+            original_preserve_order = setting[0][0]
+            if original_preserve_order:
+                con.execute("SET preserve_insertion_order = false").fetchall()
+    except Exception:
+        original_preserve_order = None
+    try:
+        with _CanonicalIntermediates(con) as storage:
+            _prepare_canonical_folder(
+                data,
+                output_folder,
+                con=con,
+                num_of_chunks=resolved_chunks,
+                memory_profile_settings=resolved_profile,
+                output_chunk_count=output_chunk_count,
+                derive_distinguishing_wrt_adjacent_records=(
+                    derive_distinguishing_wrt_adjacent_records
+                ),
+                overwrite=overwrite,
+                add_debug_features=add_debug_features,
+                show_progress=show_progress,
+                _storage=storage,
+            )
+    finally:
+        if original_preserve_order:
+            con.execute("SET preserve_insertion_order = true").fetchall()
 
 
 def _prepare_canonical_folder(
@@ -834,6 +854,7 @@ def _prepare_canonical_folder(
         _precleaned_addresses=True,
         _drop_columns=canonical_drop_columns,
         _owned_chunks=owned_chunks,
+        _adjacent_batch_rows=memory_profile_settings.adjacent_batch_rows,
         show_progress=progress_mode,
         _storage=_storage,
     )
@@ -872,13 +893,21 @@ def _prepare_canonical_folder(
         _stored_unique_address_ids=True,
         _storage=_storage,
     )
-    logger.debug("Canonical road blocking keys derived")
+    fuse_attach_into_export = (
+        memory_profile_settings.attach_batch_rows is None
+        and output_chunk_count == 1
+        and _storage is not None
+    )
+    addr_count = (
+        df_clean.count("*").fetchall()[0][0] if fuse_attach_into_export else None
+    )
     df_clean = _attach_canonical_features(
         df_clean,
         con,
         local_features.alias,
         road_features=road_features,
         batch_rows=memory_profile_settings.attach_batch_rows,
+        materialise=not fuse_attach_into_export,
         _storage=_storage,
     )
     canonical_output_relation = df_clean
@@ -888,7 +917,8 @@ def _prepare_canonical_folder(
         for column in canonical_storage_relation.columns
         if column not in canonical_drop_columns
     ]
-    addr_count = df_clean.count("*").fetchall()[0][0]
+    if addr_count is None:
+        addr_count = df_clean.count("*").fetchall()[0][0]
 
     # Write parquet files
     tf_path = (
