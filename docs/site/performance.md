@@ -51,35 +51,48 @@ The Hackney Council dataset is available [here](https://www.datadaptive.com/addr
 <summary>Expand to see the Hackney benchmarking script</summary>
 
 ```python
-from benchmarking.config.datasets import (
-    filter_dataset_to_canonical_labels,
-    load_dataset,
-)
-from benchmarking.settings import CANONICAL_PATH
-from benchmarking.utils.io import setup_connection
+from pathlib import Path
+
+import duckdb
 from uk_address_matcher import (
     AddressMatcher,
     ExactMatchStage,
     PeeledAddressStage,
     SplinkStage,
 )
-from uk_address_matcher.prepare_canonical import load_prepared_canonical_data
 
-canonical_filter = (
+canonical_prepared_path = "path_to_output_folder_from_ukam-os-builder_tool"
+hackney_path = "path_to_HACKNEY_CTBANDS_ONSUD_202507.csv"
+canonical_address_filter = (
     "lowertierlocalauthoritygsscode = 'E09000012' "
-    "AND substr(classificationcode, 1, 1) = 'R'"
+    "and substr(classificationcode, 1, 1) = 'R'"
 )
-con = setup_connection()
-messy = load_dataset(con, dataset_key="hackney")
-prepared = load_prepared_canonical_data(
-    CANONICAL_PATH, con, canonical_address_filter=canonical_filter
+
+con = duckdb.connect()
+canonical_addresses_path = str(
+    Path(canonical_prepared_path) / "ukam_canonical_addresses.parquet"
 )
-messy = filter_dataset_to_canonical_labels(con, messy, prepared.addresses)
+canonical_rows = con.read_parquet(canonical_addresses_path).filter(
+    canonical_address_filter
+)
+all_uprns = canonical_rows.select("unique_id as uprn")
+hackney_data = con.read_csv(hackney_path)
+
+df_messy = con.sql("""
+    select
+        propref as unique_id,
+        concat_ws(' ', addr1, addr2, addr3, addr4) as address_concat,
+        uprn as ukam_label,
+        postcode
+    from hackney_data
+    where uprn is not null
+      and uprn in (select uprn from all_uprns)
+""")
 
 result = AddressMatcher(
-    canonical_addresses=CANONICAL_PATH,
-    canonical_address_filter=canonical_filter,
-    addresses_to_match=messy,
+    canonical_addresses=canonical_prepared_path,
+    canonical_address_filter=canonical_address_filter,
+    addresses_to_match=df_messy,
     con=con,
     stages=[
         ExactMatchStage(True),
@@ -114,43 +127,48 @@ with the postcode set to `NULL` in the messy input before matching.
 <summary>Expand to see the postcode-suppressed benchmarking script</summary>
 
 ```python
-from benchmarking.config.datasets import (
-    filter_dataset_to_canonical_labels,
-    load_dataset,
-)
-from benchmarking.settings import CANONICAL_PATH
-from benchmarking.utils.io import setup_connection
+from pathlib import Path
+
+import duckdb
 from uk_address_matcher import (
     AddressMatcher,
     ExactMatchStage,
     PeeledAddressStage,
     SplinkStage,
 )
-from uk_address_matcher.prepare_canonical import load_prepared_canonical_data
 
-canonical_filter = (
+canonical_prepared_path = "path_to_output_folder_from_ukam-os-builder_tool"
+hackney_path = "path_to_HACKNEY_CTBANDS_ONSUD_202507.csv"
+canonical_address_filter = (
     "lowertierlocalauthoritygsscode = 'E09000012' "
-    "AND substr(classificationcode, 1, 1) = 'R'"
+    "and substr(classificationcode, 1, 1) = 'R'"
 )
-con = setup_connection()
-hackney = load_dataset(con, dataset_key="hackney")
-messy = con.sql("""
-    SELECT
-        unique_id,
-        address_concat,
-        ukam_label,
-        CAST(NULL AS VARCHAR) AS postcode
-    FROM hackney
+
+con = duckdb.connect()
+canonical_addresses_path = str(
+    Path(canonical_prepared_path) / "ukam_canonical_addresses.parquet"
+)
+canonical_rows = con.read_parquet(canonical_addresses_path).filter(
+    canonical_address_filter
+)
+all_uprns = canonical_rows.select("unique_id as uprn")
+hackney_data = con.read_csv(hackney_path)
+
+df_messy = con.sql("""
+    select
+        propref as unique_id,
+        concat_ws(' ', addr1, addr2, addr3, addr4) as address_concat,
+        uprn as ukam_label,
+        cast(null as varchar) as postcode
+    from hackney_data
+    where uprn is not null
+      and uprn in (select uprn from all_uprns)
 """)
-prepared = load_prepared_canonical_data(
-    CANONICAL_PATH, con, canonical_address_filter=canonical_filter
-)
-messy = filter_dataset_to_canonical_labels(con, messy, prepared.addresses)
 
 result = AddressMatcher(
-    canonical_addresses=CANONICAL_PATH,
-    canonical_address_filter=canonical_filter,
-    addresses_to_match=messy,
+    canonical_addresses=canonical_prepared_path,
+    canonical_address_filter=canonical_address_filter,
+    addresses_to_match=df_messy,
     con=con,
     stages=[
         ExactMatchStage(True),
@@ -184,35 +202,69 @@ The dataset is available [here](https://www.midsussex.gov.uk/housing-council-tax
 <summary>Expand to see the Mid Sussex benchmarking script</summary>
 
 ```python
-from benchmarking.config.datasets import (
-    filter_dataset_to_canonical_labels,
-    load_dataset,
-)
-from benchmarking.settings import CANONICAL_PATH
-from benchmarking.utils.io import setup_connection
+from pathlib import Path
+
+import duckdb
 from uk_address_matcher import (
     AddressMatcher,
     ExactMatchStage,
     PeeledAddressStage,
     SplinkStage,
 )
-from uk_address_matcher.prepare_canonical import load_prepared_canonical_data
 
-canonical_filter = (
+canonical_prepared_path = "path_to_output_folder_from_ukam-os-builder_tool"
+mid_sussex_path = "path_to_mid_sussex_business_rates.csv"
+canonical_address_filter = (
     "lowertierlocalauthoritygsscode = 'E07000228' "
-    "AND substr(classificationcode, 1, 1) = 'C'"
+    "and substr(classificationcode, 1, 1) = 'C'"
 )
-con = setup_connection()
-messy = load_dataset(con, dataset_key="mid_sussex")
-prepared = load_prepared_canonical_data(
-    CANONICAL_PATH, con, canonical_address_filter=canonical_filter
+
+con = duckdb.connect()
+canonical_addresses_path = str(
+    Path(canonical_prepared_path) / "ukam_canonical_addresses.parquet"
 )
-messy = filter_dataset_to_canonical_labels(con, messy, prepared.addresses)
+canonical_rows = con.read_parquet(canonical_addresses_path).filter(
+    canonical_address_filter
+)
+all_uprns = canonical_rows.select("unique_id as uprn")
+mid_sussex_data = con.read_csv(mid_sussex_path, all_varchar=True)
+
+df_messy = con.sql("""
+    with cleaned as (
+        select
+            nullif(nullif(trim("Property Reference"), ''), 'NULL')
+                as property_reference,
+            nullif(nullif(trim("UPRN"), ''), 'NULL') as uprn,
+            nullif(nullif(trim("Property Name 1"), ''), 'NULL')
+                as property_name_1,
+            nullif(nullif(trim("Property Name 2"), ''), 'NULL')
+                as property_name_2,
+            nullif(nullif(trim("Address 1"), ''), 'NULL') as address_1,
+            nullif(nullif(trim("Address 2"), ''), 'NULL') as address_2,
+            nullif(nullif(trim("Post Code"), ''), 'NULL') as postcode
+        from mid_sussex_data
+    )
+    select
+        property_reference as unique_id,
+        concat_ws(
+            ' ',
+            property_name_1,
+            property_name_2,
+            address_1,
+            address_2
+        ) as address_concat,
+        uprn as ukam_label,
+        postcode
+    from cleaned
+    where property_reference is not null
+      and uprn is not null
+      and uprn in (select uprn from all_uprns)
+""")
 
 result = AddressMatcher(
-    canonical_addresses=CANONICAL_PATH,
-    canonical_address_filter=canonical_filter,
-    addresses_to_match=messy,
+    canonical_addresses=canonical_prepared_path,
+    canonical_address_filter=canonical_address_filter,
+    addresses_to_match=df_messy,
     con=con,
     stages=[
         ExactMatchStage(True),
@@ -246,35 +298,48 @@ The raw council-tax file used for this benchmark is not publicly hosted here.
 <summary>Expand to see the Rhondda Cynon Taf benchmarking script</summary>
 
 ```python
-from benchmarking.config.datasets import (
-    filter_dataset_to_canonical_labels,
-    load_dataset,
-)
-from benchmarking.settings import CANONICAL_PATH
-from benchmarking.utils.io import setup_connection
+from pathlib import Path
+
+import duckdb
 from uk_address_matcher import (
     AddressMatcher,
     ExactMatchStage,
     PeeledAddressStage,
     SplinkStage,
 )
-from uk_address_matcher.prepare_canonical import load_prepared_canonical_data
 
-canonical_filter = (
+canonical_prepared_path = "path_to_output_folder_from_ukam-os-builder_tool"
+rhondda_path = "path_to_RHONDDA_CYNON_TAF_CTBANDS_ONSUD_202512.csv"
+canonical_address_filter = (
     "lowertierlocalauthoritygsscode = 'W06000016' "
-    "AND substr(classificationcode, 1, 1) = 'R'"
+    "and substr(classificationcode, 1, 1) = 'R'"
 )
-con = setup_connection()
-messy = load_dataset(con, dataset_key="rhondda")
-prepared = load_prepared_canonical_data(
-    CANONICAL_PATH, con, canonical_address_filter=canonical_filter
+
+con = duckdb.connect()
+canonical_addresses_path = str(
+    Path(canonical_prepared_path) / "ukam_canonical_addresses.parquet"
 )
-messy = filter_dataset_to_canonical_labels(con, messy, prepared.addresses)
+canonical_rows = con.read_parquet(canonical_addresses_path).filter(
+    canonical_address_filter
+)
+all_uprns = canonical_rows.select("unique_id as uprn")
+rhondda_data = con.read_csv(rhondda_path)
+
+df_messy = con.sql("""
+    select
+        propref as unique_id,
+        concat_ws(' ', addr1, addr2, addr3, addr4) as address_concat,
+        uprn as ukam_label,
+        postcode
+    from rhondda_data
+    where uprn is not null
+      and uprn in (select uprn from all_uprns)
+""")
 
 result = AddressMatcher(
-    canonical_addresses=CANONICAL_PATH,
-    canonical_address_filter=canonical_filter,
-    addresses_to_match=messy,
+    canonical_addresses=canonical_prepared_path,
+    canonical_address_filter=canonical_address_filter,
+    addresses_to_match=df_messy,
     con=con,
     stages=[
         ExactMatchStage(True),
@@ -308,35 +373,48 @@ The raw council-tax file used for this benchmark is not publicly hosted here.
 <summary>Expand to see the Aberdeenshire benchmarking script</summary>
 
 ```python
-from benchmarking.config.datasets import (
-    filter_dataset_to_canonical_labels,
-    load_dataset,
-)
-from benchmarking.settings import CANONICAL_PATH
-from benchmarking.utils.io import setup_connection
+from pathlib import Path
+
+import duckdb
 from uk_address_matcher import (
     AddressMatcher,
     ExactMatchStage,
     PeeledAddressStage,
     SplinkStage,
 )
-from uk_address_matcher.prepare_canonical import load_prepared_canonical_data
 
-canonical_filter = (
+canonical_prepared_path = "path_to_output_folder_from_ukam-os-builder_tool"
+aberdeenshire_path = "path_to_ABERDEENSHIRE_CTBANDS_ONSUD_202512.csv"
+canonical_address_filter = (
     "lowertierlocalauthoritygsscode = 'S12000034' "
-    "AND substr(classificationcode, 1, 1) = 'R'"
+    "and substr(classificationcode, 1, 1) = 'R'"
 )
-con = setup_connection()
-messy = load_dataset(con, dataset_key="aberdeenshire")
-prepared = load_prepared_canonical_data(
-    CANONICAL_PATH, con, canonical_address_filter=canonical_filter
+
+con = duckdb.connect()
+canonical_addresses_path = str(
+    Path(canonical_prepared_path) / "ukam_canonical_addresses.parquet"
 )
-messy = filter_dataset_to_canonical_labels(con, messy, prepared.addresses)
+canonical_rows = con.read_parquet(canonical_addresses_path).filter(
+    canonical_address_filter
+)
+all_uprns = canonical_rows.select("unique_id as uprn")
+aberdeenshire_data = con.read_csv(aberdeenshire_path)
+
+df_messy = con.sql("""
+    select
+        uprn as unique_id,
+        addr as address_concat,
+        uprn as ukam_label,
+        postcode
+    from aberdeenshire_data
+    where uprn is not null
+      and uprn in (select uprn from all_uprns)
+""")
 
 result = AddressMatcher(
-    canonical_addresses=CANONICAL_PATH,
-    canonical_address_filter=canonical_filter,
-    addresses_to_match=messy,
+    canonical_addresses=canonical_prepared_path,
+    canonical_address_filter=canonical_address_filter,
+    addresses_to_match=df_messy,
     con=con,
     stages=[
         ExactMatchStage(True),
