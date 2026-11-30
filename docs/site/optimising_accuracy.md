@@ -205,6 +205,29 @@ matcher = AddressMatcher(
 
 For guidance on choosing Splink thresholds, see [here](choosing_a_matching_threshold.md).
 
+### Balanced vs precision modes
+
+`SplinkStage` has an `acceptance_profile` setting that lets you choose between
+`"balanced"` and `"precision"` matching:
+
+```python
+SplinkStage(acceptance_profile="precision")
+```
+
+At present, the precision profile applies a stricter distinguishability
+requirement at lower match weights. This increases precision, with some loss
+of recall. The effect becomes smaller as the match-weight threshold increases.
+
+Across a combined 695,556-row test set from Hackney, Rhondda Cynon Taf,
+Aberdeenshire, Cornwall, and Gwynedd, the two profiles produced the following
+results:
+
+| MW | Balanced precision / recall | Precision mode precision / recall |
+|---:|---:|---:|
+| 10 | 99.20% / 98.03% | 99.51% / 97.17% |
+| 20 | 99.45% / 96.78% | 99.60% / 96.31% |
+| 30 | 99.70% / 92.64% | 99.73% / 92.54% |
+
 
 ## Stage API docs
 
