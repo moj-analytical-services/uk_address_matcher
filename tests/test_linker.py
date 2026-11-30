@@ -351,7 +351,7 @@ def test_align_numeric_range_columns_adds_typed_null_struct(duck_con):
     assert "lower_tf DOUBLE" in str(range_type)
 
 
-def test_packaged_distinguishing_token_comparison_has_exact_fixed_weights():
+def test_packaged_distinguishing_token_comparison_rewards_ordered_evidence():
     settings = _get_model_settings_dict()
     assert "additional_columns_to_retain" not in settings
     comparison = next(
@@ -377,12 +377,8 @@ def test_packaged_distinguishing_token_comparison_has_exact_fixed_weights():
     assert levels[1]["sql_condition"].startswith(
         "postcode_l = postcode_r AND list_slice("
     )
-    assert [
-        math.log2(level["m_probability"] / level["u_probability"]) for level in levels[1:]
-    ] == [
-        10.0,
-        0.0,
-    ]
+    assert levels[1]["m_probability"] > levels[1]["u_probability"]
+    assert levels[2]["m_probability"] <= levels[2]["u_probability"]
     assert all(
         level["fix_m_probability"] and level["fix_u_probability"] for level in levels[1:]
     )
@@ -410,7 +406,7 @@ def test_packaged_name_agreement_comparison_has_merged_levels():
     ]
 
 
-def test_packaged_inferred_road_comparison_is_positive_only():
+def test_packaged_inferred_road_comparison_rewards_agreement():
     settings = _get_model_settings_dict()
     comparison = next(
         comparison
@@ -424,8 +420,9 @@ def test_packaged_inferred_road_comparison_is_positive_only():
         "Exact inferred road agreement",
         "No exact inferred road agreement",
     ]
-    assert math.log2(levels[1]["m_probability"] / levels[1]["u_probability"]) == 2
-    assert levels[2]["m_probability"] == levels[2]["u_probability"] == 1
+    assert levels[0]["is_null_level"]
+    assert levels[1]["m_probability"] > levels[1]["u_probability"]
+    assert levels[2]["m_probability"] <= levels[2]["u_probability"]
 
 
 def test_legacy_canonical_gets_neutral_inferred_road_columns(duck_con):
@@ -656,15 +653,21 @@ def test_linker_keeps_inferred_road_scoring_with_additional_blocking_rules(duck_
     assert "inferred_road_top_2" not in comparison_columns
 
 
-def test_packaged_model_contains_the_promoted_road_blocking_rule():
+def test_packaged_model_includes_postcode_district_recovery_rules():
     settings = _get_model_settings_dict()
     packaged_rules = [
         rule["blocking_rule"]
         for rule in settings["blocking_rules_to_generate_predictions"]
     ]
 
-    assert len(packaged_rules) == 10
-    assert "map_contains(r.lk_level_by_alias" in packaged_rules[-1]
+    assert any("map_contains(r.lk_level_by_alias" in rule for rule in packaged_rules)
+    assert any(
+        "l.road_1_norm = r.road_1_norm" in rule
+        and "split_part(l.postcode, ' ', 1)" in rule
+        and "list_extract(l.unusual_tokens_arr, 1)" not in rule
+        for rule in packaged_rules
+    )
+    assert sum("left(l.road_1_norm, 4)" in rule for rule in packaged_rules) == 1
     assert not any("split_part(l.postcode, ' ', 2)" in rule for rule in packaged_rules)
     assert "l.numeric_token_1 = r.numeric_token_1 and l.postcode = r.postcode" not in (
         packaged_rules
@@ -674,6 +677,76 @@ def test_packaged_model_contains_the_promoted_road_blocking_rule():
         and "list_extract(l.unusual_tokens_arr, 1)" in rule
         for rule in packaged_rules
     )
+
+
+def test_packaged_r28_rule_matches_synthetic_road_variants(duck_con):
+    settings = _get_model_settings_dict()
+    r28_rules = [
+        rule["blocking_rule"]
+        for rule in settings["blocking_rules_to_generate_predictions"]
+        if "left(l.road_1_norm, 4)" in rule["blocking_rule"]
+    ]
+    assert len(r28_rules) == 1
+
+    matches = duck_con.sql(
+        f"""
+        WITH cases AS (
+            SELECT
+                test_id,
+                postcode_l,
+                numeric_token_l,
+                road_l,
+                postcode_r,
+                numeric_token_r,
+                road_r
+            FROM (VALUES
+                (1, 'ZZ1 1AA', '88', 'example road', 'ZZ1 9ZZ', '88', 'examply road'),
+                (2, 'ZZ1 1AA', '88', 'river view', 'ZZ1 9ZZ', '88', 'river view north'),
+                (3, 'ZZ1 1AA', '88', 'river view', 'ZZ1 9ZZ', '88', 'river xview'),
+                (4, 'ZZ1 1AA', '88', 'river xview', 'ZZ1 9ZZ', '88', 'river view'),
+                (5, 'ZZ1 1AA', '88', 'example road', 'YY1 9ZZ', '88', 'examply road'),
+                (6, 'ZZ1 1AA', '88', 'example road', 'ZZ1 9ZZ', '89', 'examply road')
+            ) AS values_table(
+                test_id,
+                postcode_l,
+                numeric_token_l,
+                road_l,
+                postcode_r,
+                numeric_token_r,
+                road_r
+            )
+        ),
+        left_rows AS (
+            SELECT
+                test_id,
+                postcode_l AS postcode,
+                numeric_token_l AS numeric_token_1,
+                road_l AS road_1_norm
+            FROM cases
+        ),
+        right_rows AS (
+            SELECT
+                test_id,
+                postcode_r AS postcode,
+                numeric_token_r AS numeric_token_1,
+                road_r AS road_1_norm
+            FROM cases
+        )
+        SELECT l.test_id, ({r28_rules[0]}) AS is_match
+        FROM left_rows AS l
+        JOIN right_rows AS r USING (test_id)
+        ORDER BY l.test_id
+        """
+    ).fetchall()
+
+    assert matches == [
+        (1, True),
+        (2, True),
+        (3, True),
+        (4, True),
+        (5, False),
+        (6, False),
+    ]
 
 
 def test_distinguishing_token_comparison_contributes_expected_match_weights(duck_con):
@@ -748,11 +821,19 @@ def test_distinguishing_token_comparison_contributes_expected_match_weights(duck
         if pair in expected_pairs:
             actual_weights[pair] = float(row["mw_distinguishing_ordered_signature"])
 
+    levels = next(
+        comparison["comparison_levels"]
+        for comparison in _get_model_settings_dict()["comparisons"]
+        if comparison["output_column_name"] == "distinguishing_ordered_signature"
+    )
+    ordered, fallback = [
+        math.log2(level["m_probability"] / level["u_probability"]) for level in levels[1:]
+    ]
     assert actual_weights == pytest.approx(
         {
-            frozenset(("c_all", "m_all")): 10.0,
-            frozenset(("c_some", "m_some")): 0.0,
-            frozenset(("c_some", "m_none")): 0.0,
+            frozenset(("c_all", "m_all")): ordered,
+            frozenset(("c_some", "m_some")): fallback,
+            frozenset(("c_some", "m_none")): fallback,
         }
     )
 
@@ -818,3 +899,59 @@ def test_get_linker_accepts_canonical_without_raw_address(
     """).fetchall()
         == []
     )
+
+
+@pytest.mark.parametrize(
+    ("retain_intermediate", "additional_columns", "custom_settings", "expected"),
+    [
+        (False, None, False, False),
+        (True, None, False, True),
+        (
+            False,
+            ["signature_score_map", "signature_unique_hits_map"],
+            False,
+            True,
+        ),
+        (False, None, True, True),
+    ],
+)
+def test_bundled_linker_only_retains_signature_maps_when_requested(
+    duck_con,
+    unresolved_matches,
+    canonical_without_raw_address,
+    retain_intermediate,
+    additional_columns,
+    custom_settings,
+    expected,
+):
+    messy = unresolved_matches.select(
+        "*, map(['100'], [40.0::DOUBLE]) AS signature_score_map, "
+        "map(['100'], [1::BIGINT]) AS signature_unique_hits_map, "
+        "'unused' AS unused_runtime_payload"
+    )
+    canonical = canonical_without_raw_address.select(
+        "*, 'unused' AS unused_runtime_payload"
+    )
+    settings = (
+        SettingsCreator.from_path_or_dict(_get_model_settings_dict())
+        if custom_settings
+        else None
+    )
+
+    linker = _get_linker(
+        messy,
+        canonical,
+        con=duck_con,
+        additional_columns_to_retain=additional_columns,
+        retain_intermediate_calculation_columns=retain_intermediate,
+        settings=settings,
+        project_input_columns=True,
+    )
+
+    retained = linker._settings_obj.as_dict()["additional_columns_to_retain"]
+    signature_maps = {"signature_score_map", "signature_unique_hits_map"}
+    assert signature_maps.issubset(retained) is expected
+    for frame in linker._input_tables_dict.values():
+        input_relation = duck_con.table(frame.physical_name)
+        assert signature_maps.issubset(input_relation.columns)
+        assert "unused_runtime_payload" not in input_relation.columns

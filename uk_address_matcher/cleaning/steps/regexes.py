@@ -9,6 +9,25 @@ def remove_brackets(input: str):
     return f"regexp_replace({input}, '[][()]', ' ', 'g')"
 
 
+def expand_ground_floor_shorthand(input: str):
+    leading_pattern = r"^(\s*)(G/F|GFL)(\s|,|$)"
+    after_flat_pattern = r"(\bFLAT\s+)(G/F|GFL)(\s|,|$)"
+    leading = rf"regexp_replace({input}, '{leading_pattern}', '\1GROUND FLOOR\3', 'g')"
+    after_flat = (
+        rf"regexp_replace({leading}, '{after_flat_pattern}', "
+        r"'\1GROUND FLOOR\3', 'g')"
+    )
+    return rf"regexp_replace({after_flat}, '\(GFL\)', 'GROUND FLOOR', 'g')"
+
+
+def normalise_spelled_flat_numbers(input: str):
+    building_number = r"(?:AT\s+)?\d{1,5}[A-Z]?(?:-\d{1,5}[A-Z]?)?"
+    one_pattern = rf"\b(F?FLAT|APARTMENT)\s+ONE\s+({building_number})\b"
+    two_pattern = rf"\b(F?FLAT|APARTMENT)\s+TWO\s+({building_number})\b"
+    one = rf"regexp_replace({input}, '{one_pattern}', '\1 1 \2', 'g')"
+    return rf"regexp_replace({one}, '{two_pattern}', '\1 2 \2', 'g')"
+
+
 def remove_apostrophes(input: str):
     return f"regexp_replace({input}, e'\\'', '', 'g')"
 
@@ -41,6 +60,15 @@ def merge_split_flat_number(input: str):
     """Merge zero-padded split flat numbers such as ``FLAT 3 02 AT``."""
     pattern = r"\b(F?FLAT)\s+(\d{1,2})\s+(0\d{1,3})\s+(AT\b)"
     return f"regexp_replace({input}, '{pattern}', '\\1 \\2\\3 \\4', 'g')"
+
+
+def split_subpremise_descriptor_number(input: str):
+    descriptors = (
+        r"F?FLAT|APARTMENT|NO|NUMBER|MAISONETTE|PENTHOUSE|UNIT|SUITE|OFFICE|"
+        r"WORKSHOP|WAREHOUSE|STUDIO|ROOMS?"
+    )
+    pattern = rf"\b({descriptors})(\d+[A-Z]?)\b"
+    return f"regexp_replace({input}, '{pattern}', '\\1 \\2', 'g')"
 
 
 def standarise_num_dash_num(input: str):
@@ -138,22 +166,19 @@ def standarise_num_letter(input: str):
     return f"regexp_replace({input}, '{regex_pattern}', '\\1\\2 ', 'g')"
 
 
+def join_room_identifier_suffix(input: str):
+    pattern = r"\b(ROOMS?\s+[A-Z]?\d{1,5})\s+([A-Z])\b"
+    return f"regexp_replace({input}, '{pattern}', '\\1\\2', 'g')"
+
+
+def move_flat_block_letter_before_number(input: str):
+    """Canonicalise a separated block letter before generic number-letter merging."""
+    regex_pattern = r"\b(F?FLAT)\s+(\d{1,4})\s+([A-Za-z])\s+BLOCK\b"
+    return f"regexp_replace({input}, '{regex_pattern}', 'BLOCK \\3 \\1 \\2', 'g')"
+
+
 def separate_letter_num(input: str):
-    """
-    Matches a single letter followed by a number (with or without spaces in between),
-    and replaces it with the letter followed by a space and the number.
-
-    Examples:
-        'C230' -> 'C 230'
-        'C 230' -> 'C 230'
-        'C  230' -> 'C 230'
-
-    Args:
-        input (str): The input string to process.
-
-    Returns:
-        str: The processed string with the letter and number separated by a space.
-    """
+    """Separate single-letter prefixes from numeric identifiers."""
     regex_pattern = (
         r"\b"  # Word boundary
         r"([A-Za-z])"  # Matches a single letter (A-Z or a-z)

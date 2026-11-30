@@ -10,6 +10,7 @@ from uk_address_matcher.cleaning.steps import (
     _clean_address_string_first_pass,
     _normalise_abbreviations_and_units,
     _parse_out_address_structure_premise,
+    _parse_out_numbers,
     _parse_out_sub_premise,
     _split_letter_dash_letter,
 )
@@ -264,6 +265,50 @@ def test_first_pass_normalises_unicode_punctuation_and_spacing(duck_con):
     ]
 
 
+def test_first_pass_expands_ground_floor_and_guarded_spelled_flat_numbers(duck_con):
+    input_rel = duck_con.sql(
+        """
+        SELECT * FROM (VALUES
+            ('G/F 18 SAMPLE STREET', 'GROUND FLOOR 18 SAMPLE STREET'),
+            ('GFL 18 SAMPLE STREET', 'GROUND FLOOR 18 SAMPLE STREET'),
+            ('FLAT G/F 18 SAMPLE STREET',
+             'FLAT GROUND FLOOR 18 SAMPLE STREET'),
+            ('FLAT (GFL) 18 SAMPLE STREET',
+             'FLAT GROUND FLOOR 18 SAMPLE STREET'),
+            ('FLAT ONE 18 SAMPLE STREET', 'FLAT 1 18 SAMPLE STREET'),
+            ('APARTMENT TWO AT 18 SAMPLE STREET',
+             'APARTMENT 2 AT 18 SAMPLE STREET'),
+            ('FLAT ONE THE OAK HOUSE 18 SAMPLE STREET',
+             'FLAT ONE THE OAK HOUSE 18 SAMPLE STREET')
+        ) AS t(clean_full_address, expected)
+        """
+    )
+    pipeline = create_sql_pipeline(
+        con=duck_con,
+        input_rel=input_rel,
+        stage_specs=[_clean_address_string_first_pass],
+    )
+
+    assert pipeline.run().project("clean_full_address, expected").fetchall() == [
+        ("GROUND FLOOR 18 SAMPLE STREET", "GROUND FLOOR 18 SAMPLE STREET"),
+        ("GROUND FLOOR 18 SAMPLE STREET", "GROUND FLOOR 18 SAMPLE STREET"),
+        (
+            "FLAT GROUND FLOOR 18 SAMPLE STREET",
+            "FLAT GROUND FLOOR 18 SAMPLE STREET",
+        ),
+        (
+            "FLAT GROUND FLOOR 18 SAMPLE STREET",
+            "FLAT GROUND FLOOR 18 SAMPLE STREET",
+        ),
+        ("FLAT 1 18 SAMPLE STREET", "FLAT 1 18 SAMPLE STREET"),
+        ("APARTMENT 2 AT 18 SAMPLE STREET", "APARTMENT 2 AT 18 SAMPLE STREET"),
+        (
+            "FLAT ONE THE OAK HOUSE 18 SAMPLE STREET",
+            "FLAT ONE THE OAK HOUSE 18 SAMPLE STREET",
+        ),
+    ]
+
+
 def test_first_pass_strips_latin_accents(duck_con):
     input_rel = duck_con.sql(
         """
@@ -457,6 +502,103 @@ def test_specific_phrase_aliases_expand_before_letter_dash_splitting(duck_con):
     ]
 
 
+def test_flat_block_letter_and_generated_floor_are_parsed_consistently(duck_con):
+    input_rel = duck_con.sql(
+        """
+        SELECT * FROM (VALUES
+            (
+                'input',
+                'FLAT 7 2ND FL BLOCK E EXAMPLE UNIVERSITY CAMPUS SAMPLE TOWN'
+            ),
+            (
+                'correct_raw',
+                'FLAT 7, E BLOCK, EXAMPLE ROAD, SAMPLE TOWN'
+            ),
+            (
+                'correct_generated',
+                'SECOND FLAT 7, E BLOCK, EXAMPLE ROAD, SAMPLE TOWN'
+            ),
+            (
+                'wrong_generated',
+                'FIRST BLOCK E FLAT 7, EXAMPLE HALL, EXAMPLE ROAD, SAMPLE TOWN'
+            ),
+            ('second_block', 'SECOND BLOCK E FLAT 7'),
+            ('first_block', 'FIRST BLOCK E FLAT 7'),
+            ('block_name', 'FIRST BLOCK MANAGEMENT 18 HIGH STREET')
+        ) AS t(unique_id, clean_full_address)
+        """
+    )
+    input_rel = input_rel.project("*, clean_full_address AS original_address_concat")
+    pipeline = create_sql_pipeline(
+        con=duck_con,
+        input_rel=input_rel,
+        stage_specs=[
+            _clean_address_string_first_pass,
+            _normalise_abbreviations_and_units,
+            _parse_out_sub_premise,
+            _parse_out_numbers,
+        ],
+    )
+
+    result = pipeline.run().project(
+        "unique_id, clean_full_address, flat_number, flat_letter, "
+        "flat_positional, flat_identity, numeric_tokens, floor_keys"
+    )
+    rows = {row[0]: row[1:] for row in result.fetchall()}
+
+    assert {key: row[-1] for key, row in rows.items()} == {
+        "input": ["SECOND"],
+        "correct_raw": [],
+        "correct_generated": ["SECOND"],
+        "wrong_generated": ["FIRST"],
+        "second_block": ["SECOND"],
+        "first_block": ["FIRST"],
+        "block_name": [],
+    }
+    assert rows["second_block"][1:4] == ("7", "E", "SECOND FLOOR")
+    assert rows["first_block"][1:4] == ("7", "E", "FIRST FLOOR")
+    assert rows["block_name"][3] == "BLOCK"
+
+    assert {
+        unique_id: (
+            flat_number,
+            flat_letter,
+            flat_positional,
+            flat_identity,
+            numeric_tokens,
+        )
+        for unique_id, (
+            _,
+            flat_number,
+            flat_letter,
+            flat_positional,
+            flat_identity,
+            numeric_tokens,
+            _,
+        ) in rows.items()
+        if unique_id in {"input", "correct_raw", "correct_generated", "wrong_generated"}
+    } == {
+        "input": ("7", "E", "SECOND FLOOR", "7_E_SECOND FLOOR", ["7"]),
+        "correct_raw": ("7", "E", "BLOCK", "7_E_BLOCK", ["7"]),
+        "correct_generated": (
+            "7",
+            "E",
+            "SECOND FLOOR",
+            "7_E_SECOND FLOOR",
+            ["7"],
+        ),
+        "wrong_generated": (
+            "7",
+            "E",
+            "FIRST FLOOR",
+            "7_E_FIRST FLOOR",
+            ["7"],
+        ),
+    }
+    assert "7E BLOCK" not in rows["correct_raw"][0]
+    assert "7E BLOCK" not in rows["correct_generated"][0]
+
+
 def test_exclusion_phrases_do_not_create_unit_or_premise_features(duck_con):
     input_rel = duck_con.sql(
         """
@@ -532,6 +674,133 @@ def test_full_cleaning_queue_preserves_underscore_split_before_expansion(duck_co
     assert pipeline.run().project("clean_full_address_tokens").fetchall() == [
         (["EXCLUDING", "BASEMENT", "41", "TEST", "ROAD", "LONDON"],)
     ]
+
+
+def test_floor_abbreviations_and_attached_identifiers_are_normalised(duck_con):
+    input_rel = duck_con.sql(
+        """
+        SELECT * FROM (VALUES
+            ('floor-right', 1, '1FR, 30 SAMPLE STREET', NULL),
+            ('floor-left', 2, '1FL, 30 SAMPLE STREET', NULL),
+            ('apartment', 3, 'APARTMENT10A 270 EXAMPLE ROAD', NULL),
+            ('flat', 4, 'FLAT10A 270 EXAMPLE ROAD', NULL)
+        ) AS t(unique_id, ukam_address_id, address_concat, postcode)
+        """
+    )
+    pipeline = create_sql_pipeline(
+        con=duck_con,
+        input_rel=input_rel,
+        stage_specs=[
+            *QUEUE_CLEAN_FULL_ADDRESS,
+            _parse_out_sub_premise,
+        ],
+    )
+
+    rows = {
+        row[0]: row[1:]
+        for row in pipeline.run()
+        .project("unique_id, clean_full_address, sub_premise_identifier")
+        .fetchall()
+    }
+
+    assert {unique_id: cleaned for unique_id, (cleaned, _) in rows.items()} == {
+        "floor-right": "FIRST FLOOR RIGHT 30 SAMPLE STREET",
+        "floor-left": "FIRST FLOOR LEFT 30 SAMPLE STREET",
+        "apartment": "APARTMENT 10A 270 EXAMPLE ROAD",
+        "flat": "FLAT 10A 270 EXAMPLE ROAD",
+    }
+    assert rows["apartment"][1] == rows["flat"][1] == "10A"
+
+
+def test_full_cleaning_queue_splits_compact_number_markers(duck_con):
+    input_rel = duck_con.sql("""
+        SELECT * FROM (VALUES
+            ('no2', 'NO2 FABLE ROAD', 'ZZ1 1ZZ'),
+            ('no12a', 'NO12A FABLE ROAD', 'ZZ1 1ZZ'),
+            ('dotted', 'NO.2 FABLE ROAD', 'ZZ1 1ZZ'),
+            ('embedded', 'ANNO2 FABLE ROAD', 'ZZ1 1ZZ'),
+            ('number2', 'NUMBER2 FABLE ROAD', 'ZZ1 1ZZ'),
+            ('number12a', 'NUMBER12A FABLE ROAD', 'ZZ1 1ZZ'),
+            ('embedded_number', 'ANUMBER2 FABLE ROAD', 'ZZ1 1ZZ')
+        ) AS rows(unique_id, address_concat, postcode)
+    """)
+    pipeline = create_sql_pipeline(
+        con=duck_con,
+        input_rel=input_rel,
+        stage_specs=QUEUE_CLEAN_FULL_ADDRESS,
+    )
+
+    rows = (
+        pipeline.run()
+        .project("unique_id, clean_full_address, clean_full_address_tokens")
+        .order("unique_id")
+        .fetchall()
+    )
+
+    assert rows == [
+        ("dotted", "NO 2 FABLE ROAD", ["NO", "2", "FABLE", "ROAD"]),
+        ("embedded", "ANNO2 FABLE ROAD", ["ANNO2", "FABLE", "ROAD"]),
+        ("embedded_number", "ANUMBER2 FABLE ROAD", ["ANUMBER2", "FABLE", "ROAD"]),
+        ("no12a", "NO 12A FABLE ROAD", ["NO", "12A", "FABLE", "ROAD"]),
+        ("no2", "NO 2 FABLE ROAD", ["NO", "2", "FABLE", "ROAD"]),
+        ("number12a", "NUMBER 12A FABLE ROAD", ["NUMBER", "12A", "FABLE", "ROAD"]),
+        ("number2", "NUMBER 2 FABLE ROAD", ["NUMBER", "2", "FABLE", "ROAD"]),
+    ]
+
+
+def test_numeric_room_identifiers_are_promoted_safely(duck_con):
+    input_rel = duck_con.sql(
+        """
+        SELECT * FROM (VALUES
+            ('room-floor', 1, 'SECOND FLOOR ROOM 204 E', NULL),
+            ('explicit-flat', 2, 'FLAT B ROOM 201 E 27 EXAMPLE ROAD', NULL),
+            ('multiple-rooms', 3, 'ROOMS 201 E AND 202 F 27 EXAMPLE ROAD', NULL),
+            ('letter-room', 4, 'ROOM E 27 EXAMPLE ROAD', NULL)
+        ) AS t(unique_id, ukam_address_id, address_concat, postcode)
+        """
+    )
+    pipeline = create_sql_pipeline(
+        con=duck_con,
+        input_rel=input_rel,
+        stage_specs=[
+            *QUEUE_CLEAN_FULL_ADDRESS,
+            _parse_out_sub_premise,
+        ],
+    )
+
+    rows = {
+        row[0]: row[1:]
+        for row in pipeline.run()
+        .project(
+            "unique_id, clean_full_address, premise_keys, sub_premise_role, "
+            "sub_premise_marker_token, sub_premise_explicit_identifier, "
+            "sub_premise_identifier, flat_identity"
+        )
+        .fetchall()
+    }
+
+    assert rows["room-floor"] == (
+        "SECOND FLOOR ROOM 204E",
+        {"ROOM": ["204E"]},
+        "ROOM",
+        "ROOM",
+        "204E",
+        "204E",
+        "__SECOND FLOOR",
+    )
+    assert rows["explicit-flat"][1:] == (
+        {"ROOM": ["201E"]},
+        "FLAT",
+        "FLAT",
+        "B",
+        "B",
+        "_B_",
+    )
+    assert rows["multiple-rooms"][1] == {"ROOM": ["201E", "202F"]}
+    assert rows["letter-room"][1] == {"ROOM": ["E"]}
+    assert all(
+        rows[room_id][2] != "ROOM" for room_id in ("multiple-rooms", "letter-room")
+    )
 
 
 def test_parenthetical_name_is_cleaned_before_inverted_indexing(duck_con):
