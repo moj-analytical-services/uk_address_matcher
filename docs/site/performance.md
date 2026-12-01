@@ -11,13 +11,12 @@ Note that runtimes depend on whether the canonical data covers a local council r
 | 1. Create data package and API key | 5 minutes | 5 minutes |
 | 2. Install Python, uv, and `uk_address_matcher` | 5 minutes | 5 minutes |
 | 3. Download and process OS data into a flat file | 5 seconds[^1] | 4 minutes[^2] |
-| 4. Pre-process indexes, features, road catalogue, and road keys | Not necessary | About 10 minutes[^3] |
+| 4. Pre-process indexes, features, road catalogue, and road keys | Not necessary | About 10 minutes |
 | 5. Match 100,000 records | 18 seconds | 30 seconds |
 | Total one-off setup (steps 1-4) | About 10 min 20 sec[^4] | About 42 minutes[^4] |
 
 [^1]: Plus ~15 seconds to download the data.
 [^2]: Plus ~18 minutes to download the data.
-[^3]: See [Canonical preparation runtime](#canonical-preparation-runtime).
 [^4]: Approximate total from the component timings above, including download time
     and excluding the matching step.
 
@@ -439,8 +438,3 @@ The full precision-recall curves are shown below:
     "schema-url": "assets/charts/aberdeenshire_precision_recall.json"
 }
 ```
-
-## Canonical preparation runtime
-
-The v2.0.0.dev3 release validation processed 73,058,999 canonical rows in
-**about 10 minutes**.
