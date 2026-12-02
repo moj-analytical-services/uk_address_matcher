@@ -49,6 +49,8 @@ PREPARED_ADDRESSES_FILENAME = "ukam_canonical_addresses.parquet"
 PREPARED_ADDRESSES_CHUNK_DIRNAME = "ukam_canonical_addresses_chunks"
 PREPARED_TERM_FREQUENCIES_FILENAME = "ukam_term_frequencies.parquet"
 PREPARED_INVERTED_INDEX_FILENAME = "ukam_inverted_index.parquet"
+PREPARED_MINHASH_INDEX_FILENAME = "ukam_minhash_index.parquet"
+PREPARED_MINHASH_WORDS_FILENAME = "ukam_minhash_words.parquet"
 ROADLIKE_PLACES_FILENAME = "roadlike_places.parquet"
 MANIFEST_FILENAME = "ukam_manifest.json"
 CHUNK_FILE_INDEX_DIGITS = 5
@@ -58,12 +60,14 @@ REQUIRED_FILES = [
     PREPARED_TERM_FREQUENCIES_FILENAME,
     PREPARED_INVERTED_INDEX_FILENAME,
 ]
+_MINHASH_FILES = (PREPARED_MINHASH_INDEX_FILENAME, PREPARED_MINHASH_WORDS_FILENAME)
 
 # All files managed by the preparation step (parquets + manifest + temps)
 _MANAGED_FILES = [
     PREPARED_ADDRESSES_FILENAME,
     PREPARED_ADDRESSES_CHUNK_DIRNAME,
     *REQUIRED_FILES,
+    *_MINHASH_FILES,
     ROADLIKE_PLACES_FILENAME,
     MANIFEST_FILENAME,
     f"{MANIFEST_FILENAME}.tmp",
@@ -101,6 +105,9 @@ _INVERTED_INDEX_PARQUET_SETTINGS = _ParquetArtefactSettings(
         "unique_ids",
         "key",
     ),
+)
+_MINHASH_INDEX_PARQUET_SETTINGS = _ParquetArtefactSettings(
+    compression_level=9, order_by=("key", "band_mask")
 )
 
 # Columns that are not needed after preparation and therefore not persisted.
@@ -249,6 +256,7 @@ def _remote_output_exists(
         join_remote_path(folder_uri, PREPARED_INVERTED_INDEX_FILENAME),
         join_remote_path(folder_uri, PREPARED_ADDRESSES_FILENAME),
         join_remote_path(folder_uri, f"{PREPARED_ADDRESSES_CHUNK_DIRNAME}/*.parquet"),
+        *(join_remote_path(folder_uri, name) for name in _MINHASH_FILES),
     ]
 
     for candidate_path in candidate_paths:
@@ -525,6 +533,7 @@ def _build_manifest(
     files_meta: dict[str, dict[str, object]],
     row_counts: dict[str, int],
     preparation_options: dict[str, object],
+    minhash: dict[str, int | str],
 ) -> dict[str, object]:
     """Build the manifest payload shared by local and remote writers."""
     from uk_address_matcher import __version__
@@ -549,6 +558,7 @@ def _build_manifest(
             "name": BASE_INDEX_PORTFOLIO.name,
             "physical_indexes": physical_indexes,
         },
+        "minhash": minhash,
         "files": files_meta,
     }
 
@@ -568,17 +578,15 @@ def prepare_canonical_folder(
     """Prepare canonical data and persist to a folder for later use.
 
     Performs address cleaning and tokenisation, term frequency computation,
-    postcode-distinguishing name statistics, and inverted index generation.
-    Writes two Parquet files, canonical
-    addresses (single-file or chunked), and a manifest
-    to `output_folder`:
+    postcode-distinguishing name statistics, and index generation.
+    Writes the following artefacts to `output_folder`:
 
-                - `ukam_canonical_addresses.parquet` — cleaned and tokenised addresses,
-                    or `ukam_canonical_addresses_chunks/` containing
-                    `canonical_addresses_chunk_XXXXX_of_YYYYY.parquet` files with
-                    contiguous ranges of the globally ordered canonical IDs.
+    - `ukam_canonical_addresses.parquet` — cleaned and tokenised addresses,
+      or `ukam_canonical_addresses_chunks/` containing globally ordered chunks.
     - `ukam_term_frequencies.parquet` — term frequency lookup table
     - `ukam_inverted_index.parquet` — inverted index for candidate retrieval
+    - `ukam_minhash_index.parquet` and `ukam_minhash_words.parquet` — compact
+      weighted MinHash and rare-word postings with their shared dictionary
     - `ukam_manifest.json` — provenance metadata (version, row counts, hashes)
 
     Args:
@@ -650,6 +658,7 @@ def _prepare_canonical_folder(
         _attach_canonical_features,
         _derive_postcode_features,
         _derive_term_frequencies_from_precleaned,
+        _derive_word_minhash,
         clean_data_pre_term_frequencies,
         derive_inverted_index,
         prepare_data_for_matching,
@@ -684,7 +693,11 @@ def _prepare_canonical_folder(
     else:
         assert output_folder_path is not None
         if output_folder_path.exists() and not overwrite:
-            existing = [f for f in REQUIRED_FILES if (output_folder_path / f).exists()]
+            existing = [
+                f
+                for f in (*REQUIRED_FILES, *_MINHASH_FILES)
+                if (output_folder_path / f).exists()
+            ]
             if _resolve_canonical_parquet_paths(output_folder_path):
                 existing.append("canonical_addresses")
             if existing:
@@ -753,6 +766,36 @@ def _prepare_canonical_folder(
         _storage=_storage,
     )
     base_inverted_index_rows = inverted_index.count("*").fetchall()[0][0]
+    minhash_files: list[tuple[str | Path, list[str], int]] = []
+    logger.info("Building canonical R07+R15 MinHash sidecar")
+    with _derive_word_minhash(
+        df_clean, con, num_of_chunks=num_of_chunks, native_storage=_storage is None
+    ) as (words, postings, minhash):
+        minhash = minhash | {
+            "dictionary_file": PREPARED_MINHASH_WORDS_FILENAME,
+            "index_file": PREPARED_MINHASH_INDEX_FILENAME,
+        }
+        for name, relation, settings in (
+            (
+                PREPARED_MINHASH_WORDS_FILENAME,
+                words,
+                _ParquetArtefactSettings(compression_level=9, order_by=("word_id",)),
+            ),
+            (
+                PREPARED_MINHASH_INDEX_FILENAME,
+                postings,
+                _MINHASH_INDEX_PARQUET_SETTINGS,
+            ),
+        ):
+            path = (
+                join_remote_path(str(output_folder_uri), name)
+                if output_is_remote
+                else Path(output_folder) / name
+            )
+            _write_parquet_artefact(con, relation, path, settings=settings)
+            minhash_files.append(
+                (path, relation.columns, relation.count("*").fetchall()[0][0])
+            )
     roadlike_places, local_features, updated_inverted_index = _derive_postcode_features(
         df_clean,
         con,
@@ -928,6 +971,17 @@ def _prepare_canonical_folder(
     )
     preparation_options = {"add_debug_features": add_debug_features}
     artefact_paths: list[str | Path] = [*canonical_paths, tf_path, idx_path]
+    for (path, columns, count), metric in zip(
+        minhash_files, ("minhash_words", "minhash_index")
+    ):
+        name = (
+            path.name
+            if isinstance(path, Path)
+            else relative_remote_path(str(output_folder_uri), path)
+        )
+        artefact_paths.append(path)
+        artefact_columns[name] = columns
+        manifest_row_counts[metric] = count
     if roadlike_places is not None:
         roadlike_count = roadlike_places.count("*").fetchall()[0][0]
         manifest_row_counts["roadlike_places"] = roadlike_count
@@ -941,6 +995,7 @@ def _prepare_canonical_folder(
             artefact_columns=artefact_columns,
             row_counts=manifest_row_counts,
             preparation_options=preparation_options,
+            minhash=minhash,
         )
     else:
         _write_manifest_local(
@@ -950,6 +1005,7 @@ def _prepare_canonical_folder(
             artefact_columns=artefact_columns,
             row_counts=manifest_row_counts,
             preparation_options=preparation_options,
+            minhash=minhash,
         )
 
     logger.info("Prepared canonical artefacts written to '%s'", output_folder)
@@ -963,6 +1019,7 @@ def _write_manifest_local(
     artefact_columns: dict[str, list[str]],
     row_counts: dict[str, int],
     preparation_options: dict[str, object],
+    minhash: dict[str, int | str],
 ) -> None:
     """Write a JSON manifest recording provenance information.
 
@@ -986,6 +1043,7 @@ def _write_manifest_local(
         files_meta=files_meta,
         row_counts=row_counts,
         preparation_options=preparation_options,
+        minhash=minhash,
     )
 
     # Atomic write: write to a temp file then replace
@@ -1004,6 +1062,7 @@ def _write_manifest_remote(
     artefact_columns: dict[str, list[str]],
     row_counts: dict[str, int],
     preparation_options: dict[str, object],
+    minhash: dict[str, int | str],
 ) -> None:
     """Write a JSON manifest to a remote folder via DuckDB COPY."""
     import duckdb as _duckdb
@@ -1022,6 +1081,7 @@ def _write_manifest_remote(
         files_meta=files_meta,
         row_counts=row_counts,
         preparation_options=preparation_options,
+        minhash=minhash,
     )
 
     manifest_table = f"__ukam_manifest_{uuid4().hex}"
@@ -1033,7 +1093,7 @@ def _write_manifest_remote(
             "SELECT ? AS ukam_version, ? AS created_at, "
             "? AS created_with_duckdb_version, "
             "?::JSON AS row_counts, ?::JSON AS preparation_options, "
-            "?::JSON AS inverted_index_portfolio, ?::JSON AS files"
+            "?::JSON AS inverted_index_portfolio, ?::JSON AS files, ?::JSON AS minhash"
         ),
         [
             manifest["ukam_version"],
@@ -1043,6 +1103,7 @@ def _write_manifest_remote(
             json.dumps(manifest["preparation_options"]),
             json.dumps(manifest["inverted_index_portfolio"]),
             json.dumps(manifest["files"]),
+            json.dumps(manifest["minhash"]),
         ],
     ).fetchall()
     try:

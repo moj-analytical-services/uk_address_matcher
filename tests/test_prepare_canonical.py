@@ -1,7 +1,9 @@
+import hashlib
 import io
 import json
 import logging
 import tempfile
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -90,6 +92,19 @@ def _fake_relation(*, columns: list[str], row_count: int) -> MagicMock:
 
 
 @pytest.fixture
+def mock_remote_minhash(monkeypatch):
+    words = _fake_relation(columns=["word_id", "word", "df"], row_count=4)
+    postings = _fake_relation(columns=["key", "band_mask", "unique_ids"], row_count=5)
+    monkeypatch.setattr(
+        chunking_strategies,
+        "_derive_word_minhash",
+        lambda *args, **kwargs: nullcontext(
+            (words, postings, {"representation": "R07+R15"})
+        ),
+    )
+
+
+@pytest.fixture
 def con():
     return duckdb.connect(database=":memory:")
 
@@ -150,6 +165,22 @@ def test_prepare_creates_expected_files(prepared_folder, con):
     assert (prepared_folder / "ukam_inverted_index.parquet").exists()
     assert (prepared_folder / "roadlike_places.parquet").exists()
     assert (prepared_folder / "ukam_manifest.json").exists()
+    manifest = json.loads((prepared_folder / "ukam_manifest.json").read_text())
+    assert manifest["minhash"]["representation"] == "R07+R15"
+    assert manifest["minhash"]["canonical_aliases"] == len(CANONICAL_RECORDS)
+    for kind, field in (("index", "index_file"), ("words", "dictionary_file")):
+        filename = manifest["minhash"][field]
+        path = prepared_folder / filename
+        meta = manifest["files"][filename]
+        relation = con.read_parquet(str(path))
+        assert meta["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+        assert meta["size_bytes"] == path.stat().st_size
+        assert meta["columns"] == relation.columns
+        assert (
+            manifest["row_counts"][f"minhash_{kind}"]
+            == relation.count("*").fetchall()[0][0]
+        )
+    assert not list(prepared_folder.rglob("manifest.json"))
     stored_columns = con.read_parquet(
         str(prepared_folder / "ukam_canonical_addresses.parquet")
     ).columns
@@ -172,6 +203,52 @@ def test_prepare_creates_expected_files(prepared_folder, con):
         "floor_keys",
         "floor_scope_uncertain",
     }.issubset(prepared.addresses.columns)
+
+
+def test_word_minhash_caps_distinct_ids_across_cleaning_chunks(con):
+    source = con.sql("""
+        SELECT id::INTEGER AS ukam_address_id, unique_id,
+            words AS clean_full_address_tokens
+        FROM range(1, 20001) r(id)
+        LEFT JOIN (VALUES
+            (1, 'A', ['OAK', 'OAK']), (2, 'A', ['OAK']), (3, 'B', ['OAK']),
+            (10001, 'C', ['OAK']), (10002, 'D', ['OAK']), (10003, 'E', ['OAK']),
+            (4, 'A', ['WIDE']), (5, 'B', ['WIDE']), (6, 'C', ['WIDE']),
+            (10004, 'D', ['WIDE']), (10005, 'E', ['WIDE']), (10006, 'F', ['WIDE']),
+            (7, 'G', ['SINGLE', 'FALLBACK']), (10007, 'H', ['FALLBACK']),
+            (8, 'START1', ['ZEBRA', 'ALPHA']), (9, 'END', ['ALPHA', 'ZEBRA']),
+            (10, NULL, ['UNPOSTED', 'UNPOSTED', '', NULL]),
+            (10008, 'START2', ['ZEBRA', 'ALPHA'])
+        ) v(id, unique_id, words) USING (id)
+    """)
+
+    def build(chunks):
+        with chunking_strategies._derive_word_minhash(
+            source, con, num_of_chunks=chunks
+        ) as (words, index, info):
+            return words.order("word_id").fetchall(), index.fetchall(), info
+
+    words, index, info = build(2)
+    single_words, single_index, _ = build(1)
+    assert words == single_words
+    assert sorted(index) == sorted(single_index)
+    ids = {word: word_id for word_id, word, _ in words}
+    assert {word: df for _, word, df in words} == {
+        "ALPHA": 3,
+        "OAK": 6,
+        "WIDE": 6,
+        "FALLBACK": 2,
+        "SINGLE": 1,
+        "UNPOSTED": 1,
+        "ZEBRA": 3,
+    }
+    oak_pair = (ids["OAK"] << info["word_id_bits"]) | ids["OAK"]
+    wide_pair = (ids["WIDE"] << info["word_id_bits"]) | ids["WIDE"]
+    assert (oak_pair, 15, ["A", "B", "C", "D", "E"]) in index
+    assert not any(key in (ids["WIDE"], wide_pair) for key, _, _ in index)
+    assert (ids["FALLBACK"], 16, ["G", "H"]) in index
+    assert (ids["ZEBRA"], 16, ["START1", "START2"]) in index
+    assert (ids["ALPHA"], 16, ["END"]) in index
 
 
 @pytest.mark.parametrize(
@@ -1448,7 +1525,9 @@ def test_prepare_overwrite_true_succeeds(con, canonical_data):
 
 
 @pytest.mark.parametrize("add_debug_features", [False, True])
-def test_prepare_remote_csv_input_writes_remote_output(monkeypatch, add_debug_features):
+def test_prepare_remote_csv_input_writes_remote_output(
+    monkeypatch, add_debug_features, mock_remote_minhash
+):
     from uk_address_matcher.cleaning import chunking_strategies
 
     con = MagicMock()
@@ -1513,7 +1592,6 @@ def test_prepare_remote_csv_input_writes_remote_output(monkeypatch, add_debug_fe
         "uk_address_matcher.cleaning.chunking_strategies._attach_canonical_features",
         feature_attachment,
     )
-
     prepare_canonical_folder(
         "s3://bucket/input/canonical.csv",
         "s3://bucket/output/prepared",
@@ -1541,7 +1619,9 @@ def test_prepare_remote_csv_input_writes_remote_output(monkeypatch, add_debug_fe
         sql for sql in parquet_copies if "ukam_inverted_index.parquet" in sql
     ]
     other_copies = [
-        sql for sql in parquet_copies if "ukam_inverted_index.parquet" not in sql
+        sql
+        for sql in parquet_copies
+        if "ukam_inverted_index.parquet" not in sql and "ukam_minhash_" not in sql
     ]
     assert len(inverted_index_copies) == 1
     assert "COMPRESSION_LEVEL 9" in inverted_index_copies[0]
@@ -1556,6 +1636,8 @@ def test_prepare_remote_csv_input_writes_remote_output(monkeypatch, add_debug_fe
     assert _written("s3://bucket/output/prepared/ukam_inverted_index.parquet")
     assert _written("s3://bucket/output/prepared/ukam_canonical_addresses.parquet")
     assert _written("s3://bucket/output/prepared/roadlike_places.parquet")
+    assert _written("s3://bucket/output/prepared/ukam_minhash_index.parquet")
+    assert _written("s3://bucket/output/prepared/ukam_minhash_words.parquet")
     assert any(
         "ukam_manifest.json" in call.args[0]
         for call in con.execute.call_args_list
@@ -1569,10 +1651,17 @@ def test_prepare_remote_csv_input_writes_remote_output(monkeypatch, add_debug_fe
     assert manifest_parameters[0][4] == json.dumps(
         {"add_debug_features": add_debug_features}
     )
+    assert (
+        json.loads(manifest_parameters[0][7])["index_file"]
+        == "ukam_minhash_index.parquet"
+    )
+    assert json.loads(manifest_parameters[0][3])["minhash_index"] == 5
 
 
 @pytest.mark.parametrize("add_debug_features", [False, True])
-def test_prepare_remote_output_writes_chunked_paths(monkeypatch, add_debug_features):
+def test_prepare_remote_output_writes_chunked_paths(
+    monkeypatch, add_debug_features, mock_remote_minhash
+):
     from uk_address_matcher.cleaning import chunking_strategies
 
     con = MagicMock()
@@ -1791,13 +1880,23 @@ def test_overwrite_clears_stale_files(con, canonical_data):
         stale_chunk_dir = Path(tmp) / "ukam_canonical_addresses_chunks"
         stale_chunk_dir.mkdir(parents=True, exist_ok=True)
         (stale_chunk_dir / "old_chunk.parquet").write_text("stale")
+        minhash_index = Path(tmp) / "ukam_minhash_index.parquet"
+        minhash_index.write_text("stale")
 
         prepare_canonical_folder(
-            canonical_data, output_folder=tmp, con=con, overwrite=True
+            canonical_data,
+            output_folder=tmp,
+            con=con,
+            overwrite=True,
         )
 
         assert not stale.exists()
         assert not stale_chunk_dir.exists()
+        manifest = json.loads((Path(tmp) / "ukam_manifest.json").read_text())
+        assert (
+            manifest["row_counts"]["minhash_index"]
+            == con.read_parquet(str(minhash_index)).count("*").fetchall()[0][0]
+        )
         assert (Path(tmp) / "ukam_manifest.json").exists()
         assert (Path(tmp) / "ukam_canonical_addresses.parquet").exists()
 
