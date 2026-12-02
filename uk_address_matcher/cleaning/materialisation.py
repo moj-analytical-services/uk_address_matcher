@@ -14,6 +14,48 @@ from uk_address_matcher.sql_pipeline.helpers import (
 )
 
 
+def _materialise_relation(
+    con: DuckDBPyConnection,
+    relation: DuckDBPyRelation,
+    table_name: str,
+    *,
+    _storage: _CanonicalIntermediates | None = None,
+    append: bool = False,
+    temporary: bool = False,
+    partition_by: str | None = None,
+    order_by: str | None = None,
+) -> DuckDBPyRelation:
+    if not append:
+        _drop_materialised_relation(con, table_name, _storage)
+    if _storage is not None:
+        return _storage.write(
+            relation,
+            table_name,
+            append=append,
+            partition_by=partition_by,
+            order_by=order_by,
+        )
+    if append:
+        relation.insert_into(table_name)
+    else:
+        temporary_sql = "TEMPORARY " if temporary else ""
+        con.execute(
+            f"CREATE {temporary_sql}TABLE {table_name} AS {relation.sql_query()}"
+        ).fetchall()
+    return con.table(table_name)
+
+
+def _drop_materialised_relation(
+    con: DuckDBPyConnection,
+    table_name: str,
+    _storage: _CanonicalIntermediates | None = None,
+) -> None:
+    if _storage is not None:
+        _storage.drop(table_name)
+    else:
+        _drop_table_and_registered_aliases(con, table_name)
+
+
 def _parquet_preserves_type(kind) -> bool:
     # Parquet silently converts HUGEINT to DOUBLE, including inside nested types.
     # Fixed-size arrays, enums and other unproven types also remain native.
