@@ -1183,8 +1183,9 @@ def _derive_term_frequencies_from_precleaned(
 
 
 def _word_minhash_keys_sql(source: str, priorities: str, word_id_bits: int) -> str:
+    word_id_mask = (1 << word_id_bits) - 1
     winners = ", ".join(
-        f"(min(struct_pack(score := p.races[{i}], word := p.word, id := p.word_id))).id"
+        f"(min(p.rank_{i}) & {word_id_mask})"
         for i in range(1, 2 * _WORD_MINHASH_BANDS + 1)
     )
     return f"""
@@ -1270,14 +1271,25 @@ def _derive_word_minhash(
         )
         word_id_bits = max(20, words.count("*").fetchall()[0][0].bit_length())
         priorities = f"__ukam_minhash_priorities_{uid}"
+        # Rank once per word, including tie-breaks. The low bits carry the
+        # winner's word ID so each alias only needs scalar minimums.
+        ranks = ", ".join(
+            f"((row_number() OVER (ORDER BY races[{i}], word, word_id))::UBIGINT "
+            f"<< {word_id_bits}) | word_id AS rank_{i}"
+            for i in range(1, 2 * _WORD_MINHASH_BANDS + 1)
+        )
         materialise(
             con.sql(f"""
-                SELECT *, list_transform(range({2 * _WORD_MINHASH_BANDS}), lambda seed:
-                    -ln(greatest(1e-15, hash({_WORD_MINHASH_SEED}, seed, 0, word)
-                        ::DOUBLE / 18446744073709551615.0))
-                    / greatest(0.1, least(20.0, ln(({aliases} + 1.0) / (df + 1.0))))
-                ) AS races
-                FROM {words_name}
+                SELECT word, word_id, df, {ranks}
+                FROM (
+                    SELECT *, list_transform(
+                        range({2 * _WORD_MINHASH_BANDS}), lambda seed:
+                        -ln(greatest(1e-15, hash({_WORD_MINHASH_SEED}, seed, 0, word)
+                            ::DOUBLE / 18446744073709551615.0))
+                        / greatest(0.1, least(20.0, ln(({aliases} + 1.0) / (df + 1.0))))
+                    ) AS races
+                    FROM {words_name}
+                )
             """),
             priorities,
         )
@@ -1303,7 +1315,8 @@ def _derive_word_minhash(
                 path = str(storage.directory / f"keys_{batch}").replace("'", "''")
                 con.execute(f"""
                     COPY ({partial_keys_sql}) TO '{path}'
-                    (FORMAT PARQUET, COMPRESSION SNAPPY, PARTITION_BY (key_bucket))
+                    (FORMAT PARQUET, COMPRESSION ZSTD, COMPRESSION_LEVEL 1,
+                     PARTITION_BY (key_bucket))
                 """).fetchall()
         storage.drop(priorities)
 
