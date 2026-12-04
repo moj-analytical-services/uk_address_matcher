@@ -16,6 +16,12 @@ from uk_address_matcher.post_linkage.distinguishing_features.numeric_range impor
     ensure_numeric_range_struct,
     project_splink_predictions,
 )
+from uk_address_matcher.post_linkage.distinguishing_features.runner_up_acceptance import (
+    _accept_shortlist,
+    _acceptance_conditions,
+    _numericless_policy,
+    _source_context,
+)
 from uk_address_matcher.sql_pipeline.helpers import _uid
 from uk_address_matcher.sql_pipeline.runner import InputBinding, create_sql_pipeline
 from uk_address_matcher.sql_pipeline.steps import CTEStep, pipeline_stage
@@ -188,229 +194,6 @@ def _prepare_inferred_road_scoring_features(
     return df_unmatched, df_canonical
 
 
-_ROAD_TAIL_WORDS = (
-    "AVENUE CLOSE COURT CRESCENT DRIVE GARDENS GREEN GROVE HILL LANE MEWS "
-    "PARADE PLACE ROAD ROW SQUARE STREET TERRACE VIEW WALK WAY WYND"
-).split()
-_GENERIC_PREMISE_WORDS = (
-    "A AN AND AT BUILDING COTTAGE GREAT HIGH HOUSE LITTLE MAIN NEW OF OLD "
-    "PROPERTY THE TO UNIT VIA"
-).split()
-
-
-def _sql_strings(values: list[str] | tuple[str, ...]) -> str:
-    return ", ".join(f"'{value}'" for value in values)
-
-
-_PLURAL_PREMISE_ROLES = ("STEADING", "CABIN", "CHALET", "CARAVAN", "STUDIO")
-_SPECIFIC_PREMISE_ROLES = {
-    "ANNEX": "ANNEXE",
-    "ANNEXE": "ANNEXE",
-    "FFLAT": "FLAT",
-    "FLAT": "FLAT",
-    **{word: role for role in _PLURAL_PREMISE_ROLES for word in (role, f"{role}S")},
-}
-_DIRECTIONS = ("NORTH", "SOUTH", "EAST", "WEST", "UPPER", "LOWER", "HIGHER")
-
-
-def _premise_features_sql(side: str, generic_words: str) -> str:
-    words = f"{side}_premise_words"
-    directions = _sql_strings(_DIRECTIONS)
-    roles = " ".join(
-        f"WHEN '{word}' THEN '{role}'" for word, role in _SPECIFIC_PREMISE_ROLES.items()
-    )
-    return f"""
-        LIST_DISTINCT(LIST_FILTER(LIST_TRANSFORM(
-            LIST_SLICE({words}, 1, 5),
-            lambda word: CASE word {roles} WHEN 'COTTAGE' THEN 'COTTAGE' END
-        ), lambda role: role IS NOT NULL)) AS {side}_specific_roles,
-        LIST_CONTAINS(LIST_SLICE({words}, 1, 5), 'FARM') AS {side}_has_farm,
-        LIST_FILTER(LIST_SLICE({words}, 1, 4), lambda word: word IN ({directions}))
-            AS {side}_directions,
-        LIST_FILTER({words}, lambda word: word NOT IN ({generic_words}))
-            AS {side}_site_words
-    """
-
-
-def _premise_conflict_sql() -> str:
-    road_words = _sql_strings(_ROAD_TAIL_WORDS)
-    generic_words = _sql_strings(
-        (*_GENERIC_PREMISE_WORDS, *_SPECIFIC_PREMISE_ROLES, *_DIRECTIONS)
-    )
-    sides = ("source", "winner", "rival")
-    premise_words = ", ".join(
-        f"""
-        LIST_SLICE({side}_raw_words, 1, LEAST(6, COALESCE(
-            LIST_MIN(LIST_FILTER(RANGE(1, LEN({side}_raw_words) + 1),
-                lambda i: {side}_raw_words[i] IN ({road_words}))) - 1, 6
-        ))) AS {side}_premise_words
-        """
-        for side in sides
-    )
-    features = ", ".join(_premise_features_sql(side, generic_words) for side in sides)
-    effective_roles = ", ".join(
-        f"LIST_FILTER({side}_specific_roles, lambda role: role <> 'COTTAGE') "
-        f"AS {side}_types, "
-        f"IF({side}_has_farm AND LEN({side}_specific_roles) = 0, "
-        f"['FARM'], {side}_specific_roles) AS {side}_roles"
-        for side in sides
-    )
-    return f"""
-        premise_inputs AS (
-            SELECT
-                winner.ukam_address_id_r,
-                REGEXP_EXTRACT_ALL(
-                    SPLIT_PART(UPPER(COALESCE(winner.address_concat_r, '')), ',', 1),
-                    '[A-Z]+'
-                ) AS source_prefix,
-                IF(LEN(source_prefix) >= 2, source_prefix, REGEXP_EXTRACT_ALL(
-                    UPPER(COALESCE(winner.clean_full_address_r, '')), '[A-Z]+'
-                )) AS source_raw_words,
-                REGEXP_EXTRACT_ALL(
-                    UPPER(COALESCE(winner.clean_full_address_l, '')),
-                    '[A-Z]+',
-                    0
-                ) AS winner_raw_words,
-                REGEXP_EXTRACT_ALL(
-                    UPPER(COALESCE(rival.clean_full_address_l, '')),
-                    '[A-Z]+',
-                    0
-                ) AS rival_raw_words
-            FROM ordinary_winners AS winner
-            JOIN ranked_shortlist AS rival
-              ON rival.ukam_address_id_r = winner.ukam_address_id_r
-             AND rival.unique_id_l <> winner.unique_id_l
-            WHERE winner.is_numericless
-              AND COALESCE(winner.source_postcode, '') <> ''
-              AND COALESCE(winner.postcode_l, '') <> ''
-              AND COALESCE(rival.postcode_l, '') <> ''
-              AND UPPER(REPLACE(winner.source_postcode, ' ', ''))
-                  = UPPER(REPLACE(winner.postcode_l, ' ', ''))
-              AND UPPER(REPLACE(winner.postcode_l, ' ', ''))
-                  = UPPER(REPLACE(rival.postcode_l, ' ', ''))
-        ),
-        premise_words AS (
-            SELECT ukam_address_id_r, {premise_words}
-            FROM premise_inputs
-        ),
-        premise_features AS (
-            SELECT
-                ukam_address_id_r,
-                {features},
-                {effective_roles},
-                LIST_INTERSECT(LIST_INTERSECT(source_site_words, winner_site_words),
-                               rival_site_words) AS shared_site_words,
-                LIST_INTERSECT(source_directions, rival_directions)
-                    AS supported_directions
-            FROM premise_words
-        ),
-        premise_conflicts AS (
-            SELECT DISTINCT ukam_address_id_r
-            FROM premise_features
-            WHERE LENGTH(shared_site_words) > 0
-              AND (
-                (
-                    LENGTH(source_types) = 1
-                    AND NOT LIST_HAS_ANY(winner_types, source_types)
-                    AND LIST_HAS_ALL(rival_types, source_types)
-                )
-                OR (
-                    LEN(source_roles) = 1
-                    AND LEN(winner_roles) > 0
-                    AND NOT LIST_HAS_ANY(winner_roles, source_roles)
-                    AND LIST_HAS_ALL(rival_roles, source_roles)
-                    AND LEN(LIST_FILTER(shared_site_words, lambda word:
-                        word NOT IN ('FARM', 'WOOD', 'END', 'SIDE', 'HALL')
-                    )) > 0
-                )
-                OR (
-                    LIST_HAS_ANY(winner_directions, FLATTEN(LIST_TRANSFORM(
-                        supported_directions, lambda direction: CASE direction
-                            WHEN 'NORTH' THEN ['SOUTH']
-                            WHEN 'SOUTH' THEN ['NORTH']
-                            WHEN 'EAST' THEN ['WEST']
-                            WHEN 'WEST' THEN ['EAST']
-                            WHEN 'UPPER' THEN ['LOWER']
-                            WHEN 'HIGHER' THEN ['LOWER']
-                            WHEN 'LOWER' THEN ['UPPER', 'HIGHER']
-                        END
-                    )))
-                )
-              )
-        )
-    """
-
-
-def _numericless_source_context(
-    df_unmatched: duckdb.DuckDBPyRelation,
-) -> duckdb.DuckDBPyRelation:
-    numericless = (
-        "COALESCE(LENGTH(numeric_tokens) = 0, FALSE)"
-        if "numeric_tokens" in df_unmatched.columns
-        else "FALSE"
-    )
-    clean_address = (
-        "clean_full_address"
-        if "clean_full_address" in df_unmatched.columns
-        else "NULL::VARCHAR"
-    )
-    return df_unmatched.select(
-        "ukam_address_id, "
-        f"{clean_address} AS clean_full_address, "
-        f"postcode, {numericless} AS is_numericless"
-    )
-
-
-def _apply_final_acceptance(
-    con: duckdb.DuckDBPyConnection,
-    df_best: duckdb.DuckDBPyRelation,
-    source_context: duckdb.DuckDBPyRelation,
-    stage: SplinkStage,
-) -> duckdb.DuckDBPyRelation:
-    ordinary_filter = stage._final_acceptance_filter_sql()
-    premise_ctes = ""
-    premise_conflict = "FALSE"
-    if stage.abstain_on_numericless_premise_conflict:
-        premise_ctes = f", {_premise_conflict_sql()}"
-        premise_conflict = """
-        EXISTS (
-            SELECT 1
-            FROM premise_conflicts AS conflict
-            WHERE conflict.ukam_address_id_r = winner.ukam_address_id_r
-        )
-    """
-    return con.sql(
-        f"""
-        WITH
-            ranked_shortlist AS (
-                SELECT
-                    best.*,
-                    source.is_numericless,
-                    source.clean_full_address AS clean_full_address_r,
-                    source.postcode AS source_postcode
-                FROM ({df_best.sql_query()}) AS best
-                JOIN ({source_context.sql_query()}) AS source
-                  ON source.ukam_address_id = best.ukam_address_id_r
-            ),
-            ordinary_winners AS (
-                SELECT *
-                FROM ranked_shortlist
-                WHERE candidate_rank = 1
-                  AND {ordinary_filter}
-                  AND unique_id_l IS NOT NULL
-            )
-            {premise_ctes}
-        SELECT winner.* EXCLUDE (
-            is_numericless,
-            clean_full_address_r,
-            source_postcode
-        )
-        FROM ordinary_winners AS winner
-        WHERE NOT ({premise_conflict})
-        """
-    )
-
-
 @dataclass(repr=False)
 class SplinkStage(MatchingStage):
     """Probabilistic matching stage built on Splink.
@@ -456,13 +239,6 @@ class SplinkStage(MatchingStage):
         minimum_distinguishability: Minimum distinguishability required after
             reranking. ``NULL`` distinguishability is accepted as a
             single-candidate result.
-        minimum_numericless_match_weight: Extra score floor for numericless
-            inputs. Defaults to 10 for precision and the global floor otherwise.
-        minimum_numericless_distinguishability: Defaults to 0.1 for balanced
-            and no extra floor for precision. ``None`` disables the extra floor
-            without changing the profile boundary.
-        abstain_on_numericless_premise_conflict: Withhold a numericless winner
-            when a same-postcode rival exposes a premise conflict.
         final_match_weight_threshold: Deprecated alias for
             ``minimum_match_weight``.
         final_distinguishability_threshold: Deprecated alias for
@@ -493,11 +269,6 @@ class SplinkStage(MatchingStage):
     acceptance_profile: Literal["balanced", "precision"] = "balanced"
     minimum_match_weight: float = -20.0
     minimum_distinguishability: float | None = 0.1
-    minimum_numericless_match_weight: float | None = field(default=None, kw_only=True)
-    minimum_numericless_distinguishability: float | None | Literal["profile"] = field(
-        default="profile", kw_only=True
-    )
-    abstain_on_numericless_premise_conflict: bool = field(default=True, kw_only=True)
     # Deprecated aliases retained for compatibility during the API transition.
     final_match_weight_threshold: float = field(default=-20.0, repr=False)
     final_distinguishability_threshold: float | None = field(default=0.1, repr=False)
@@ -562,91 +333,12 @@ class SplinkStage(MatchingStage):
             self.minimum_distinguishability = self.final_distinguishability_threshold
         self.final_distinguishability_threshold = self.minimum_distinguishability
 
-    def _final_acceptance_filter_sql(self) -> str:
-        """Build the post-reranking acceptance filter."""
-        return " AND ".join(sql for _, sql in self._final_acceptance_conditions())
-
-    def _numericless_score_floor(self) -> float:
-        floor = self.minimum_numericless_match_weight
-        if floor is None:
-            floor = (
-                10.0
-                if self.acceptance_profile == "precision"
-                else self.minimum_match_weight
-            )
-        return max(self.minimum_match_weight, floor)
-
-    def _numericless_lead_floor(self) -> float | None:
-        floor = self.minimum_numericless_distinguishability
-        if floor == "profile":
-            floor = 0.1 if self.acceptance_profile == "balanced" else None
-        return floor
-
     def _numericless_acceptance_configuration(self) -> dict[str, float | bool | None]:
-        lead = self._numericless_lead_floor()
-        global_lead = self.minimum_distinguishability
-        return {
-            "minimum_match_weight": self._numericless_score_floor(),
-            "minimum_distinguishability": (
-                max(global_lead, lead)
-                if global_lead is not None and lead is not None
-                else global_lead
-                if lead is None
-                else lead
-            ),
-            "premise_conflict_abstention": self.abstain_on_numericless_premise_conflict,
-        }
-
-    def _final_acceptance_conditions(self) -> list[tuple[str, str]]:
-        filters = [
-            ("minimum_match_weight", f"match_weight >= {self.minimum_match_weight}")
-        ]
-        if self.minimum_distinguishability is not None:
-            filters.append(
-                (
-                    "minimum_distinguishability",
-                    "(distinguishability IS NULL "
-                    f"OR distinguishability >= {self.minimum_distinguishability})",
-                )
-            )
-        score_floor = self._numericless_score_floor()
-        if score_floor > self.minimum_match_weight:
-            filters.append(
-                (
-                    "minimum_numericless_match_weight",
-                    f"(NOT is_numericless OR match_weight >= {score_floor})",
-                )
-            )
-        lead_floor = self._numericless_lead_floor()
-        if lead_floor is not None and (
-            self.minimum_distinguishability is None
-            or lead_floor > self.minimum_distinguishability
-        ):
-            filters.append(
-                (
-                    "minimum_numericless_distinguishability",
-                    "(NOT is_numericless OR distinguishability IS NULL "
-                    f"OR distinguishability >= {lead_floor})",
-                )
-            )
-        if self.acceptance_profile == "balanced":
-            filters.append(
-                (
-                    "balanced_acceptance_boundary",
-                    "(distinguishability IS NULL "
-                    "OR match_weight + 2.5 * distinguishability >= 11.35)",
-                )
-            )
-        elif self.acceptance_profile == "precision":
-            filters.append(
-                (
-                    "precision_acceptance_boundary",
-                    "(distinguishability IS NULL "
-                    "OR distinguishability >= "
-                    "GREATEST(0.0, 12.85 - 0.12 * match_weight))",
-                )
-            )
-        return filters
+        return _numericless_policy(
+            self.acceptance_profile,
+            self.minimum_match_weight,
+            self.minimum_distinguishability,
+        )
 
     def _release_splink_tables(self) -> None:
         """Drop this run's Splink tables via Splink's public API."""
@@ -699,7 +391,7 @@ class SplinkStage(MatchingStage):
         self._owned_splink_frames = ()
         completed = False
         try:
-            source_context = _numericless_source_context(df_unmatched)
+            source_context = _source_context(df_unmatched)
             df_unmatched, df_canonical = _prepare_inferred_road_scoring_features(
                 con,
                 df_unmatched,
@@ -887,11 +579,15 @@ class SplinkStage(MatchingStage):
                 if column in df_best.columns
             )
 
-            accepted = _apply_final_acceptance(
+            accepted = _accept_shortlist(
                 con,
                 con.table(df_best_name),
                 source_context,
-                self,
+                _acceptance_conditions(
+                    self.acceptance_profile,
+                    self.minimum_match_weight,
+                    self.minimum_distinguishability,
+                ),
             )
             result = con.sql(f"""
                 SELECT
