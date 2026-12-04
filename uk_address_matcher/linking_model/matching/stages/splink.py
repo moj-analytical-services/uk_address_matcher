@@ -188,6 +188,375 @@ def _prepare_inferred_road_scoring_features(
     return df_unmatched, df_canonical
 
 
+_ROAD_TAIL_WORDS = (
+    "AVENUE",
+    "CLOSE",
+    "COURT",
+    "CRESCENT",
+    "DRIVE",
+    "GARDENS",
+    "GREEN",
+    "GROVE",
+    "HILL",
+    "LANE",
+    "MEWS",
+    "PARADE",
+    "PLACE",
+    "ROAD",
+    "ROW",
+    "SQUARE",
+    "STREET",
+    "TERRACE",
+    "VIEW",
+    "WALK",
+    "WAY",
+    "WYND",
+)
+_GENERIC_PREMISE_WORDS = (
+    "A",
+    "AN",
+    "AND",
+    "AT",
+    "BUILDING",
+    "COTTAGE",
+    "GREAT",
+    "HIGH",
+    "HOUSE",
+    "LITTLE",
+    "MAIN",
+    "NEW",
+    "OF",
+    "OLD",
+    "PROPERTY",
+    "THE",
+    "TO",
+    "UNIT",
+    "VIA",
+)
+
+
+def _sql_strings(values: tuple[str, ...]) -> str:
+    return ", ".join(f"'{value}'" for value in values)
+
+
+def _premise_conflict_sql() -> str:
+    road_words = _sql_strings(_ROAD_TAIL_WORDS)
+    generic_words = _sql_strings(
+        _GENERIC_PREMISE_WORDS
+        + (
+            "ANNEX",
+            "ANNEXE",
+            "CABIN",
+            "CABINS",
+            "CARAVAN",
+            "CARAVANS",
+            "CHALET",
+            "CHALETS",
+            "EAST",
+            "FFLAT",
+            "FLAT",
+            "HIGHER",
+            "LOWER",
+            "NORTH",
+            "SOUTH",
+            "STEADING",
+            "STEADINGS",
+            "STUDIO",
+            "STUDIOS",
+            "UPPER",
+            "WEST",
+        )
+    )
+    return f"""
+        premise_inputs AS (
+            SELECT
+                winner.ukam_address_id_r,
+                CASE
+                    WHEN LENGTH(REGEXP_EXTRACT_ALL(
+                        SPLIT_PART(
+                            UPPER(COALESCE(winner.address_concat_r, '')),
+                            ',',
+                            1
+                        ),
+                        '[A-Z]+',
+                        0
+                    )) >= 2
+                        THEN REGEXP_EXTRACT_ALL(
+                            SPLIT_PART(
+                                UPPER(COALESCE(winner.address_concat_r, '')),
+                                ',',
+                                1
+                            ),
+                            '[A-Z]+',
+                            0
+                        )
+                    ELSE REGEXP_EXTRACT_ALL(
+                        UPPER(COALESCE(winner.clean_full_address_r, '')),
+                        '[A-Z]+',
+                        0
+                    )
+                END AS source_raw_words,
+                REGEXP_EXTRACT_ALL(
+                    UPPER(COALESCE(winner.clean_full_address_l, '')),
+                    '[A-Z]+',
+                    0
+                ) AS winner_raw_words,
+                REGEXP_EXTRACT_ALL(
+                    UPPER(COALESCE(rival.clean_full_address_l, '')),
+                    '[A-Z]+',
+                    0
+                ) AS rival_raw_words
+            FROM ordinary_winners AS winner
+            JOIN ranked_shortlist AS rival
+              ON rival.ukam_address_id_r = winner.ukam_address_id_r
+             AND rival.unique_id_l <> winner.unique_id_l
+            WHERE winner.is_numericless
+              AND COALESCE(winner.source_postcode, '') <> ''
+              AND COALESCE(winner.postcode_l, '') <> ''
+              AND COALESCE(rival.postcode_l, '') <> ''
+              AND UPPER(REPLACE(winner.source_postcode, ' ', ''))
+                  = UPPER(REPLACE(winner.postcode_l, ' ', ''))
+              AND UPPER(REPLACE(winner.postcode_l, ' ', ''))
+                  = UPPER(REPLACE(rival.postcode_l, ' ', ''))
+        ),
+        premise_road_positions AS (
+            SELECT
+                *,
+                LIST_MIN(LIST_FILTER(
+                    RANGE(1, LENGTH(source_raw_words) + 1),
+                    lambda position: LIST_EXTRACT(source_raw_words, position)
+                        IN ({road_words})
+                )) AS source_road_position,
+                LIST_MIN(LIST_FILTER(
+                    RANGE(1, LENGTH(winner_raw_words) + 1),
+                    lambda position: LIST_EXTRACT(winner_raw_words, position)
+                        IN ({road_words})
+                )) AS winner_road_position,
+                LIST_MIN(LIST_FILTER(
+                    RANGE(1, LENGTH(rival_raw_words) + 1),
+                    lambda position: LIST_EXTRACT(rival_raw_words, position)
+                        IN ({road_words})
+                )) AS rival_road_position
+            FROM premise_inputs
+        ),
+        premise_words AS (
+            SELECT
+                ukam_address_id_r,
+                LIST_SLICE(
+                    source_raw_words,
+                    1,
+                    LEAST(6, COALESCE(source_road_position - 1, 6))
+                ) AS source_premise_words,
+                LIST_SLICE(
+                    winner_raw_words,
+                    1,
+                    LEAST(6, COALESCE(winner_road_position - 1, 6))
+                ) AS winner_premise_words,
+                LIST_SLICE(
+                    rival_raw_words,
+                    1,
+                    LEAST(6, COALESCE(rival_road_position - 1, 6))
+                ) AS rival_premise_words
+            FROM premise_road_positions
+        ),
+        premise_features AS (
+            SELECT
+                *,
+                LIST_DISTINCT(LIST_FILTER(
+                    LIST_TRANSFORM(
+                        LIST_SLICE(source_premise_words, 1, 5),
+                        lambda word: CASE
+                            WHEN word IN ('ANNEX', 'ANNEXE') THEN 'ANNEXE'
+                            WHEN word IN ('FFLAT', 'FLAT') THEN 'FLAT'
+                            WHEN word IN ('STEADING', 'STEADINGS') THEN 'STEADING'
+                            WHEN word IN ('CABIN', 'CABINS') THEN 'CABIN'
+                            WHEN word IN ('CHALET', 'CHALETS') THEN 'CHALET'
+                            WHEN word IN ('CARAVAN', 'CARAVANS') THEN 'CARAVAN'
+                            WHEN word IN ('STUDIO', 'STUDIOS') THEN 'STUDIO'
+                        END
+                    ),
+                    lambda word_type: word_type IS NOT NULL
+                )) AS source_types,
+                LIST_DISTINCT(LIST_FILTER(
+                    LIST_TRANSFORM(
+                        LIST_SLICE(winner_premise_words, 1, 5),
+                        lambda word: CASE
+                            WHEN word IN ('ANNEX', 'ANNEXE') THEN 'ANNEXE'
+                            WHEN word IN ('FFLAT', 'FLAT') THEN 'FLAT'
+                            WHEN word IN ('STEADING', 'STEADINGS') THEN 'STEADING'
+                            WHEN word IN ('CABIN', 'CABINS') THEN 'CABIN'
+                            WHEN word IN ('CHALET', 'CHALETS') THEN 'CHALET'
+                            WHEN word IN ('CARAVAN', 'CARAVANS') THEN 'CARAVAN'
+                            WHEN word IN ('STUDIO', 'STUDIOS') THEN 'STUDIO'
+                        END
+                    ),
+                    lambda word_type: word_type IS NOT NULL
+                )) AS winner_types,
+                LIST_DISTINCT(LIST_FILTER(
+                    LIST_TRANSFORM(
+                        LIST_SLICE(rival_premise_words, 1, 5),
+                        lambda word: CASE
+                            WHEN word IN ('ANNEX', 'ANNEXE') THEN 'ANNEXE'
+                            WHEN word IN ('FFLAT', 'FLAT') THEN 'FLAT'
+                            WHEN word IN ('STEADING', 'STEADINGS') THEN 'STEADING'
+                            WHEN word IN ('CABIN', 'CABINS') THEN 'CABIN'
+                            WHEN word IN ('CHALET', 'CHALETS') THEN 'CHALET'
+                            WHEN word IN ('CARAVAN', 'CARAVANS') THEN 'CARAVAN'
+                            WHEN word IN ('STUDIO', 'STUDIOS') THEN 'STUDIO'
+                        END
+                    ),
+                    lambda word_type: word_type IS NOT NULL
+                )) AS rival_types,
+                LIST_FILTER(
+                    LIST_SLICE(source_premise_words, 1, 4),
+                    lambda word: word IN (
+                        'NORTH', 'SOUTH', 'EAST', 'WEST',
+                        'UPPER', 'LOWER', 'HIGHER'
+                    )
+                ) AS source_directions,
+                LIST_FILTER(
+                    LIST_SLICE(winner_premise_words, 1, 4),
+                    lambda word: word IN (
+                        'NORTH', 'SOUTH', 'EAST', 'WEST',
+                        'UPPER', 'LOWER', 'HIGHER'
+                    )
+                ) AS winner_directions,
+                LIST_FILTER(
+                    LIST_SLICE(rival_premise_words, 1, 4),
+                    lambda word: word IN (
+                        'NORTH', 'SOUTH', 'EAST', 'WEST',
+                        'UPPER', 'LOWER', 'HIGHER'
+                    )
+                ) AS rival_directions,
+                LIST_FILTER(
+                    source_premise_words,
+                    lambda word: word NOT IN ({generic_words})
+                ) AS source_site_words,
+                LIST_FILTER(
+                    winner_premise_words,
+                    lambda word: word NOT IN ({generic_words})
+                ) AS winner_site_words,
+                LIST_FILTER(
+                    rival_premise_words,
+                    lambda word: word NOT IN ({generic_words})
+                ) AS rival_site_words
+            FROM premise_words
+        ),
+        premise_conflicts AS (
+            SELECT DISTINCT ukam_address_id_r
+            FROM premise_features
+            WHERE LENGTH(LIST_INTERSECT(
+                LIST_INTERSECT(source_site_words, winner_site_words),
+                rival_site_words
+            )) > 0
+              AND (
+                (
+                    LENGTH(source_types) = 1
+                    AND NOT LIST_HAS_ANY(winner_types, source_types)
+                    AND LIST_HAS_ALL(rival_types, source_types)
+                )
+                OR (
+                    LENGTH(LIST_INTERSECT(
+                        source_directions,
+                        rival_directions
+                    )) > 0
+                    AND LENGTH(LIST_INTERSECT(
+                        winner_directions,
+                        FLATTEN(LIST_TRANSFORM(
+                            LIST_INTERSECT(
+                                source_directions,
+                                rival_directions
+                            ),
+                            lambda direction: CASE
+                                WHEN direction = 'NORTH' THEN ['SOUTH']
+                                WHEN direction = 'SOUTH' THEN ['NORTH']
+                                WHEN direction = 'EAST' THEN ['WEST']
+                                WHEN direction = 'WEST' THEN ['EAST']
+                                WHEN direction = 'UPPER' THEN ['LOWER']
+                                WHEN direction = 'HIGHER' THEN ['LOWER']
+                                WHEN direction = 'LOWER'
+                                    THEN ['UPPER', 'HIGHER']
+                                ELSE []::VARCHAR[]
+                            END
+                        ))
+                    )) > 0
+                )
+              )
+        )
+    """
+
+
+def _numericless_source_context(
+    df_unmatched: duckdb.DuckDBPyRelation,
+) -> duckdb.DuckDBPyRelation:
+    numericless = (
+        "COALESCE(LENGTH(numeric_tokens) = 0, FALSE)"
+        if "numeric_tokens" in df_unmatched.columns
+        else "FALSE"
+    )
+    original_address = (
+        "original_address_concat"
+        if "original_address_concat" in df_unmatched.columns
+        else "NULL::VARCHAR"
+    )
+    clean_address = (
+        "clean_full_address"
+        if "clean_full_address" in df_unmatched.columns
+        else "NULL::VARCHAR"
+    )
+    return df_unmatched.select(
+        "ukam_address_id, "
+        f"{original_address} AS original_address_concat, "
+        f"{clean_address} AS clean_full_address, "
+        f"postcode, {numericless} AS is_numericless"
+    )
+
+
+def _apply_final_acceptance(
+    con: duckdb.DuckDBPyConnection,
+    df_best: duckdb.DuckDBPyRelation,
+    source_context: duckdb.DuckDBPyRelation,
+    stage: SplinkStage,
+) -> duckdb.DuckDBPyRelation:
+    ordinary_filter = stage._final_acceptance_filter_sql()
+    premise_ctes = _premise_conflict_sql()
+    return con.sql(
+        f"""
+        WITH
+            ranked_shortlist AS (
+                SELECT
+                    best.*,
+                    source.is_numericless,
+                    source.clean_full_address AS clean_full_address_r,
+                    source.postcode AS source_postcode
+                FROM ({df_best.sql_query()}) AS best
+                JOIN ({source_context.sql_query()}) AS source
+                  ON source.ukam_address_id = best.ukam_address_id_r
+            ),
+            ordinary_winners AS (
+                SELECT *
+                FROM ranked_shortlist
+                WHERE candidate_rank = 1
+                  AND {ordinary_filter}
+                  AND unique_id_l IS NOT NULL
+            ),
+            {premise_ctes}
+        SELECT winner.* EXCLUDE (
+            is_numericless,
+            clean_full_address_r,
+            source_postcode
+        )
+        FROM ordinary_winners AS winner
+        WHERE TRUE
+          AND NOT EXISTS (
+              SELECT 1
+              FROM premise_conflicts AS conflict
+              WHERE conflict.ukam_address_id_r = winner.ukam_address_id_r
+          )
+        """
+    )
+
+
 @dataclass(repr=False)
 class SplinkStage(MatchingStage):
     """Probabilistic matching stage built on Splink.
@@ -336,6 +705,13 @@ class SplinkStage(MatchingStage):
                 "(distinguishability IS NULL "
                 f"OR distinguishability >= {self.minimum_distinguishability})"
             )
+        filters.append(
+            "(NOT COALESCE(is_numericless, FALSE) "
+            "OR distinguishability IS NULL "
+            "OR distinguishability >= "
+            "GREATEST(0.0, 0.55 - 0.45 * "
+            "GREATEST(match_weight - 10.0, 0.0)))"
+        )
         if self.acceptance_profile == "balanced":
             filters.append(
                 "(distinguishability IS NULL "
@@ -400,6 +776,7 @@ class SplinkStage(MatchingStage):
         self._owned_splink_frames = ()
         completed = False
         try:
+            source_context = _numericless_source_context(df_unmatched)
             df_unmatched, df_canonical = _prepare_inferred_road_scoring_features(
                 con,
                 df_unmatched,
@@ -442,7 +819,11 @@ class SplinkStage(MatchingStage):
                 and "road_1_norm" in df_unmatched.columns
             ):
                 linker_columns.append("road_1_norm")
-            linker_columns.extend(self.additional_columns_to_retain or [])
+            linker_columns.extend(
+                column
+                for column in self.additional_columns_to_retain or []
+                if column != "is_numericless"
+            )
             linker_columns.extend(range_input_columns)
             linker_columns = list(dict.fromkeys(linker_columns))
 
@@ -568,8 +949,6 @@ class SplinkStage(MatchingStage):
             # Step 5: Apply thresholds and project to standard columns
             splink_label = MatchReason.SPLINK.value
 
-            acceptance_filter = self._final_acceptance_filter_sql()
-
             range_audit_projection = ""
             range_audit_projection = "".join(
                 f", best_match.{column}"
@@ -585,6 +964,12 @@ class SplinkStage(MatchingStage):
                 if column in df_best.columns
             )
 
+            accepted = _apply_final_acceptance(
+                con,
+                con.table(df_best_name),
+                source_context,
+                self,
+            )
             result = con.sql(f"""
                 SELECT
                     best_match.ukam_address_id_r AS ukam_address_id,
@@ -596,11 +981,8 @@ class SplinkStage(MatchingStage):
                     {range_audit_projection}
                 FROM (
                     SELECT *
-                    FROM {df_best_name}
-                    WHERE candidate_rank = 1
+                    FROM ({accepted.sql_query()}) AS accepted
                 ) AS best_match
-                WHERE {acceptance_filter}
-                AND best_match.unique_id_l IS NOT NULL
             """)
             completed = True
             return result

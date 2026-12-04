@@ -19,6 +19,7 @@ from uk_address_matcher.linking_model.splink_model import (
     _align_numeric_range_columns,
     _get_linker,
     _get_model_settings_dict,
+    _get_production_model_settings,
     _sanitise_null_comparison_levels,
 )
 from uk_address_matcher.sql_pipeline.match_reasons import MatchReason
@@ -474,6 +475,41 @@ def test_packaged_numberless_comparison_omits_reordered_token_level():
     assert all(
         level["label_for_charts"] != "Exact alphabetic token set, reordered"
         for level in comparison["comparison_levels"]
+    )
+
+
+def test_primary_numeric_comparison_neutralises_numericless_source_evidence():
+    production = _get_model_settings_dict()
+    production_comparison = next(
+        comparison
+        for comparison in production["comparisons"]
+        if comparison["output_column_name"] == "numeric_token_1"
+    )
+    experiment = _get_production_model_settings().create_settings_dict("duckdb")
+    experiment_comparison = next(
+        comparison
+        for comparison in experiment["comparisons"]
+        if comparison["output_column_name"] == "numeric_token_1"
+    )
+
+    production_level = production_comparison["comparison_levels"][0]
+    experiment_level = experiment_comparison["comparison_levels"][0]
+    assert production_level["sql_condition"] == experiment_level["sql_condition"]
+    assert production_level["label_for_charts"] == experiment_level["label_for_charts"]
+    assert experiment_level["is_null_level"] is True
+    level = experiment_comparison["comparison_levels"][0]
+    assert level["sql_condition"] == (
+        "LENGTH(numeric_tokens_r) = 0 AND "
+        "NOT COALESCE(REGEXP_MATCHES(numeric_token_1_r, '[0-9]'), FALSE)"
+    )
+    assert level["label_for_charts"] == "Numericless source primary evidence"
+    assert level["is_null_level"] is True
+    assert (
+        sum(
+            level["sql_condition"].startswith("LENGTH(numeric_tokens_r) = 0 AND")
+            for level in experiment_comparison["comparison_levels"]
+        )
+        == 1
     )
 
 

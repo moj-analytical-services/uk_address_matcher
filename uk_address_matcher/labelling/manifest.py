@@ -82,4 +82,9 @@ def _splink_configuration(match_result: MatchResult) -> dict[str, object]:
             if stage.minimum_distinguishability is None
             else float(stage.minimum_distinguishability)
         ),
+        "numericless_acceptance": {
+            "gap_curve": ("max(0, 0.55 - 0.45 * max(match_weight - 10, 0))"),
+            "premise_conflict_abstention": True,
+            "primary_comparison_neutralised": True,
+        },
     }

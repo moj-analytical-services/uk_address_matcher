@@ -407,6 +407,15 @@ class AddressMatcher:
             )
         else:
             logger.debug("No road catalogue available; skipping road parsing")
+        numericless_expression = (
+            "COALESCE(len(numeric_tokens) = 0, false) AS is_numericless"
+        )
+        if "is_numericless" in self._messy_clean.columns:
+            self._messy_clean = self._messy_clean.project(
+                f"* REPLACE ({numericless_expression})"
+            )
+        else:
+            self._messy_clean = self._messy_clean.project(f"*, {numericless_expression}")
 
     def _coerce_addresses_to_match(
         self,
@@ -509,6 +518,17 @@ class AddressMatcher:
                         str(Path(output_directory.name) / f"{chunk_number}.parquet"),
                         compression="snappy",
                     )
+                    if "is_numericless" in self._messy_clean.columns:
+                        numericless_directory = (
+                            Path(output_directory.name) / "numericless_flags"
+                        )
+                        numericless_directory.mkdir(parents=True, exist_ok=True)
+                        self._messy_clean.select(
+                            "ukam_address_id, is_numericless"
+                        ).write_parquet(
+                            str(numericless_directory / f"{chunk_number}.parquet"),
+                            compression="snappy",
+                        )
                     for diagnostic in diagnostics:
                         stage_name = diagnostic["stage"]
                         if stage_name not in stage_totals:
@@ -578,7 +598,23 @@ class AddressMatcher:
             diagnostic["matched_pct_of_input"] = round(
                 safe_divide(diagnostic["matched_this_stage"], total_rows), 6
             )
-        self._messy_clean = result
+        numericless_directory = Path(output_directory.name) / "numericless_flags"
+        if numericless_directory.exists():
+            numericless_flags = self.con.read_parquet(
+                str(numericless_directory / "*.parquet"),
+                union_by_name=True,
+                hive_partitioning=False,
+            )
+            self._messy_clean = self.con.sql(
+                f"""
+                SELECT result.*, flags.is_numericless
+                FROM ({result.sql_query()}) AS result
+                JOIN ({numericless_flags.sql_query()}) AS flags
+                  ON flags.ukam_address_id = result.ukam_address_id
+                """
+            )
+        else:
+            self._messy_clean = result
         return result, list(stage_totals.values()), output_directory
 
     # ------------------------------------------------------------------
