@@ -91,28 +91,13 @@ def test_splink_stage_definition_resolves_default_and_custom_settings() -> None:
     assert default_stage["params"]["acceptance_profile"] == "balanced"
     assert default_stage["params"]["minimum_match_weight"] == -20.0
     assert default_stage["params"]["minimum_distinguishability"] == 0.1
-    assert "minimum_numericless_distinguishability" not in default_stage["params"]
-    assert "abstain_on_numericless_premise_conflict" not in default_stage["params"]
-    assert "neutralise_numericless_primary_comparison" not in default_stage["params"]
+    assert default_stage["params"]["numericless_acceptance"] == {
+        "minimum_match_weight": -20.0,
+        "minimum_distinguishability": 0.1,
+        "premise_conflict_abstention": True,
+    }
     assert "final_match_weight_threshold" not in default_stage["params"]
     assert "final_distinguishability_threshold" not in default_stage["params"]
-
-
-def test_numericless_model_is_resolved_in_persisted_settings() -> None:
-    definition = _serialisable_stage(SplinkStage())
-    comparison = next(
-        comparison
-        for comparison in definition["params"]["settings"]["comparisons"]
-        if comparison["output_column_name"] == "numeric_token_1"
-    )
-
-    level = comparison["comparison_levels"][0]
-    assert level["sql_condition"] == (
-        "LENGTH(numeric_tokens_r) = 0 AND "
-        "NOT COALESCE(REGEXP_MATCHES(numeric_token_1_r, '[0-9]'), FALSE)"
-    )
-    assert level["label_for_charts"] == "Numericless source primary evidence"
-    assert level["is_null_level"] is True
 
 
 def test_overlay_html_uses_matching_vega_lite_runtime_and_export_actions(

@@ -496,14 +496,11 @@ def test_primary_numeric_comparison_neutralises_numericless_source_evidence():
     experiment_level = experiment_comparison["comparison_levels"][0]
     assert production_level["sql_condition"] == experiment_level["sql_condition"]
     assert production_level["label_for_charts"] == experiment_level["label_for_charts"]
-    assert experiment_level["is_null_level"] is True
-    level = experiment_comparison["comparison_levels"][0]
-    assert level["sql_condition"] == (
+    assert experiment_level["sql_condition"] == (
         "LENGTH(numeric_tokens_r) = 0 AND "
         "NOT COALESCE(REGEXP_MATCHES(numeric_token_1_r, '[0-9]'), FALSE)"
     )
-    assert level["label_for_charts"] == "Numericless source primary evidence"
-    assert level["is_null_level"] is True
+    assert production_level["is_null_level"] is experiment_level["is_null_level"] is True
     assert (
         sum(
             level["sql_condition"].startswith("LENGTH(numeric_tokens_r) = 0 AND")

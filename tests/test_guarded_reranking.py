@@ -616,8 +616,6 @@ def test_numericless_flag_is_internal_to_cleaned_messy_data() -> None:
 
         assert matcher._canonical_clean is not None
         assert "is_numericless" not in matcher._canonical_clean.columns
-        assert result._messy_relation is not None
-        assert result._messy_relation.project("is_numericless").fetchall() == [(True,)]
         assert "is_numericless" not in result._relation.columns
         assert "is_numericless" not in result.matches().columns
         assert "is_numericless" not in result.matches(all_columns=True).columns
@@ -626,30 +624,3 @@ def test_numericless_flag_is_internal_to_cleaned_messy_data() -> None:
         assert stage.best_matches_table is not None
         assert "is_numericless" not in con.table(stage.improved_predictions_table).columns
         assert "is_numericless" not in con.table(stage.best_matches_table).columns
-
-
-def test_numericless_flag_is_derived_only_on_cleaned_messy_splink_input() -> None:
-    with duckdb.connect() as con:
-        canonical = con.sql("""
-            SELECT 'c1' AS unique_id,
-                   'WILLOW COTTAGE HIGH ROAD' AS address_concat,
-                   'SW1A 1AA' AS postcode
-        """)
-        messy = con.sql("""
-            SELECT 'm1' AS unique_id,
-                   'WILLOW COTTAGE HIGH ROAD' AS address_concat,
-                   'SW1A 1AA' AS postcode
-        """)
-        matcher = AddressMatcher(
-            canonical_addresses=canonical,
-            addresses_to_match=messy,
-            con=con,
-            stages=[SplinkStage()],
-            show_progress=False,
-        )
-
-        matcher._resolve_canonical_data()
-        matcher._resolve_messy_data()
-
-        assert matcher._messy_clean is not None
-        assert matcher._messy_clean.project("is_numericless").fetchall() == [(True,)]

@@ -93,13 +93,18 @@ SplinkStage(
 
 - `balanced` requires `MW + 2.5 * distinguishability >= 11.35`. This is the
   F1-oriented decision boundary on the current release benchmark.
-- `precision` also requires
-  `distinguishability >= max(0, 12.85 - 0.12 * MW)`. This boundary achieved
-  99.70% precision on the current pooled release benchmark.
+- `precision` requires `distinguishability >= max(0, 12.85 - 0.12 * MW)`.
 
-The profile does not replace the minimum values. They still need tuning for the
-input data and use case. A sole candidate with `NULL` distinguishability passes
-the profile formula because there is no competing top-two gap.
+For inputs with no parsed numeric tokens, `balanced` retains its combined
+boundary and defaults to a 0.1-bit lead. `precision` uses the same curve as
+for numbered inputs and defaults to a numericless match-weight floor of 10.
+Stricter global minimums still apply. A sole candidate bypasses the lead checks, not
+the score floor. The matcher also abstains when a distinct same-postcode
+candidate exposes a conflicting premise identity; it does not promote the
+runner-up.
+
+To tighten numericless acceptance only, set `minimum_numericless_match_weight`
+or `minimum_numericless_distinguishability`.
 
 To pick optimal minimums for your use case, use labelled data and a
 precision-recall curve. See [performance and benchmarking](./performance.md)

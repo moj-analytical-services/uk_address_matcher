@@ -40,8 +40,6 @@ def test_default_acceptance_policy_uses_balanced_profile() -> None:
         stage = SplinkStage(minimum_match_weight=10)
         rows = _accepted_rows(con, stage)
 
-    assert not hasattr(stage, "minimum_numericless_distinguishability")
-    assert not hasattr(stage, "abstain_on_numericless_premise_conflict")
     assert not hasattr(stage, "neutralise_numericless_primary_comparison")
     assert stage.acceptance_profile == "balanced"
     assert stage.minimum_distinguishability == 0.1
@@ -164,41 +162,81 @@ def test_labelling_manifest_uses_new_acceptance_names() -> None:
     assert configuration["minimum_match_weight"] == 10
     assert configuration["minimum_distinguishability"] == 1
     assert configuration["numericless_acceptance"] == {
-        "gap_curve": ("max(0, 0.55 - 0.45 * max(match_weight - 10, 0))"),
+        "minimum_match_weight": 10,
+        "minimum_distinguishability": 1,
         "premise_conflict_abstention": True,
-        "primary_comparison_neutralised": True,
     }
     assert "final_match_weight_threshold" not in configuration
     assert "final_distinguishability_threshold" not in configuration
 
 
-def test_numericless_waning_gap_boundary() -> None:
+@pytest.mark.parametrize(
+    ("stage", "expected"),
+    [
+        (SplinkStage(minimum_match_weight=8), [2, 3, 4, 5, 6, 8, 9, 10, 11, 12]),
+        (
+            SplinkStage(minimum_match_weight=8, minimum_numericless_distinguishability=1),
+            [3, 6, 8, 9, 10, 11, 12],
+        ),
+        (SplinkStage(acceptance_profile="precision"), [9, 11, 12]),
+        (
+            SplinkStage(
+                acceptance_profile="precision", minimum_numericless_match_weight=12
+            ),
+            [12],
+        ),
+        (
+            SplinkStage(
+                acceptance_profile="precision",
+                minimum_match_weight=13,
+                minimum_distinguishability=2,
+                minimum_numericless_distinguishability=None,
+            ),
+            [],
+        ),
+        (
+            SplinkStage(
+                acceptance_profile="precision",
+                minimum_numericless_distinguishability=None,
+            ),
+            [9, 11, 12],
+        ),
+        (
+            SplinkStage(
+                acceptance_profile="precision",
+                minimum_numericless_distinguishability=12,
+            ),
+            [9],
+        ),
+    ],
+)
+def test_numericless_acceptance_boundaries(
+    stage: SplinkStage, expected: list[int]
+) -> None:
     with duckdb.connect() as con:
         rows = con.sql(
             f"""
-            SELECT match_weight, distinguishability
+            SELECT case_id
             FROM (
                 VALUES
-                    (10.0, 0.549, TRUE),
-                    (10.0, 0.55, TRUE),
-                    (11.0, 0.139, TRUE),
-                    (11.0, 0.14, TRUE),
-                    (10.0, NULL, TRUE)
-            ) AS candidates(match_weight, distinguishability, is_numericless)
-            WHERE {
-                SplinkStage(
-                    acceptance_profile="balanced",
-                    minimum_match_weight=10,
-                    minimum_distinguishability=None,
-                )._final_acceptance_filter_sql()
-            }
-            ORDER BY match_weight, distinguishability NULLS LAST
+                    (1, 8.0, 1.0, TRUE),
+                    (2, 12.0, 0.2, TRUE),
+                    (3, 12.0, 1.0, TRUE),
+                    (4, 9.9, 0.9, TRUE),
+                    (5, 10.0, 0.9, TRUE),
+                    (6, 10.0, 1.0, TRUE),
+                    (8, 20.0, 1.0, FALSE),
+                    (9, 10.0, NULL, TRUE),
+                    (10, 9.9, 20.0, TRUE),
+                    (11, 10.0, 11.65, TRUE),
+                    (12, 12.0, 11.5, TRUE)
+            ) AS candidates(case_id, match_weight, distinguishability, is_numericless)
+            WHERE {stage._final_acceptance_filter_sql()}
+            ORDER BY case_id
             """
         ).fetchall()
 
-    assert [
-        (float(weight), None if gap is None else float(gap)) for weight, gap in rows
-    ] == [(10.0, 0.55), (10.0, None), (11.0, 0.14)]
+    assert [case_id for (case_id,) in rows] == expected
 
 
 def test_numericless_source_context_requires_cleaned_numeric_tokens() -> None:
@@ -239,49 +277,25 @@ def _synthetic_best_matches(
 ) -> duckdb.DuckDBPyRelation:
     con.execute(
         """
-        CREATE OR REPLACE TEMP TABLE synthetic_best_matches (
-            ukam_address_id_r BIGINT,
-            unique_id_l VARCHAR,
-            ukam_address_id_l BIGINT,
-            address_concat_r VARCHAR,
-            postcode_r VARCHAR,
-            clean_full_address_l VARCHAR,
-            postcode_l VARCHAR,
-            match_weight DOUBLE,
-            distinguishability DOUBLE,
-            candidate_rank BIGINT
-        )
-        """
-    )
-    con.executemany(
-        "INSERT INTO synthetic_best_matches VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        CREATE TEMP TABLE synthetic_best_matches AS SELECT * FROM (VALUES
+            (1, 'uprn-1', 101, ?, ?, ?, ?, 20.0, 2.0, 1),
+            (1, ?, 102, ?, ?, ?, ?, 18.0, NULL, 2)
+        ) AS matches(ukam_address_id_r, unique_id_l, ukam_address_id_l,
+                     address_concat_r, postcode_r, clean_full_address_l,
+                     postcode_l, match_weight, distinguishability, candidate_rank)
+        """,
         [
-            (
-                1,
-                "uprn-1",
-                101,
-                source_address,
-                source_postcode,
-                winner_address,
-                winner_postcode,
-                20.0,
-                2.0,
-                1,
-            ),
-            (
-                1,
-                rival_uprn,
-                102,
-                source_address,
-                source_postcode,
-                rival_address,
-                rival_postcode,
-                18.0,
-                None,
-                2,
-            ),
+            source_address,
+            source_postcode,
+            winner_address,
+            winner_postcode,
+            rival_uprn,
+            source_address,
+            source_postcode,
+            rival_address,
+            rival_postcode,
         ],
-    )
+    ).fetchall()
     return con.table("synthetic_best_matches")
 
 
@@ -297,6 +311,11 @@ def _synthetic_best_matches(
             "NORTH WILLOW COTTAGE HIGH ROAD",
             "SOUTH WILLOW COTTAGE HIGH ROAD",
             "NORTH WILLOW COTTAGE HIGH ROAD",
+        ),
+        (
+            "SPARNON FARM COTTAGE HIGH ROAD",
+            "SPARNON FARM HIGH ROAD",
+            "SPARNON COTTAGE HIGH ROAD",
         ),
     ],
 )
@@ -324,22 +343,21 @@ def test_numericless_premise_conflict_abstains_without_promoting_rival(
         )
         source_context = _numericless_source_context(source)
 
-        accepted = _apply_final_acceptance(
-            con,
-            best,
-            source_context,
-            SplinkStage(
-                minimum_match_weight=8,
-                minimum_distinguishability=None,
-            ),
+        stage = SplinkStage(
+            minimum_match_weight=8,
+            minimum_distinguishability=None,
         )
-
+        accepted = _apply_final_acceptance(con, best, source_context, stage)
         assert accepted.fetchall() == []
+        stage.abstain_on_numericless_premise_conflict = False
+        assert _apply_final_acceptance(con, best, source_context, stage).project(
+            "unique_id_l"
+        ).fetchall() == [("uprn-1",)]
 
 
 @pytest.mark.parametrize(
     "variant",
-    ["same_uprn", "different_postcode", "different_site"],
+    ["same_uprn", "different_postcode", "generic_site"],
 )
 def test_numericless_premise_veto_requires_distinct_same_postcode_same_site_rival(
     variant: str,
@@ -347,22 +365,25 @@ def test_numericless_premise_veto_requires_distinct_same_postcode_same_site_riva
     rival_options = {
         "same_uprn": {"rival_uprn": "uprn-1"},
         "different_postcode": {"rival_postcode": "SW1A 1AB"},
-        "different_site": {"rival_address": "ANNEXE OTHER COTTAGE HIGH ROAD"},
+        "generic_site": {
+            "source_address": "WOOD FARM COTTAGE HIGH ROAD",
+            "winner_address": "WOOD FARM HIGH ROAD",
+            "rival_address": "WOOD COTTAGE HIGH ROAD",
+        },
     }
     with duckdb.connect() as con:
         options = {
-            "source_address": "ANNEXE WILLOW FARM HIGH ROAD",
-            "winner_address": "WILLOW FARM HIGH ROAD",
-            "rival_address": "ANNEXE WILLOW FARM HIGH ROAD",
+            "source_address": "SPARNON FARM COTTAGE HIGH ROAD",
+            "winner_address": "SPARNON FARM HIGH ROAD",
+            "rival_address": "SPARNON COTTAGE HIGH ROAD",
             **rival_options[variant],
         }
         best = _synthetic_best_matches(con, **options)
         source = con.sql(
-            """
+            f"""
             SELECT
                 1::BIGINT AS ukam_address_id,
-                'ANNEXE WILLOW FARM HIGH ROAD' AS original_address_concat,
-                'ANNEXE WILLOW FARM HIGH ROAD' AS clean_full_address,
+                '{options["source_address"]}' AS clean_full_address,
                 'SW1A 1AA' AS postcode,
                 []::VARCHAR[] AS numeric_tokens
             """
