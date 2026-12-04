@@ -12,8 +12,9 @@ from typing import TYPE_CHECKING, Optional, Union
 
 from uk_address_matcher.cleaning.chunking_strategies import (
     _add_canonical_road_blocking_keys,
+    _derive_postcode_features,
+    _materialise_relation,
     derive_inverted_index,
-    derive_roadlike_places,
     derive_term_frequencies_table,
     prepare_data_for_matching,
 )
@@ -230,6 +231,7 @@ class AddressMatcher:
         self._canonical_clean: duckdb.DuckDBPyRelation | None = None
         self._canonical_count: int | None = None
         self._roadlike_places: duckdb.DuckDBPyRelation | None = None
+        self._district_endings: duckdb.DuckDBPyRelation | None = None
         self._tf_table: duckdb.DuckDBPyRelation | None = None
         self._inverted_index_table_name: str | None = None
         self._messy_clean: duckdb.DuckDBPyRelation | None = None
@@ -280,6 +282,7 @@ class AddressMatcher:
 
         self._canonical_count = None
         self._roadlike_places = None
+        self._district_endings = None
 
         if isinstance(self._raw_canonical, (str, Path)):
             logger.debug("Loading prepared canonical data from '%s'", self._raw_canonical)
@@ -290,6 +293,13 @@ class AddressMatcher:
             )
             self._canonical_clean = prepared.addresses
             self._roadlike_places = prepared.roadlike_places
+            if prepared.district_endings is not None:
+                self._district_endings = _materialise_relation(
+                    self.con,
+                    prepared.district_endings,
+                    f"__ukam_district_endings_{_uid()}",
+                    temporary=True,
+                )
             self._tf_table = prepared.term_frequencies
             self._register_inverted_index(prepared.inverted_index)
             if (
@@ -331,14 +341,24 @@ class AddressMatcher:
                 debug_options=self.debug_options,
                 show_progress=self.show_progress,
             )
-            if any(isinstance(stage, SplinkStage) for stage in self.stages):
-                self._roadlike_places = derive_roadlike_places(
-                    self._canonical_clean,
-                    self.con,
-                    num_of_chunks=self.cleaning_num_chunks,
-                    debug_options=self.debug_options,
-                    show_progress=self.show_progress,
-                )
+            needs_road_catalogue = any(
+                isinstance(stage, SplinkStage) for stage in self.stages
+            )
+            (
+                self._roadlike_places,
+                _,
+                _,
+                self._district_endings,
+            ) = _derive_postcode_features(
+                self._canonical_clean,
+                self.con,
+                include_local_keys=False,
+                include_road_catalogue=needs_road_catalogue,
+                num_of_chunks=self.cleaning_num_chunks,
+                debug_options=self.debug_options,
+                show_progress=self.show_progress,
+            )
+            if self._roadlike_places is not None:
                 self._canonical_clean = _add_canonical_road_blocking_keys(
                     self._canonical_clean,
                     self.con,
@@ -374,6 +394,7 @@ class AddressMatcher:
             _inverted_index_strategies=MESSY_INVERTED_INDEX_LOOKUP_STRATEGIES,
             inverted_index_n=self._canonical_count,
             dataset_role="messy",
+            _district_endings=self._district_endings,
             debug_options=self.debug_options,
             show_progress=self.show_progress if show_progress is None else show_progress,
         )

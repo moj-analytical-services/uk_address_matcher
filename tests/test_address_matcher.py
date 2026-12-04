@@ -112,6 +112,66 @@ def test_match_with_explicit_stages(con, canonical_data, messy_data):
     assert result.matches().count("*").fetchall()[0][0] > 0
 
 
+@pytest.mark.parametrize("reference", ["raw", "prepared", "legacy"])
+def test_source_locality_endings_use_canonical_district_or_global_fallback(
+    con, tmp_path, reference
+):
+    canonical = _make_addresses(
+        con,
+        [
+            {
+                "unique_id": f"C{index}",
+                "address_concat": f"{index} HIGH STREET CLUN PONTYCLUN",
+                "postcode": "CF72 8AA",
+            }
+            for index in range(100)
+        ],
+    )
+    if reference != "raw":
+        prepare_canonical_folder(canonical, output_folder=tmp_path, con=con)
+        if reference == "legacy":
+            (tmp_path / "ukam_district_endings.parquet").unlink()
+        canonical = tmp_path
+
+    result = AddressMatcher(
+        canonical_addresses=canonical,
+        addresses_to_match=[
+            {
+                "unique_id": "district",
+                "address_concat": "1 HIGH STREET CLUN PONTYCLUN",
+                "postcode": "cf728aa",
+            },
+            *(
+                {
+                    "unique_id": row_id,
+                    "address_concat": "86 BENLAND PETERBOROUGH",
+                    "postcode": postcode,
+                }
+                for row_id, postcode in [
+                    ("missing", None),
+                    ("partial", "CF72"),
+                    ("invalid", "NOT A POSTCODE"),
+                    ("wrong", "N1 1AA"),
+                    ("profiled", "CF72 8AA"),
+                ]
+            ),
+        ],
+        con=con,
+        stages=[ExactMatchStage()],
+    ).match()
+
+    assert result.matches(all_columns=True).select(
+        "address_id, locality_end_tokens, canonical_address_id"
+    ).order("address_id").fetchall() == [
+        ("district", [] if reference == "legacy" else ["CLUN", "PONTYCLUN"], "C1"),
+        ("invalid", ["PETERBOROUGH"], None),
+        ("missing", ["PETERBOROUGH"], None),
+        ("partial", ["PETERBOROUGH"], None),
+        ("profiled", [], None),
+        ("wrong", [], None),
+    ]
+
+
 @pytest.mark.parametrize("matching_num_chunks", [3, 32])
 def test_chunked_matching_preserves_all_rows(
     con, canonical_data, matching_num_chunks, caplog
@@ -921,6 +981,7 @@ def test_inferred_road_scoring_without_road_catalogue_still_matches(
     canonical_path.unlink()
     without_road_path.rename(canonical_path)
     (prepared_folder / "roadlike_places.parquet").unlink()
+    (prepared_folder / "ukam_district_endings.parquet").unlink()
 
     with caplog.at_level(logging.DEBUG, logger="uk_address_matcher"):
         result = AddressMatcher(

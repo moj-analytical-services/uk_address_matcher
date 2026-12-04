@@ -11,6 +11,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
+from duckdb import IOException
+
 from uk_address_matcher._typing import PrepareCanonicalInput
 from uk_address_matcher.cleaning.materialisation import (
     _CanonicalIntermediates,
@@ -50,6 +52,7 @@ PREPARED_ADDRESSES_CHUNK_DIRNAME = "ukam_canonical_addresses_chunks"
 PREPARED_TERM_FREQUENCIES_FILENAME = "ukam_term_frequencies.parquet"
 PREPARED_INVERTED_INDEX_FILENAME = "ukam_inverted_index.parquet"
 ROADLIKE_PLACES_FILENAME = "roadlike_places.parquet"
+DISTRICT_ENDINGS_FILENAME = "ukam_district_endings.parquet"
 MANIFEST_FILENAME = "ukam_manifest.json"
 CHUNK_FILE_INDEX_DIGITS = 5
 MAX_CHUNK_COUNT = (10**CHUNK_FILE_INDEX_DIGITS) - 1
@@ -65,6 +68,7 @@ _MANAGED_FILES = [
     PREPARED_ADDRESSES_CHUNK_DIRNAME,
     *REQUIRED_FILES,
     ROADLIKE_PLACES_FILENAME,
+    DISTRICT_ENDINGS_FILENAME,
     MANIFEST_FILENAME,
     f"{MANIFEST_FILENAME}.tmp",
 ]
@@ -139,6 +143,7 @@ class _PreparedCanonical:
         term_frequencies: Term frequency lookup table.
         inverted_index: Inverted index for candidate retrieval.
         roadlike_places: Optional road phrase catalogue for inferred-road scoring.
+        district_endings: Optional profile of common final tokens by postcode district.
     """
 
     addresses: duckdb.DuckDBPyRelation
@@ -146,6 +151,7 @@ class _PreparedCanonical:
     inverted_index: duckdb.DuckDBPyRelation
     # TODO(ThomasHepworth): remove in 2.0; support old bundles without the catalogue.
     roadlike_places: duckdb.DuckDBPyRelation | None = None
+    district_endings: duckdb.DuckDBPyRelation | None = None
 
 
 @dataclass(frozen=True)
@@ -249,6 +255,7 @@ def _remote_output_exists(
         join_remote_path(folder_uri, PREPARED_INVERTED_INDEX_FILENAME),
         join_remote_path(folder_uri, PREPARED_ADDRESSES_FILENAME),
         join_remote_path(folder_uri, f"{PREPARED_ADDRESSES_CHUNK_DIRNAME}/*.parquet"),
+        join_remote_path(folder_uri, DISTRICT_ENDINGS_FILENAME),
     ]
 
     for candidate_path in candidate_paths:
@@ -369,6 +376,7 @@ def _load_prepared_canonical_data_remote(
     tf_uri = join_remote_path(folder_uri, PREPARED_TERM_FREQUENCIES_FILENAME)
     idx_uri = join_remote_path(folder_uri, PREPARED_INVERTED_INDEX_FILENAME)
     roadlike_places_uri = join_remote_path(folder_uri, ROADLIKE_PLACES_FILENAME)
+    district_endings_uri = join_remote_path(folder_uri, DISTRICT_ENDINGS_FILENAME)
     single_canonical_uri = join_remote_path(folder_uri, PREPARED_ADDRESSES_FILENAME)
     chunk_glob_uri = join_remote_path(
         folder_uri,
@@ -456,6 +464,25 @@ def _load_prepared_canonical_data_remote(
             folder_uri,
         )
 
+    district_endings: duckdb.DuckDBPyRelation | None = None
+    try:
+        profile = con.read_parquet(district_endings_uri)
+        profile.limit(1).fetchall()
+        district_endings = profile
+    except (FileNotFoundError, IOException) as exc:
+        _rollback_if_needed(con)
+        if _is_permission_error(exc):
+            raise PermissionError(
+                f"Cannot access optional district endings at '{district_endings_uri}'. "
+                f"Check object-store credentials and permissions. Underlying error: {exc}"
+            ) from exc
+        if not isinstance(exc, FileNotFoundError) and not any(
+            marker in str(exc).lower()
+            for marker in ("no files found", "http 404", "nosuchkey")
+        ):
+            raise
+        logger.debug("Optional district endings not found at '%s'", district_endings_uri)
+
     logger.debug("Loaded prepared canonical data from remote '%s'", folder_uri)
 
     return _PreparedCanonical(
@@ -463,6 +490,7 @@ def _load_prepared_canonical_data_remote(
         term_frequencies=term_frequencies,
         inverted_index=inverted_index,
         roadlike_places=roadlike_places,
+        district_endings=district_endings,
     )
 
 
@@ -569,9 +597,7 @@ def prepare_canonical_folder(
 
     Performs address cleaning and tokenisation, term frequency computation,
     postcode-distinguishing name statistics, and inverted index generation.
-    Writes two Parquet files, canonical
-    addresses (single-file or chunked), and a manifest
-    to `output_folder`:
+    Writes the following artefacts to `output_folder`:
 
                 - `ukam_canonical_addresses.parquet` — cleaned and tokenised addresses,
                     or `ukam_canonical_addresses_chunks/` containing
@@ -579,6 +605,8 @@ def prepare_canonical_folder(
                     contiguous ranges of the globally ordered canonical IDs.
     - `ukam_term_frequencies.parquet` — term frequency lookup table
     - `ukam_inverted_index.parquet` — inverted index for candidate retrieval
+    - `roadlike_places.parquet` — catalogue of road phrases
+    - `ukam_district_endings.parquet` — common ending tokens by postcode district
     - `ukam_manifest.json` — provenance metadata (version, row counts, hashes)
 
     Args:
@@ -684,7 +712,11 @@ def _prepare_canonical_folder(
     else:
         assert output_folder_path is not None
         if output_folder_path.exists() and not overwrite:
-            existing = [f for f in REQUIRED_FILES if (output_folder_path / f).exists()]
+            existing = [
+                f
+                for f in (*REQUIRED_FILES, DISTRICT_ENDINGS_FILENAME)
+                if (output_folder_path / f).exists()
+            ]
             if _resolve_canonical_parquet_paths(output_folder_path):
                 existing.append("canonical_addresses")
             if existing:
@@ -753,7 +785,12 @@ def _prepare_canonical_folder(
         _storage=_storage,
     )
     base_inverted_index_rows = inverted_index.count("*").fetchall()[0][0]
-    roadlike_places, local_features, updated_inverted_index = _derive_postcode_features(
+    (
+        roadlike_places,
+        local_features,
+        updated_inverted_index,
+        district_endings,
+    ) = _derive_postcode_features(
         df_clean,
         con,
         include_local_keys=True,
@@ -807,6 +844,11 @@ def _prepare_canonical_folder(
         if output_is_remote
         else output_folder_path / ROADLIKE_PLACES_FILENAME
     )
+    district_endings_path = (
+        join_remote_path(output_folder_uri, DISTRICT_ENDINGS_FILENAME)
+        if output_is_remote
+        else output_folder_path / DISTRICT_ENDINGS_FILENAME
+    )
 
     _write_parquet_artefact(con, tf_table, tf_path)
     _write_parquet_artefact(
@@ -817,6 +859,8 @@ def _prepare_canonical_folder(
     )
     if roadlike_places is not None:
         _write_parquet_artefact(con, roadlike_places, roadlike_places_path)
+    assert district_endings is not None
+    _write_parquet_artefact(con, district_endings, district_endings_path)
 
     canonical_paths: list[str | Path]
     chunk_output_location: str | Path | None = None
@@ -904,6 +948,7 @@ def _prepare_canonical_folder(
     artefact_columns: dict[str, list[str]] = {
         PREPARED_TERM_FREQUENCIES_FILENAME: tf_table.columns,
         PREPARED_INVERTED_INDEX_FILENAME: inverted_index.columns,
+        DISTRICT_ENDINGS_FILENAME: district_endings.columns,
     }
     if roadlike_places is not None:
         artefact_columns[ROADLIKE_PLACES_FILENAME] = roadlike_places.columns
@@ -922,12 +967,18 @@ def _prepare_canonical_folder(
         "term_frequencies": tf_count,
         "inverted_index": idx_count,
         "canonical_output_chunks": output_chunk_count,
+        "district_endings": district_endings.count("*").fetchall()[0][0],
     }
     manifest_row_counts[TRIGRAM_SINGLETON_DISTRICT_INDEX.name] = (
         idx_count - base_inverted_index_rows
     )
     preparation_options = {"add_debug_features": add_debug_features}
-    artefact_paths: list[str | Path] = [*canonical_paths, tf_path, idx_path]
+    artefact_paths: list[str | Path] = [
+        *canonical_paths,
+        tf_path,
+        idx_path,
+        district_endings_path,
+    ]
     if roadlike_places is not None:
         roadlike_count = roadlike_places.count("*").fetchall()[0][0]
         manifest_row_counts["roadlike_places"] = roadlike_count
@@ -1147,11 +1198,11 @@ def _validate_prepared_folder(
 
     # Verify each file is a readable Parquet file
     required_paths = [folder / f for f in REQUIRED_FILES]
-    optional_paths = (
-        [folder / ROADLIKE_PLACES_FILENAME]
-        if (folder / ROADLIKE_PLACES_FILENAME).exists()
-        else []
-    )
+    optional_paths = [
+        folder / f
+        for f in (ROADLIKE_PLACES_FILENAME, DISTRICT_ENDINGS_FILENAME)
+        if (folder / f).exists()
+    ]
     for path in [*canonical_paths, *required_paths, *optional_paths]:
         relative_name = str(path.relative_to(folder))
         try:
@@ -1181,7 +1232,7 @@ def load_prepared_canonical_data(
 
     Returns:
         A `_PreparedCanonical` containing `addresses`, `term_frequencies`,
-        and `inverted_index` relations.
+        and `inverted_index` relations, plus optional road and district profiles.
     """
     if is_remote_folder_reference(folder):
         return _load_prepared_canonical_data_remote(
@@ -1207,6 +1258,12 @@ def load_prepared_canonical_data(
         if roadlike_places_path.exists()
         else None
     )
+    district_endings_path = layout.folder / DISTRICT_ENDINGS_FILENAME
+    district_endings = (
+        con.read_parquet(str(district_endings_path))
+        if district_endings_path.exists()
+        else None
+    )
 
     addresses = _rehydrate_canonical_addresses(addresses)
 
@@ -1220,4 +1277,5 @@ def load_prepared_canonical_data(
         term_frequencies=term_frequencies,
         inverted_index=inverted_index,
         roadlike_places=roadlike_places,
+        district_endings=district_endings,
     )
