@@ -501,10 +501,13 @@ def test_primary_numeric_comparison_neutralises_numericless_source_evidence(duck
         "NOT COALESCE(REGEXP_MATCHES(numeric_token_1_r, '[0-9]'), FALSE)"
     )
     assert production_level["is_null_level"] is experiment_level["is_null_level"] is True
-    assert sum(
-        level["sql_condition"].startswith("is_numericless_r AND")
-        for level in experiment_comparison["comparison_levels"]
-    ) == 1
+    assert (
+        sum(
+            level["sql_condition"].startswith("is_numericless_r AND")
+            for level in experiment_comparison["comparison_levels"]
+        )
+        == 1
+    )
 
     condition = production_level["sql_condition"]
     assert duck_con.sql(f"""
@@ -934,9 +937,12 @@ def test_get_linker_accepts_canonical_without_raw_address(
         duck_con.table(frame.physical_name)
         for frame in linker._input_tables_dict.values()
     )
-    assert messy.filter(
-        "is_numericless IS DISTINCT FROM COALESCE(LEN(numeric_tokens) = 0, FALSE)"
-    ).fetchall() == []
+    assert (
+        messy.filter(
+            "is_numericless IS DISTINCT FROM COALESCE(LEN(numeric_tokens) = 0, FALSE)"
+        ).fetchall()
+        == []
+    )
     assert canonical.filter("is_numericless").fetchall() == []
     assert (
         duck_con.sql("""

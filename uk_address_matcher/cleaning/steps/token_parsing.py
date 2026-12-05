@@ -797,6 +797,9 @@ def _parse_out_sub_premise_location():
     tokens_for_parsing = _address_for_parsing(
         "array_to_string(i.clean_full_address_tokens, ' ')"
     )
+    occupancy_types = _ADDRESS_VOCABULARY.sql_values(
+        ["flat_forms", "residential_sub_premises", "business_sub_premises"]
+    )
     prefix_sql = f"""
     SELECT
         i.* EXCLUDE (__tokens_for_parsing),
@@ -810,10 +813,7 @@ def _parse_out_sub_premise_location():
                         __tokens_for_parsing[idx], '[0-9]+[A-Z]?(-[0-9]+[A-Z]?)?'
                     ) AND NOT (
                         idx = 2 AND __tokens_for_parsing[1] IN (
-                            {_ADDRESS_VOCABULARY.sql_values([
-                                "flat_forms", "residential_sub_premises",
-                                "business_sub_premises",
-                            ])}, 'UNITS'
+                            {occupancy_types}, 'UNITS'
                         )
                     )
                 )) - 1,
