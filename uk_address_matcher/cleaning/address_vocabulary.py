@@ -16,6 +16,7 @@ class _AddressVocabulary:
         "PROPERTY THE TO UNIT VIA".split()
     )
     weak_site_words: tuple[str, ...] = ("FARM", "WOOD", "END", "SIDE", "HALL")
+    farm_secondary_roles: tuple[str, ...] = ("COTTAGE", "BARN", "HOUSE", "BUNGALOW")
     annexe_forms: tuple[str, ...] = ("ANNEXE", "ANNEX")
     flat_forms: tuple[str, ...] = ("FLAT", "FFLAT")
     residential_sub_premises: tuple[str, ...] = ("APARTMENT", "MAISONETTE", "PENTHOUSE")

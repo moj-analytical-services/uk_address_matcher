@@ -42,6 +42,43 @@ def _scope_uncertainty_pattern(*patterns: str) -> str:
     return "|".join((*patterns, exclusions))
 
 
+def _guarded_premise_name_sql(address: str) -> str:
+    vocab = _ADDRESS_VOCABULARY
+    roads = vocab.alternation("road_suffixes")
+    roles = vocab.alternation(["premise_roles", "residential_sub_premises"])
+    generic = vocab.alternation(
+        ["generic_premise_words", "weak_site_words", "directions"]
+    )
+    farm_roles = vocab.alternation("farm_secondary_roles")
+    relations = vocab.alternation("relation_markers")
+    return rf"""(
+        SELECT CASE WHEN pos BETWEEN 2 AND 5
+            AND NOT list_has_any(list_transform(tokens[:pos-1], lambda word:
+                regexp_full_match(word, '{roads}|[0-9]+')), [true])
+            AND NOT regexp_matches(
+                array_to_string(tokens[:pos], ' '), '\b({relations})\b')
+            AND len(list_filter(tokens[:pos-1], lambda word:
+                NOT regexp_full_match(word, '{generic}'))) > 0
+            AND NOT coalesce(regexp_full_match(tokens[pos+1], '{roads}'), false)
+        THEN struct_pack(
+            name := array_to_string(tokens[:pos-1], ''),
+            role := CASE WHEN tokens[pos] = 'FARM'
+                AND regexp_full_match(tokens[pos+1], '({farm_roles})S?')
+                THEN 'FARM ' || rtrim(tokens[pos+1], 'S') ELSE tokens[pos] END,
+            context := list_distinct(list_filter(tokens[pos+1:pos+9], lambda word:
+                len(word) >= 4
+                AND NOT regexp_full_match(word, '{generic}|{roads}|{roles}|[0-9]+')))
+        ) END
+        FROM (
+            SELECT
+                regexp_extract_all(upper(coalesce({address}, '')), '[A-Z0-9]+') AS tokens,
+                list_position(list_transform(tokens[:5], lambda word:
+                    regexp_full_match(word, 'FARM|LODGE|{farm_roles}|{roles}')),
+                    true) AS pos
+        ) AS premise_tokens
+    )"""
+
+
 @pipeline_stage(name="mark_numericless")
 def _mark_numericless(*, replace_existing: bool = False) -> str:
     flag = "COALESCE(LEN(numeric_tokens) = 0, FALSE) AS is_numericless"

@@ -5,6 +5,7 @@ from typing import Literal
 from duckdb import DuckDBPyConnection, DuckDBPyRelation
 
 from uk_address_matcher.cleaning.address_vocabulary import _ADDRESS_VOCABULARY as vocab
+from uk_address_matcher.cleaning.steps.token_parsing import _guarded_premise_name_sql
 from uk_address_matcher.post_linkage.distinguishing_features.numeric_range import (
     NumericRangeRerankerConfig,
     build_numeric_range_candidate_pool,
@@ -1431,6 +1432,64 @@ def _improve_predictions_using_distinguishing_tokens(
             _drop_table_and_registered_aliases(con, table_name)
 
     return con.table(matches_table)
+
+
+def _rerank_guarded_premise_names(
+    con: DuckDBPyConnection,
+    predictions: DuckDBPyRelation,
+    source: DuckDBPyRelation,
+) -> DuckDBPyRelation:
+    return con.sql(f"""
+        WITH predictions AS MATERIALIZED (
+            SELECT * FROM ({predictions.sql_query()})
+        ),
+        source_premises AS MATERIALIZED (
+            SELECT ukam_address_id AS ukam_address_id_r,
+                {_guarded_premise_name_sql("clean_full_address")} AS premise
+            FROM ({source.sql_query()}) AS source
+            WHERE is_numericless
+        ),
+        shortlisted_aliases AS MATERIALIZED (
+            SELECT candidate.ukam_address_id_r, candidate.ukam_address_id_l,
+                candidate.clean_full_address_l, source.premise
+            FROM predictions AS candidate
+            JOIN source_premises AS source USING (ukam_address_id_r)
+            WHERE len(source.premise.name) >= 5
+            -- Use the same representative alias as the final ranking.
+            QUALIFY row_number() OVER (
+                PARTITION BY candidate.ukam_address_id_r, candidate.unique_id_l
+                ORDER BY candidate.match_weight DESC, candidate.ukam_address_id_l
+            ) = 1
+        ),
+        canonical_premises AS MATERIALIZED (
+            SELECT ukam_address_id_l,
+                {_guarded_premise_name_sql("clean_full_address_l")} AS premise
+            FROM (
+                SELECT DISTINCT ukam_address_id_l, clean_full_address_l
+                FROM shortlisted_aliases
+            ) AS aliases
+        ),
+        bonuses AS (
+            SELECT ukam_address_id_r, ukam_address_id_l,
+                CASE
+                    WHEN source.premise.name = canonical.premise.name THEN 2.0
+                    WHEN len(source.premise.name) >= 7 AND damerau_levenshtein(
+                        source.premise.name, canonical.premise.name
+                    ) = 1 THEN 1.0
+                    ELSE 0.0
+                END AS bonus
+            FROM shortlisted_aliases AS source
+            JOIN canonical_premises AS canonical USING (ukam_address_id_l)
+            WHERE len(canonical.premise.name) >= 5
+                AND source.premise.role = canonical.premise.role
+                AND list_has_any(source.premise.context, canonical.premise.context)
+        )
+        SELECT predictions.* REPLACE (
+            match_weight + coalesce(bonuses.bonus, 0.0) AS match_weight
+        )
+        FROM predictions
+        LEFT JOIN bonuses USING (ukam_address_id_r, ukam_address_id_l)
+    """)
 
 
 def improve_predictions_using_distinguishing_tokens(
