@@ -359,8 +359,6 @@ def _serialisable_stage(stage: Any) -> dict[str, Any]:
                 continue
             params[key] = _normalise_value(value)
 
-    if isinstance(stage, SplinkStage):
-        params["numericless_acceptance"] = stage._numericless_acceptance_configuration()
     return {
         "module": stage.__class__.__module__,
         "name": stage.__class__.__name__,

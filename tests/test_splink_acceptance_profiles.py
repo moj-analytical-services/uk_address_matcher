@@ -36,11 +36,7 @@ def test_labelling_manifest_uses_new_acceptance_names() -> None:
     assert configuration["acceptance_profile"] == "balanced"
     assert configuration["minimum_match_weight"] == 10
     assert configuration["minimum_distinguishability"] == 1
-    assert configuration["numericless_acceptance"] == {
-        "minimum_match_weight": 10,
-        "minimum_distinguishability": 1,
-        "premise_conflict_abstention": True,
-    }
+    assert "numericless_acceptance" not in configuration
     assert "final_match_weight_threshold" not in configuration
     assert "final_distinguishability_threshold" not in configuration
 

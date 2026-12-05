@@ -21,18 +21,6 @@ _BOUNDARIES = {
 }
 
 
-def _numericless_policy(
-    profile: str, weight: float, lead: float | None
-) -> dict[str, float | bool | None]:
-    return {
-        "minimum_match_weight": weight,
-        "minimum_distinguishability": (
-            max(lead or 0, _BALANCED_NUMERICLESS_LEAD) if profile == "balanced" else lead
-        ),
-        "premise_conflict_abstention": True,
-    }
-
-
 def _acceptance_conditions(
     profile: str, weight: float, lead: float | None
 ) -> list[tuple[str, str]]:

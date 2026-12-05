@@ -19,7 +19,6 @@ from uk_address_matcher.post_linkage.distinguishing_features.numeric_range impor
 from uk_address_matcher.post_linkage.distinguishing_features.runner_up_acceptance import (
     _accept_shortlist,
     _acceptance_conditions,
-    _numericless_policy,
     _source_context,
 )
 from uk_address_matcher.sql_pipeline.helpers import _uid
@@ -335,13 +334,6 @@ class SplinkStage(MatchingStage):
                 )
             self.minimum_distinguishability = self.final_distinguishability_threshold
         self.final_distinguishability_threshold = self.minimum_distinguishability
-
-    def _numericless_acceptance_configuration(self) -> dict[str, float | bool | None]:
-        return _numericless_policy(
-            self.acceptance_profile,
-            self.minimum_match_weight,
-            self.minimum_distinguishability,
-        )
 
     def _release_splink_tables(self) -> None:
         """Drop this run's Splink tables via Splink's public API."""

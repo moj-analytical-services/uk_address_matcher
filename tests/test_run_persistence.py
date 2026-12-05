@@ -91,11 +91,7 @@ def test_splink_stage_definition_resolves_default_and_custom_settings() -> None:
     assert default_stage["params"]["acceptance_profile"] == "balanced"
     assert default_stage["params"]["minimum_match_weight"] == -20.0
     assert default_stage["params"]["minimum_distinguishability"] == 0.1
-    assert default_stage["params"]["numericless_acceptance"] == {
-        "minimum_match_weight": -20.0,
-        "minimum_distinguishability": 0.1,
-        "premise_conflict_abstention": True,
-    }
+    assert "numericless_acceptance" not in default_stage["params"]
     assert "final_match_weight_threshold" not in default_stage["params"]
     assert "final_distinguishability_threshold" not in default_stage["params"]
 

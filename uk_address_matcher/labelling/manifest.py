@@ -82,5 +82,4 @@ def _splink_configuration(match_result: MatchResult) -> dict[str, object]:
             if stage.minimum_distinguishability is None
             else float(stage.minimum_distinguishability)
         ),
-        "numericless_acceptance": stage._numericless_acceptance_configuration(),
     }
