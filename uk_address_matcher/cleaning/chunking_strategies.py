@@ -19,6 +19,7 @@ from uk_address_matcher.cleaning.materialisation import (
 from uk_address_matcher.cleaning.pipelines import (
     QUEUE_FOR_TF_DERIVATION,
     QUEUE_INVERTED_INDEX_SELF,
+    _classify_numericless,
     _clean_data_pre_term_frequencies,
     _clean_data_using_precomputed_rel_tok_freq,
     _create_term_frequency_tables,
@@ -2031,7 +2032,8 @@ def prepare_data_for_matching(
 
     logger.debug("Prepared address table finalized")
 
-    return con.table(processed_table)
+    prepared = con.table(processed_table)
+    return _classify_numericless(con, prepared) if dataset_role == "messy" else prepared
 
 
 __all__ = [

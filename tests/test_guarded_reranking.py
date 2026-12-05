@@ -616,6 +616,8 @@ def test_numericless_flag_is_internal_to_cleaned_messy_data() -> None:
 
         assert matcher._canonical_clean is not None
         assert "is_numericless" not in matcher._canonical_clean.columns
+        assert matcher._messy_clean is not None
+        assert matcher._messy_clean.project("is_numericless").fetchall() == [(True,)]
         assert "is_numericless" not in result._relation.columns
         assert "is_numericless" not in result.matches().columns
         assert "is_numericless" not in result.matches(all_columns=True).columns

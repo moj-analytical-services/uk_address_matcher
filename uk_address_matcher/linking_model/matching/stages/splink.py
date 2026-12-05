@@ -233,7 +233,10 @@ class SplinkStage(MatchingStage):
         reranker_bigram_reward_multiplier: Multiplier for distinctive bigram
             agreement in the local reranker.
         acceptance_profile: Final acceptance formula. ``"balanced"`` requires
-            ``MW + 2.5 * gap >= 11.35``. ``"precision"`` requires
+            ``MW + 2.5 * gap >= 11.35`` for numbered addresses. For numericless
+            addresses it requires an effective gap of at least
+            ``max(0.1, 0.75 - 0.06 * MW)`` and reduces the gap if a third
+            contender meets the match-weight floor. ``"precision"`` requires
             ``gap >= max(0, 12.85 - 0.12 * MW)``.
         minimum_match_weight: Minimum ``match_weight`` required after reranking.
         minimum_distinguishability: Minimum distinguishability required after
@@ -391,7 +394,7 @@ class SplinkStage(MatchingStage):
         self._owned_splink_frames = ()
         completed = False
         try:
-            source_context = _source_context(df_unmatched)
+            source_context = _source_context(con, df_unmatched)
             df_unmatched, df_canonical = _prepare_inferred_road_scoring_features(
                 con,
                 df_unmatched,
@@ -587,6 +590,11 @@ class SplinkStage(MatchingStage):
                     self.acceptance_profile,
                     self.minimum_match_weight,
                     self.minimum_distinguishability,
+                ),
+                third_contender_floor=(
+                    self.minimum_match_weight
+                    if self.acceptance_profile == "balanced"
+                    else None
                 ),
             )
             result = con.sql(f"""

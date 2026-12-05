@@ -48,9 +48,9 @@ def test_labelling_manifest_uses_new_acceptance_names() -> None:
 @pytest.mark.parametrize(
     ("profile", "weight", "lead", "expected"),
     [
-        ("balanced", 8, None, [2, 4, 5, 6, 7, 8, 9, 10]),
-        ("balanced", 8, 1, [5, 6, 7, 8, 9, 10]),
-        ("precision", 8, 0.1, [5, 7, 9, 10]),
+        ("balanced", 8, None, [1, 2, 4, 5, 6, 7, 8, 9, 10, 11]),
+        ("balanced", 8, 1, [1, 5, 6, 7, 8, 9, 10, 11]),
+        ("precision", 8, 0.1, [5, 6, 7, 9, 10, 11]),
         ("precision", 10, 12, [5]),
     ],
 )
@@ -73,7 +73,9 @@ def test_acceptance_boundaries(
                     (7, 9.9, 20.0, FALSE),
                     (8, 20.0, 10.0, FALSE),
                     (9, 20.0, 11.0, FALSE),
-                    (10, 10.0, 11.65, TRUE)
+                    (10, 10.0, 11.65, TRUE),
+                    (11, 8.0, NULL, TRUE),
+                    (12, 7.9, NULL, TRUE)
             ) AS candidates(case_id, match_weight, distinguishability, is_numericless)
             WHERE {condition}
             ORDER BY case_id
@@ -94,14 +96,58 @@ def test_numericless_source_context_requires_cleaned_numeric_tokens() -> None:
         )
         derived = con.sql(
             """
-            SELECT 1::BIGINT AS ukam_address_id,
-                   'SW1A 1AA' AS postcode,
-                   []::VARCHAR[] AS numeric_tokens
+            SELECT ukam_address_id, 'SW1A 1AA' AS postcode, numeric_tokens
+            FROM (VALUES (1, []::VARCHAR[]), (2, NULL), (3, ['12']))
+                 AS inputs(ukam_address_id, numeric_tokens)
             """
         )
 
-        assert _source_context(missing).project("is_numericless").fetchall() == [(False,)]
-        assert _source_context(derived).project("is_numericless").fetchall() == [(True,)]
+        assert _source_context(con, missing).project("is_numericless").fetchall() == [
+            (False,)
+        ]
+        assert _source_context(con, derived).order("ukam_address_id").project(
+            "is_numericless"
+        ).fetchall() == [(True,), (False,), (False,)]
+
+
+@pytest.mark.parametrize(
+    ("weight_floor", "lead", "expected_ids"),
+    [(10, None, [2, 3, 4]), (10.7, None, [1, 2, 3, 4]), (10, 0.25, [4])],
+)
+def test_balanced_third_contender_uses_caller_thresholds(
+    weight_floor: float, lead: float | None, expected_ids: list[int]
+) -> None:
+    with duckdb.connect() as con:
+        source = con.sql("""
+            SELECT ukam_address_id, 'SW1A 1AA' AS postcode,
+                   IF(ukam_address_id = 3, ['12'], []) AS numeric_tokens
+            FROM range(1, 5) AS addresses(ukam_address_id)
+        """)
+        shortlist = con.sql("""
+            SELECT ukam_address_id AS ukam_address_id_r, candidate_rank AS unique_id_l,
+                   candidate_rank, match_weight,
+                   distinguishability::DOUBLE AS distinguishability,
+                   'SW1A 1AA' AS postcode_l, 'WILLOW FARM' AS address_concat_r,
+                   'WILLOW FARM' AS clean_full_address_l
+            FROM range(1, 5) AS addresses(ukam_address_id)
+            CROSS JOIN LATERAL (VALUES
+                (1, 11.0, IF(ukam_address_id = 4, NULL, 0.2)),
+                (2, 10.8, 0.2),
+                (3, IF(ukam_address_id = 2, 9.9, 10.6), NULL)
+            ) AS candidates(candidate_rank, match_weight, distinguishability)
+            WHERE ukam_address_id <> 4 OR candidate_rank = 1
+        """)
+        winners = _accept_shortlist(
+            con,
+            shortlist,
+            _source_context(con, source),
+            _acceptance_conditions("balanced", weight_floor, lead),
+            third_contender_floor=weight_floor,
+        )
+
+        assert winners.order("ukam_address_id_r").project(
+            "ukam_address_id_r, distinguishability"
+        ).fetchall() == [(uid, None if uid == 4 else 0.2) for uid in expected_ids]
 
 
 @pytest.mark.parametrize(
@@ -161,7 +207,7 @@ def test_premise_conflict_vetoes_winner_without_promoting_rival(
         winners = _accept_shortlist(
             con,
             con.table("shortlist"),
-            _source_context(source),
+            _source_context(con, source),
             _acceptance_conditions("balanced", 8, 0.1),
         )
 

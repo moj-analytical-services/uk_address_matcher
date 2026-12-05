@@ -38,6 +38,13 @@ def _scope_uncertainty_pattern(*patterns: str) -> str:
     return "|".join((*patterns, exclusions))
 
 
+@pipeline_stage(name="mark_numericless")
+def _mark_numericless(*, replace_existing: bool = False) -> str:
+    flag = "COALESCE(LEN(numeric_tokens) = 0, FALSE) AS is_numericless"
+    projection = f"* REPLACE ({flag})" if replace_existing else f"*, {flag}"
+    return f"SELECT {projection} FROM {{input}}"
+
+
 @pipeline_stage(name="derive_local_key_tokens")
 def _derive_local_key_tokens(*, numericless_only: bool = True):
     """Extract lexical keys without changing original token positions."""
