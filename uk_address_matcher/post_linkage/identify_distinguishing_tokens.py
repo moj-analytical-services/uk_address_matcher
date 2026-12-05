@@ -4,6 +4,7 @@ from typing import Literal
 
 from duckdb import DuckDBPyConnection, DuckDBPyRelation
 
+from uk_address_matcher.cleaning.address_vocabulary import _ADDRESS_VOCABULARY as vocab
 from uk_address_matcher.post_linkage.distinguishing_features.numeric_range import (
     NumericRangeRerankerConfig,
     build_numeric_range_candidate_pool,
@@ -13,8 +14,8 @@ from uk_address_matcher.sql_pipeline.helpers import (
     _uid,
 )
 
-_POSITIONAL_TOKENS_SQL = "('LEFT', 'RIGHT', 'CENTRE', 'FRONT')"
-_DEPTH_POSITIONS_SQL = "('FRONT', 'REAR', 'CENTRE')"
+_POSITIONAL_TOKENS_SQL = f"({vocab.sql_values('rerank_position_words')})"
+_DEPTH_POSITIONS_SQL = f"({vocab.sql_values('depth_evidence')})"
 _RerankerProjection = Literal["full", "lean"]
 
 

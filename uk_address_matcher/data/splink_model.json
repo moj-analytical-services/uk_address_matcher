@@ -506,7 +506,7 @@
       "output_column_name": "numeric_token_1",
       "comparison_levels": [
         {
-          "sql_condition": "LENGTH(numeric_tokens_r) = 0 AND NOT COALESCE(REGEXP_MATCHES(numeric_token_1_r, '[0-9]'), FALSE)",
+          "sql_condition": "is_numericless_r AND NOT COALESCE(REGEXP_MATCHES(numeric_token_1_r, '[0-9]'), FALSE)",
           "label_for_charts": "Numericless source primary evidence",
           "is_null_level": true
         },

@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from uk_address_matcher.cleaning.address_vocabulary import (
+    _ADDRESS_VOCABULARY,
+    _FLOOR_TOKEN_ALIASES_SQL,
+)
 from uk_address_matcher.cleaning.steps.regexes import (
     construct_nested_call,
     remove_multiple_spaces,
@@ -113,7 +117,7 @@ def _derive_local_key_tokens(*, numericless_only: bool = True):
 
 
 _DISTINGUISHING_MARKER_VALUES = (
-    "ANNEXE",
+    _ADDRESS_VOCABULARY.annexe_forms[0],
     "WORKSHOP",
     "DEPOT",
     "FARM",
@@ -430,10 +434,9 @@ def _parse_out_sub_premise():
     scottish_flat = rf"{explicit_flat_pattern}\s+(\d+)\s*/\s*(\d+)\b"
     address_for_parsing = _address_for_parsing("input.clean_full_address")
     flat_number_delimiter_pattern = rf"{explicit_flat_pattern}\s*[,;]\s*\d"
-    business_descriptors = "'UNIT', 'SUITE', 'OFFICE', 'WORKSHOP', 'WAREHOUSE', 'STUDIO'"
-    descriptors = (
-        "F?FLAT|APARTMENT|MAISONETTE|PENTHOUSE|UNIT|SUITE|OFFICE|"
-        "WORKSHOP|WAREHOUSE|STUDIO"
+    business_descriptors = _ADDRESS_VOCABULARY.sql_values("business_sub_premises")
+    descriptors = "F?FLAT|" + _ADDRESS_VOCABULARY.alternation(
+        ["residential_sub_premises", "business_sub_premises"]
     )
     identifier = r"[A-Z]?\d{1,5}[A-Z]?(?:\s*/\s*\d{1,5})?|[A-Z]"
     prefix_words = "|".join(
@@ -443,12 +446,9 @@ def _parse_out_sub_premise():
             "ATTIC",
             "MEZZANINE",
             "FLOORS?",
-            "FRONT",
-            "REAR",
-            "LEFT",
-            "RIGHT",
-            "CENTRE",
-            "CENTER",
+            *_ADDRESS_VOCABULARY.words(
+                ["depth_positions", "lateral_positions", "centre_forms"]
+            ),
             "AND",
         ]
     )
@@ -627,7 +627,7 @@ def _parse_out_sub_premise():
         __identifier AS sub_premise_explicit_identifier,
         list_distinct(regexp_extract_all(
             regexp_extract(clean_full_address, '^[^0-9]*', 0),
-            'BASEMENT|GROUND|FIRST|SECOND|THIRD|FOURTH|FIFTH', 0
+            '{_ADDRESS_VOCABULARY.alternation("floor_prefixes")}', 0
         )) AS flat_floor_prefixes
     FROM {{identifier}} i
     """
@@ -810,9 +810,10 @@ def _parse_out_sub_premise_location():
                         __tokens_for_parsing[idx], '[0-9]+[A-Z]?(-[0-9]+[A-Z]?)?'
                     ) AND NOT (
                         idx = 2 AND __tokens_for_parsing[1] IN (
-                            'FLAT', 'FFLAT', 'MAISONETTE', 'APARTMENT', 'PENTHOUSE',
-                            'UNIT', 'UNITS', 'SUITE', 'OFFICE', 'WORKSHOP',
-                            'WAREHOUSE', 'STUDIO'
+                            {_ADDRESS_VOCABULARY.sql_values([
+                                "flat_forms", "residential_sub_premises",
+                                "business_sub_premises",
+                            ])}, 'UNITS'
                         )
                     )
                 )) - 1,
@@ -828,7 +829,7 @@ def _parse_out_sub_premise_location():
     ) i
     """
 
-    final_sql = r"""
+    final_sql = rf"""
     SELECT
         * EXCLUDE (
             sub_premise_location_prefix_tokens
@@ -847,8 +848,8 @@ def _parse_out_sub_premise_location():
                 THEN 'RIGHT'
             WHEN list_contains(sub_premise_location_prefix_tokens, 'LEFT')
                 THEN 'LEFT'
-            WHEN list_contains(sub_premise_location_prefix_tokens, 'CENTRE')
-                OR list_contains(sub_premise_location_prefix_tokens, 'CENTER')
+            WHEN list_has_any(sub_premise_location_prefix_tokens,
+                              [{_ADDRESS_VOCABULARY.sql_values("centre_forms")}])
                 OR regexp_matches(
                     array_to_string(sub_premise_location_prefix_tokens, ' '),
                     '\b((FLOORS?|F?FLAT|MAISONETTE) MIDDLE|MIDDLE (F?FLAT|MAISONETTE))\b'
@@ -860,7 +861,7 @@ def _parse_out_sub_premise_location():
                 THEN 'REAR'
             ELSE NULL
         END AS sub_premise_location
-    FROM {with_prefix}
+    FROM {{with_prefix}}
     """
 
     return [CTEStep("with_prefix", prefix_sql), CTEStep("final", final_sql)]
@@ -1196,17 +1197,6 @@ def _floor_key_set_sql(floor_names: list[str]) -> str:
     """
 
 
-GENERALISED_TOKEN_ALIASES_CASE_STATEMENT = """
-    CASE
-        WHEN token in ('FIRST', 'SECOND', 'THIRD', 'TOP') THEN ['UPPERFLOOR', 'LEVEL']
-        WHEN token in ('GARDEN', 'GROUND') THEN ['GROUNDFLOOR', 'LEVEL']
-        WHEN token in ('BASEMENT') THEN ['LEVEL']
-        ELSE [TOKEN]
-    END
-
-"""
-
-
 @pipeline_stage(
     name="generalised_token_aliases",
     description=(
@@ -1243,7 +1233,7 @@ def _generalised_token_aliases():
         *,
         flatten(
             list_transform(distinguishing_adj_start_tokens, lambda token:
-               {GENERALISED_TOKEN_ALIASES_CASE_STATEMENT}
+               {_FLOOR_TOKEN_ALIASES_SQL}
             )
         ) AS distinguishing_adj_token_aliases
     FROM {{input}}
