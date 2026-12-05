@@ -16,6 +16,11 @@ from uk_address_matcher.post_linkage.distinguishing_features.numeric_range impor
     ensure_numeric_range_struct,
     project_splink_predictions,
 )
+from uk_address_matcher.post_linkage.distinguishing_features.runner_up_acceptance import (
+    _accept_shortlist,
+    _acceptance_conditions,
+    _source_context,
+)
 from uk_address_matcher.sql_pipeline.helpers import _uid
 from uk_address_matcher.sql_pipeline.runner import InputBinding, create_sql_pipeline
 from uk_address_matcher.sql_pipeline.steps import CTEStep, pipeline_stage
@@ -227,7 +232,10 @@ class SplinkStage(MatchingStage):
         reranker_bigram_reward_multiplier: Multiplier for distinctive bigram
             agreement in the local reranker.
         acceptance_profile: Final acceptance formula. ``"balanced"`` requires
-            ``MW + 2.5 * gap >= 11.35``. ``"precision"`` requires
+            ``MW + 2.5 * gap >= 11.35`` for numbered addresses. For numericless
+            addresses it requires an effective gap of at least
+            ``max(0.1, 0.75 - 0.06 * MW)`` and reduces the gap if a third
+            contender meets the match-weight floor. ``"precision"`` requires
             ``gap >= max(0, 12.85 - 0.12 * MW)``.
         minimum_match_weight: Minimum ``match_weight`` required after reranking.
         minimum_distinguishability: Minimum distinguishability required after
@@ -263,7 +271,6 @@ class SplinkStage(MatchingStage):
     acceptance_profile: Literal["balanced", "precision"] = "balanced"
     minimum_match_weight: float = -20.0
     minimum_distinguishability: float | None = 0.1
-
     # Deprecated aliases retained for compatibility during the API transition.
     final_match_weight_threshold: float = field(default=-20.0, repr=False)
     final_distinguishability_threshold: float | None = field(default=0.1, repr=False)
@@ -328,27 +335,6 @@ class SplinkStage(MatchingStage):
             self.minimum_distinguishability = self.final_distinguishability_threshold
         self.final_distinguishability_threshold = self.minimum_distinguishability
 
-    def _final_acceptance_filter_sql(self) -> str:
-        """Build the post-reranking acceptance filter."""
-        filters = [f"match_weight >= {self.minimum_match_weight}"]
-        if self.minimum_distinguishability is not None:
-            filters.append(
-                "(distinguishability IS NULL "
-                f"OR distinguishability >= {self.minimum_distinguishability})"
-            )
-        if self.acceptance_profile == "balanced":
-            filters.append(
-                "(distinguishability IS NULL "
-                "OR match_weight + 2.5 * distinguishability >= 11.35)"
-            )
-        elif self.acceptance_profile == "precision":
-            filters.append(
-                "(distinguishability IS NULL "
-                "OR distinguishability >= "
-                "GREATEST(0.0, 12.85 - 0.12 * match_weight))"
-            )
-        return " AND ".join(filters)
-
     def _release_splink_tables(self) -> None:
         """Drop this run's Splink tables via Splink's public API."""
         for frame in self._owned_splink_frames:
@@ -400,6 +386,7 @@ class SplinkStage(MatchingStage):
         self._owned_splink_frames = ()
         completed = False
         try:
+            source_context = _source_context(con, df_unmatched)
             df_unmatched, df_canonical = _prepare_inferred_road_scoring_features(
                 con,
                 df_unmatched,
@@ -442,7 +429,11 @@ class SplinkStage(MatchingStage):
                 and "road_1_norm" in df_unmatched.columns
             ):
                 linker_columns.append("road_1_norm")
-            linker_columns.extend(self.additional_columns_to_retain or [])
+            linker_columns.extend(
+                column
+                for column in self.additional_columns_to_retain or []
+                if column != "is_numericless"
+            )
             linker_columns.extend(range_input_columns)
             linker_columns = list(dict.fromkeys(linker_columns))
 
@@ -568,8 +559,6 @@ class SplinkStage(MatchingStage):
             # Step 5: Apply thresholds and project to standard columns
             splink_label = MatchReason.SPLINK.value
 
-            acceptance_filter = self._final_acceptance_filter_sql()
-
             range_audit_projection = ""
             range_audit_projection = "".join(
                 f", best_match.{column}"
@@ -585,6 +574,21 @@ class SplinkStage(MatchingStage):
                 if column in df_best.columns
             )
 
+            accepted = _accept_shortlist(
+                con,
+                con.table(df_best_name),
+                source_context,
+                _acceptance_conditions(
+                    self.acceptance_profile,
+                    self.minimum_match_weight,
+                    self.minimum_distinguishability,
+                ),
+                third_contender_floor=(
+                    self.minimum_match_weight
+                    if self.acceptance_profile == "balanced"
+                    else None
+                ),
+            )
             result = con.sql(f"""
                 SELECT
                     best_match.ukam_address_id_r AS ukam_address_id,
@@ -596,11 +600,8 @@ class SplinkStage(MatchingStage):
                     {range_audit_projection}
                 FROM (
                     SELECT *
-                    FROM {df_best_name}
-                    WHERE candidate_rank = 1
+                    FROM ({accepted.sql_query()}) AS accepted
                 ) AS best_match
-                WHERE {acceptance_filter}
-                AND best_match.unique_id_l IS NOT NULL
             """)
             completed = True
             return result

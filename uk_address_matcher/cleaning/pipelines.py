@@ -39,6 +39,7 @@ from uk_address_matcher.cleaning.steps import (
 from uk_address_matcher.cleaning.steps.term_frequencies import (
     _create_histograms_from_token_frequencies,
 )
+from uk_address_matcher.cleaning.steps.token_parsing import _mark_numericless
 from uk_address_matcher.sql_pipeline.helpers import (
     _duckdb_table_exists,
     package_resource_read_sql,
@@ -47,6 +48,16 @@ from uk_address_matcher.sql_pipeline.runner import DebugOptions, create_sql_pipe
 from uk_address_matcher.sql_pipeline.steps import pipeline_stage
 
 _NUMERIC_TOKENS_WORK_NAME = "__ukam__numeric_tokens_work"
+
+
+def _classify_numericless(
+    con: DuckDBPyConnection, source: DuckDBPyRelation
+) -> DuckDBPyRelation:
+    return create_sql_pipeline(
+        con,
+        source,
+        [_mark_numericless(replace_existing="is_numericless" in source.columns)],
+    ).run()
 
 
 def _ensure_postcode_column(rel: DuckDBPyRelation) -> DuckDBPyRelation:

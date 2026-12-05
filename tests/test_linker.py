@@ -19,6 +19,7 @@ from uk_address_matcher.linking_model.splink_model import (
     _align_numeric_range_columns,
     _get_linker,
     _get_model_settings_dict,
+    _get_production_model_settings,
     _sanitise_null_comparison_levels,
 )
 from uk_address_matcher.sql_pipeline.match_reasons import MatchReason
@@ -477,6 +478,47 @@ def test_packaged_numberless_comparison_omits_reordered_token_level():
     )
 
 
+def test_primary_numeric_comparison_neutralises_numericless_source_evidence(duck_con):
+    production = _get_model_settings_dict()
+    production_comparison = next(
+        comparison
+        for comparison in production["comparisons"]
+        if comparison["output_column_name"] == "numeric_token_1"
+    )
+    experiment = _get_production_model_settings().create_settings_dict("duckdb")
+    experiment_comparison = next(
+        comparison
+        for comparison in experiment["comparisons"]
+        if comparison["output_column_name"] == "numeric_token_1"
+    )
+
+    production_level = production_comparison["comparison_levels"][0]
+    experiment_level = experiment_comparison["comparison_levels"][0]
+    assert production_level["sql_condition"] == experiment_level["sql_condition"]
+    assert production_level["label_for_charts"] == experiment_level["label_for_charts"]
+    assert experiment_level["sql_condition"] == (
+        "is_numericless_r AND "
+        "NOT COALESCE(REGEXP_MATCHES(numeric_token_1_r, '[0-9]'), FALSE)"
+    )
+    assert production_level["is_null_level"] is experiment_level["is_null_level"] is True
+    assert (
+        sum(
+            level["sql_condition"].startswith("is_numericless_r AND")
+            for level in experiment_comparison["comparison_levels"]
+        )
+        == 1
+    )
+
+    condition = production_level["sql_condition"]
+    assert duck_con.sql(f"""
+        SELECT case_id FROM (VALUES
+            (1, TRUE, 'WILLOW'), (2, TRUE, NULL),
+            (3, TRUE, 'A12'), (4, FALSE, 'WILLOW')
+        ) AS cases(case_id, is_numericless_r, numeric_token_1_r)
+        WHERE {condition} ORDER BY case_id
+    """).fetchall() == [(1,), (2,)]
+
+
 def test_packaged_address_model_uses_inline_address_signatures():
     settings = _get_model_settings_dict()
     blocking_rules = settings["blocking_rules_to_generate_predictions"]
@@ -891,6 +933,17 @@ def test_get_linker_accepts_canonical_without_raw_address(
         assert duck_con.table(frame.physical_name).select(
             "lk_level_by_alias, lk_anchor_uprns, lk_eligible"
         ).distinct().fetchall() == [({}, [], False)]
+    messy, canonical = (
+        duck_con.table(frame.physical_name)
+        for frame in linker._input_tables_dict.values()
+    )
+    assert (
+        messy.filter(
+            "is_numericless IS DISTINCT FROM COALESCE(LEN(numeric_tokens) = 0, FALSE)"
+        ).fetchall()
+        == []
+    )
+    assert canonical.filter("is_numericless").fetchall() == []
     assert (
         duck_con.sql("""
         SELECT view_name FROM duckdb_views()

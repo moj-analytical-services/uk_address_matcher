@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from duckdb import DuckDBPyRelation
 
+from uk_address_matcher.cleaning.address_vocabulary import _ADDRESS_VOCABULARY as vocab
 from uk_address_matcher.cleaning.steps.token_parsing import (
     _DISTINGUISHING_MARKER_VALUES,
 )
@@ -63,8 +64,7 @@ def _ensure_sub_premise_views(relation: DuckDBPyRelation) -> DuckDBPyRelation:
     if flat_parts:
         relation = relation.select("*, " + ", ".join(flat_parts))
     business_marker = (
-        "sub_premise_marker_token IN "
-        "('UNIT', 'SUITE', 'OFFICE', 'WORKSHOP', 'WAREHOUSE', 'STUDIO')"
+        f"sub_premise_marker_token IN ({vocab.sql_values('business_sub_premises')})"
     )
     business_identifier = (
         "sub_premise_explicit_identifier"
@@ -82,7 +82,8 @@ def _ensure_sub_premise_views(relation: DuckDBPyRelation) -> DuckDBPyRelation:
         "has_flat_indicator": (
             "flat_number IS NOT NULL OR flat_letter IS NOT NULL "
             "OR flat_positional IS NOT NULL "
-            "OR list_has_any(clean_full_address_tokens, ['FLAT', 'FFLAT'])"
+            "OR list_has_any(clean_full_address_tokens, "
+            f"[{vocab.sql_values('flat_forms')}])"
         ),
         "flat_identity": (
             "CASE WHEN flat_number IS NOT NULL "
@@ -93,7 +94,7 @@ def _ensure_sub_premise_views(relation: DuckDBPyRelation) -> DuckDBPyRelation:
         "flat_floor_prefixes": (
             "list_distinct(regexp_extract_all(regexp_extract("
             "array_to_string(clean_full_address_tokens, ' '), '^[^0-9]*', 0), "
-            "'BASEMENT|GROUND|FIRST|SECOND|THIRD|FOURTH|FIFTH', 0))"
+            f"'{vocab.alternation('floor_prefixes')}', 0))"
         ),
     }
     missing = [

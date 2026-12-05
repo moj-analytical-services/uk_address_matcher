@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from uk_address_matcher.cleaning.address_vocabulary import _FLOOR_TOKEN_ALIASES_SQL
 from uk_address_matcher.sql_pipeline.helpers import package_resource_read_sql
 from uk_address_matcher.sql_pipeline.steps import CTEStep, pipeline_stage
 
@@ -433,21 +434,12 @@ def _separate_unusual_tokens():
 def _generalised_token_aliases():
     """Apply token aliasing/normalisation over distinguishing tokens."""
 
-    GENERALISED_TOKEN_ALIASES_CASE_STATEMENT = """
-        CASE
-            WHEN token in ('FIRST', 'SECOND', 'THIRD', 'TOP') THEN ['UPPERFLOOR', 'LEVEL']
-            WHEN token in ('GARDEN', 'GROUND') THEN ['GROUNDFLOOR', 'LEVEL']
-            WHEN token in ('BASEMENT') THEN ['LEVEL']
-            ELSE [TOKEN]
-        END
-    """
-
     sql = f"""
     SELECT
         *,
         flatten(
             list_transform(distinguishing_adj_start_tokens, lambda token:
-               {GENERALISED_TOKEN_ALIASES_CASE_STATEMENT}
+               {_FLOOR_TOKEN_ALIASES_SQL}
             )
         ) AS distinguishing_adj_token_aliases
     FROM {{input}}

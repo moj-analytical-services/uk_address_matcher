@@ -2,19 +2,12 @@ from __future__ import annotations
 
 from duckdb import DuckDBPyConnection, DuckDBPyRelation
 
-_RELATION_MARKERS_SQL = (
-    "ADJACENT TO|OPPOSITE TO|REAR OFF|REAR OF|ADJ TO|NEXT TO|R O|RO|"
-    "ADJACENT|OPPOSITE|BEHIND|REAR|ADJ|OPP"
-)
+from uk_address_matcher.cleaning.address_vocabulary import _ADDRESS_VOCABULARY as vocab
+
+_RELATION_MARKERS_SQL = vocab.alternation("relation_markers")
 _RELATION_STOP_TOKENS_SQL = "('AND', 'AT', 'FOR', 'IN', 'NR', 'OF', 'ON', 'THE', 'TO')"
-_WEAK_RELATION_TARGETS_SQL = (
-    "('LAND', 'PLOT', 'SITE', 'GARAGE', 'YARD', 'FIELD', 'BUILDING', 'FLAT', "
-    "'BUNGALOW', 'MOBILE HOME', 'CARAVAN', 'NEW DWELLING')"
-)
-_WEAK_RELATION_TARGET_PREFIXES_SQL = (
-    "LAND|PLOT|SITE|GARAGE|YARD|FIELD|BUILDING|FLAT|BUNGALOW|"
-    "MOBILE HOME|CARAVAN|NEW DWELLING"
-)
+_WEAK_RELATION_TARGETS_SQL = f"({vocab.sql_values('weak_relation_targets')})"
+_WEAK_RELATION_TARGET_PREFIXES_SQL = vocab.alternation("weak_relation_targets")
 
 TARGET_PHRASE_BOOST = 12.0
 TARGET_ALL_TOKENS_BOOST = 8.0

@@ -109,6 +109,7 @@ def _build_final_output(
         "resolved_canonical_id",
         "canonical_ukam_address_id",
         "match_reason",
+        "is_numericless",
     }
     additional_columns = [column for column in results_columns if column not in excluded]
     additional_projection = "".join(
@@ -124,13 +125,18 @@ def _build_final_output(
             "canonical.original_address_concat AS original_address_concat_canonical"
         )
     canonical_projection_sql = ",\n            ".join(canonical_projection)
+    messy_exclusions = ", ".join(
+        column
+        for column in ("unique_id", "is_numericless")
+        if column in df_messy_clean.columns
+    )
 
     return con.sql(
         f"""
         SELECT
             messy.unique_id,
             results.resolved_canonical_id,
-            messy.* EXCLUDE(unique_id),
+            messy.* EXCLUDE({messy_exclusions}),
             results.canonical_ukam_address_id,
             results.match_reason
             {additional_projection}

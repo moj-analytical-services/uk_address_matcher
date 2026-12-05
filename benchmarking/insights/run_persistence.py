@@ -28,6 +28,7 @@ from uk_address_matcher.analysis.accuracy_analysis import (
 from uk_address_matcher.analysis.overlay_precision_recall_charts import (
     _overlay_precision_recall_charts,
 )
+from uk_address_matcher.linking_model.matching.stages.splink import SplinkStage
 from uk_address_matcher.linking_model.splink_model import (
     _get_production_model_settings,
     _sanitise_null_comparison_levels,
@@ -334,24 +335,15 @@ def _serialisable_stage(stage: Any) -> dict[str, Any]:
         for field in fields(stage):
             if not field.init:
                 continue
-            if (
-                stage.__class__.__module__
-                == "uk_address_matcher.linking_model.matching.stages.splink"
-                and field.name
-                in {
-                    "final_match_weight_threshold",
-                    "final_distinguishability_threshold",
-                }
-            ):
+            if isinstance(stage, SplinkStage) and field.name in {
+                "final_match_weight_threshold",
+                "final_distinguishability_threshold",
+            }:
                 continue
             value = getattr(stage, field.name)
             if callable(value):
                 continue
-            if (
-                field.name == "settings"
-                and stage.__class__.__module__
-                == "uk_address_matcher.linking_model.matching.stages.splink"
-            ):
+            if field.name == "settings" and isinstance(stage, SplinkStage):
                 settings = (
                     value if value is not None else _get_production_model_settings()
                 )

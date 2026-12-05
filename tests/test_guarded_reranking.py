@@ -573,3 +573,56 @@ def test_splink_stage_materialises_learned_scores_for_acceptance(
 
     assert best_count > 0
     assert score_mismatches == 0
+
+
+def test_numericless_flag_is_internal_to_cleaned_messy_data() -> None:
+    with duckdb.connect() as con:
+        canonical = con.sql("""
+            SELECT * FROM (VALUES
+                ('c1', 'WILLOW COTTAGE HIGH ROAD', 'SW1A 1AA'),
+                ('c2', 'WILLOW HOUSE HIGH ROAD', 'SW1A 1AA')
+            ) AS addresses(unique_id, address_concat, postcode)
+        """)
+        messy = con.sql("""
+            SELECT * FROM (VALUES
+                (
+                    'm1',
+                    'WILLOW COTTAGE HIGH ROAD',
+                    'SW1A 1AA',
+                    false
+                )
+            ) AS addresses(
+                unique_id,
+                address_concat,
+                postcode,
+                is_numericless
+            )
+        """)
+        stage = SplinkStage(
+            minimum_match_weight=-50,
+            minimum_distinguishability=None,
+            include_full_postcode_block=True,
+            include_outside_postcode_block=False,
+            retain_intermediate_calculation_columns=True,
+        )
+        matcher = AddressMatcher(
+            canonical_addresses=canonical,
+            addresses_to_match=messy,
+            con=con,
+            stages=[stage],
+            show_progress=False,
+        )
+        result = matcher.match()
+
+        assert matcher._canonical_clean is not None
+        assert "is_numericless" not in matcher._canonical_clean.columns
+        assert matcher._messy_clean is not None
+        assert matcher._messy_clean.project("is_numericless").fetchall() == [(True,)]
+        assert "is_numericless" not in result._relation.columns
+        assert "is_numericless" not in result.matches().columns
+        assert "is_numericless" not in result.matches(all_columns=True).columns
+        assert "is_numericless" not in result._splink_predictions().columns
+        assert stage.improved_predictions_table is not None
+        assert stage.best_matches_table is not None
+        assert "is_numericless" not in con.table(stage.improved_predictions_table).columns
+        assert "is_numericless" not in con.table(stage.best_matches_table).columns

@@ -17,6 +17,7 @@ from splink import DuckDBAPI, Linker, SettingsCreator, block_on
 from sqlglot import exp, parse_one
 
 from uk_address_matcher.cleaning.materialisation import _parquet_preserves_type
+from uk_address_matcher.cleaning.pipelines import _classify_numericless
 from uk_address_matcher.cleaning.rehydration.token_views import (
     _distinguishing_lexical_tokens_expression,
     _distinguishing_token_parts_view_expressions,
@@ -32,7 +33,10 @@ from uk_address_matcher.sql_pipeline.helpers import (
 )
 
 
-def _get_model_settings_dict(*, include_directional_premise_roles: bool = False):
+def _get_model_settings_dict(
+    *,
+    include_directional_premise_roles: bool = False,
+):
     """Load Splink settings, keeping the directional experiment opt-in."""
     with (
         pkg_resources.files("uk_address_matcher.data")
@@ -579,6 +583,14 @@ def _get_linker(
                     "snapshot with the current cleaning pipeline before enabling "
                     "this model."
                 )
+
+    if "is_numericless" not in df_addresses_to_match.columns:
+        df_addresses_to_match = _classify_numericless(con, df_addresses_to_match)
+    if "is_numericless" not in df_addresses_to_search_within.columns:
+        # Splink needs a shared schema; only the incoming side is classified.
+        df_addresses_to_search_within = df_addresses_to_search_within.project(
+            "*, FALSE AS is_numericless"
+        )
 
     df_addresses_to_match, df_addresses_to_search_within = _align_postcode_name_columns(
         df_addresses_to_match, df_addresses_to_search_within
