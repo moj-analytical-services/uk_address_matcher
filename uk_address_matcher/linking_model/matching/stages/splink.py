@@ -527,13 +527,13 @@ class SplinkStage(MatchingStage):
                     df_predict=df_improved,
                     con=con,
                 )
-            df_improved = _rerank_guarded_premise_names(con, df_improved, source_context)
+            adjusted = _rerank_guarded_premise_names(con, df_improved, source_context)
             improved_table_name = f"__ukam__splink__improved_predictions__{_uid()}"
             con.execute(
                 "CREATE OR REPLACE TEMP TABLE "
                 + improved_table_name
                 + " AS SELECT * FROM ("
-                + df_improved.sql_query()
+                + adjusted.sql_query()
                 + ")"
             ).fetchall()
             self.improved_predictions_table = improved_table_name
