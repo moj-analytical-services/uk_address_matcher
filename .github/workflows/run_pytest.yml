@@ -62,6 +62,7 @@ jobs:
 
   run-pytest-follow-up:
     name: Python ${{ matrix.python-version }} / ${{ matrix.test-label }}
+    needs: run-pytest-primary
     runs-on: ubuntu-latest
     permissions:
       contents: read
