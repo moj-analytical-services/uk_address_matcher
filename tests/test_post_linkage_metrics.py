@@ -271,3 +271,136 @@ def test_guarded_premise_reranking_respects_aliases_roles_and_context() -> None:
             (1, 602, 11.0),
             (2, 101, 10.0),
         ]
+
+
+@pytest.mark.parametrize(
+    "address,supporter,rival,delta",
+    [
+        ("SILVER WOOD FARM ASHBY", "SILVERWOOD FARM ASHBY", "GREY HOUSE ASHBY", 8),
+        (
+            "FLAT 2B SILVER WOOD COTTAGE PINE LANE",
+            "FLAT 2B SILVERWOD COTTAGE PINE LANE",
+            "FLAT 2B GREY HOUSE PINE LANE",
+            8,
+        ),
+        (
+            "FLAT 2B\t  12A SILVER WOOD PINE LANE",
+            "FLAT 2B 12A SILVERWOOD PINE LANE",
+            "GREY HOUSE ASHBY",
+            8,
+        ),
+        ("ALDER PINE LANE ASHBY", "ALDR PINE WAY CHESTER", "GREY HOUSE ASHBY", 0),
+        ("ALDER PINE LANE ASHBY", "ALDOR PINE WAY ASHBY", "GREY HOUSE ASHBY", 8),
+        ("ALDER PINE LANE", "ALDOR PINE WAY", "GREY HOUSE ASHBY", 0),
+        ("ALDER PINE LANE", "ALDOR PINE LANE", "GREY HOUSE ASHBY", 8),
+        ("12A SILVER WOOD PINE LANE", "12B SILVERWOOD PINE LANE", "GREY HOUSE ASHBY", 0),
+        ("12A SILVER WOOD PINE LANE", "SILVERWOOD PINE LANE", "GREY HOUSE ASHBY", 0),
+        (
+            "12-14 SILVER WOOD PINE LANE",
+            "12-16 SILVERWOOD PINE LANE",
+            "GREY HOUSE ASHBY",
+            0,
+        ),
+        (
+            "FLAT 2B SILVER WOOD PINE LANE",
+            "FLAT 2D SILVERWOOD PINE LANE",
+            "GREY HOUSE ASHBY",
+            0,
+        ),
+        (
+            "SILVER WOOD PINE LANE UNIT B",
+            "SILVERWOOD PINE LANE UNIT D",
+            "GREY HOUSE ASHBY",
+            0,
+        ),
+        (
+            "SILVER WOOD COTTAGE PINE LANE",
+            "SILVERWOOD BARN PINE LANE",
+            "GREY HOUSE ASHBY",
+            0,
+        ),
+        (
+            "SILVER WOOD FARM PINE LANE",
+            "SILVERWOOD FARM BARNS PINE LANE",
+            "GREY HOUSE ASHBY",
+            0,
+        ),
+        ("THE SILVER WOOD PINE LANE", "SILVERWOOD PINE LANE", "GREY HOUSE ASHBY", 0),
+        (
+            "REAR OF SILVER WOOD PINE LANE",
+            "REAR OF SILVERWOOD PINE LANE",
+            "GREY HOUSE ASHBY",
+            0,
+        ),
+        (
+            "SILVER WOOD FARM ROAD ASHBY",
+            "SILVERWOOD FARM ROAD ASHBY",
+            "GREY HOUSE ASHBY",
+            0,
+        ),
+        ("SILVER WOOD PINE LANE", "SILVERWOOD PINE LANE", "SILVER WOOD PINE LANE", 0),
+        ("SILVER WOOD PINE LANE", "SILVERWOOD PINE LANE", "SILVERWOOD PINE LANE", 0),
+        ("SILVER WOOD PINE LANE", "SILVERWOOD PINE LANE", "SILVERWOD PINE LANE", 8),
+        ("SILVER WOOD PINE LANE", "SILVERWOOD PINE LANE", "RED HOUSE ASHBY", 8),
+        ("FERNVALE ARDEN PINE LANE", "FERNVALE ARDON PINE LANE", "GREY HOUSE ASHBY", 8),
+    ],
+)
+def test_leading_names_require_compatible_unique_support(
+    address: str, supporter: str, rival: str, delta: int
+) -> None:
+    with duckdb.connect() as con:
+        con.execute(
+            """CREATE TEMP TABLE source AS SELECT 1 AS ukam_address_id, 'm1' AS unique_id,
+                      $address AS clean_full_address, $address AS original_address_concat,
+                      'AB1 2CD' AS postcode, false AS is_numericless""",
+            {"address": address},
+        )
+        con.execute(
+            """
+            CREATE TEMP TABLE predictions AS
+            SELECT *, 1 AS ukam_address_id_r, 'AB1 2CD' AS postcode_l,
+                0.0 AS mw_adjustment
+            FROM (VALUES (101, 'supporter', $supporter, 12.0),
+                         (102, 'supporter', $address, 11.0),
+                         (103, 'supporter', $supporter, 10.0),
+                         (201, 'rival', $rival, 13.0))
+                AS pairs(ukam_address_id_l, unique_id_l,
+                         clean_full_address_l, match_weight)
+            """,
+            {"supporter": supporter, "rival": rival, "address": address},
+        )
+
+        adjusted = _rerank_guarded_premise_names(
+            con, con.table("predictions"), con.table("source")
+        )
+        assert adjusted.select("ukam_address_id_l, match_weight").order(
+            "ukam_address_id_l"
+        ).fetchall() == [
+            (101, 12.0 + delta),
+            (102, 11.0),
+            (103, 10.0),
+            (201, 13.0),
+        ]
+
+
+def test_leading_name_bonus_replaces_guarded_bonus_for_entire_shortlist() -> None:
+    with duckdb.connect() as con:
+        source = con.sql("""
+            SELECT 1 AS ukam_address_id, 'm1' AS unique_id,
+                'SILVER WOOD FARM ASHBY' AS clean_full_address,
+                clean_full_address AS original_address_concat,
+                'AB1 2CD' AS postcode, true AS is_numericless
+        """)
+        predictions = con.sql("""
+            SELECT *, 1 AS ukam_address_id_r, 0.0 AS mw_adjustment
+            FROM (VALUES
+                (101, 'supporter', 'SILVERWOOD FARM ASHBY', 12.0, 'AB1 2CD'),
+                (201, 'rival', 'SILVRWOOD FARM ASHBY', 16.0, 'ZZ9 1AA')
+            ) AS pairs(ukam_address_id_l, unique_id_l, clean_full_address_l,
+                       match_weight, postcode_l)
+        """)
+        adjusted = _rerank_guarded_premise_names(con, predictions, source)
+        best = best_matches_with_distinguishability(adjusted, source, con)
+        assert best.select(
+            "unique_id_l, match_weight, distinguishability"
+        ).fetchall() == [("supporter", 20.0, 4.0)]

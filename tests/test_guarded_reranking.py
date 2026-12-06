@@ -523,29 +523,33 @@ def test_zero_range_adjustment_guard_flag_does_not_protect_the_query() -> None:
     assert any(rows[unique_id][1] != 0.0 for unique_id in ("best", "second"))
 
 
-@pytest.mark.parametrize("retain_diagnostics", [False, True])
-def test_splink_stage_materialises_learned_scores_for_acceptance(
+@pytest.mark.parametrize(
+    "retain_diagnostics, relation_markers", [(False, False), (True, True)]
+)
+def test_splink_stage_materialises_adjusted_scores_for_acceptance(
     retain_diagnostics: bool,
+    relation_markers: bool,
 ) -> None:
     with duckdb.connect() as con:
         canonical = con.sql("""
             SELECT * FROM (VALUES
-                ('c1', '10 HIGH STREET', 'AB1 2CD'),
-                ('c2', '10 HIGH STREET FLAT B', 'AB1 2CD'),
-                ('c3', '10 HIGH STREET FLAT C', 'AB1 2CD')
+                ('c1', 'FLAT 2B SILVERWOD COTTAGE PINE LANE', 'AB1 2CD'),
+                ('c2', 'FLAT 2D SILVER WOOD COTTAGE PINE LANE', 'AB1 2CD'),
+                ('c3', 'FLAT 2B BIRCH HILL COTTAGE PINE LANE', 'AB1 2CD')
             ) AS addresses(unique_id, address_concat, postcode)
         """)
         messy = con.sql("""
             SELECT * FROM (VALUES
-                ('m1', '10 HIGH STREET FLAT B', 'AB1 2CD')
+                ('m1', 'FLAT 2B SILVER WOOD COTTAGE PINE LANE', 'AB1 2CD')
             ) AS addresses(unique_id, address_concat, postcode)
         """)
         stage = SplinkStage(
             minimum_match_weight=-50,
             minimum_distinguishability=None,
             retain_intermediate_calculation_columns=retain_diagnostics,
+            use_relation_marker_reranker=relation_markers,
         )
-        AddressMatcher(
+        matched = AddressMatcher(
             canonical_addresses=canonical,
             addresses_to_match=messy,
             con=con,
@@ -556,23 +560,27 @@ def test_splink_stage_materialises_learned_scores_for_acceptance(
         assert stage.improved_predictions_table is not None
         assert stage.best_matches_table is not None
         improved = con.table(stage.improved_predictions_table)
-        assert "learned_reranker_adjustment" in improved.columns
-        if retain_diagnostics:
-            assert "overlapping_tokens_this_l_and_r" in improved.columns
-        else:
-            assert "overlapping_tokens_this_l_and_r" not in improved.columns
-
-        best_count, score_mismatches = con.sql(f"""
-            SELECT count(*),
-                   count_if(best.match_weight IS DISTINCT FROM improved.match_weight)
+        adjustments = dict(
+            improved.select("""
+                unique_id_l, match_weight - match_weight_original - mw_adjustment
+                    - numeric_range_adjustment - learned_reranker_adjustment
+            """).fetchall()
+        )
+        assert adjustments == pytest.approx({"c1": 8.0, "c2": 0.0, "c3": 0.0})
+        assert (
+            "overlapping_tokens_this_l_and_r" in improved.columns
+        ) == retain_diagnostics
+        assert matched._relation.select("resolved_canonical_id").fetchall() == [("c1",)]
+        best_id, final_score, improved_score = con.sql(f"""
+            SELECT best.unique_id_l, best.match_weight, improved.match_weight
             FROM {stage.best_matches_table} AS best
             JOIN {stage.improved_predictions_table} AS improved
               USING (ukam_address_id_r, unique_id_l, ukam_address_id_l)
             WHERE best.candidate_rank = 1
         """).fetchall()[0]
 
-    assert best_count > 0
-    assert score_mismatches == 0
+    assert best_id == "c1"
+    assert final_score == improved_score
 
 
 def test_numericless_flag_is_internal_to_cleaned_messy_data() -> None:

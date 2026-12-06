@@ -1434,14 +1434,218 @@ def _improve_predictions_using_distinguishing_tokens(
     return con.table(matches_table)
 
 
+_LEADING_ROLES = vocab.words(
+    ("premise_roles", "farm_secondary_roles", "weak_relation_targets")
+) + ("FARM", "BARNS", "BUNGALOWS", "COTTAGES", "HOUSES")
+_LEADING_ROLES_SQL = vocab._sql_values(_LEADING_ROLES)
+_LEADING_GENERIC_SQL = vocab._sql_values(
+    vocab.words(("generic_premise_words", "weak_site_words", "road_suffixes"))
+    + _LEADING_ROLES
+)
+_LEADING_UNIT = (
+    vocab.alternation(("flat_forms", "residential_sub_premises", "business_sub_premises"))
+    + "|ROOMS?"
+)
+_LEADING_NUMBER = r"[0-9]+[A-Z]?(?:[-/][0-9]+[A-Z]?)?"
+_EXPLICIT_UNIT = rf"(?:{_LEADING_UNIT}) (?:{_LEADING_NUMBER}|[A-Z](?: [0-9]+[A-Z]?)?)"
+_LEADING_UNIT_PREFIX = rf"{_EXPLICIT_UNIT}(?: |$)"
+_LEADING_CIVIC_PREFIX = rf"(?:AT )?(?:(?:NO|NUMBER) )?({_LEADING_NUMBER})(?: |$)"
+_LEADING_QUALIFIER = "THE|GROUND|" + vocab.alternation(
+    ("directions", "floor_prefixes", "rerank_position_words")
+)
+_RELATION_OR_ROUTE = vocab.alternation("relation_markers") + "|ROAD (?:FROM|TO)"
+
+
+def _leading_name_rows_sql() -> str:
+    # Keep identifier tokens as text: casting to numbers loses lettered units and ranges.
+    return rf"""
+        WITH addresses AS (
+            SELECT *,
+                trim(regexp_replace(upper(address), '\s{{2,}}|[\t\n\f\r]', ' ', 'g'))
+                    AS text
+            FROM leading_addresses
+        ),
+        prefixes AS (
+            SELECT * EXCLUDE (text), regexp_extract(
+                text, '^({_LEADING_UNIT_PREFIX})?(?:{_LEADING_CIVIC_PREFIX})?(.*)$',
+                ['unit', 'civic', 'name_start']
+            ) AS prefix
+            FROM addresses
+        ),
+        names AS (
+            SELECT * EXCLUDE (prefix),
+                trim(prefix.unit) AS unit, prefix.civic, prefix.name_start
+            FROM prefixes
+        ),
+        parts AS (
+            SELECT *,
+                regexp_extract(name_start, '^(?:(?:{_LEADING_QUALIFIER})(?: |$))+')
+                    AS qualifiers,
+                trim(regexp_replace(
+                    regexp_replace(name_start, '^(?:THE|GROUND)(?: |$)', ''),
+                    '\b(?:{_RELATION_OR_ROUTE})\b.*$', ''
+                )) AS tail
+            FROM names
+        ),
+        words AS (
+            SELECT *,
+                string_split(tail, ' ') AS words,
+                regexp_extract_all(name_start, '\b{_LEADING_NUMBER}\b') AS later_numbers,
+                regexp_extract_all(name_start, '\b{_EXPLICIT_UNIT}\b') AS later_units
+            FROM parts
+        ),
+        lengths AS (
+            SELECT *,
+                coalesce(list_position(list_transform(words, lambda word:
+                    NOT regexp_full_match(word, '[A-Z]+')
+                    OR word IN ({vocab.sql_values("road_suffixes")}, {_LEADING_ROLES_SQL})
+                ), true) - 1, len(words)) AS name_length
+            FROM words
+        ),
+        roles AS (
+            SELECT *,
+                list_filter(words[name_length + 1:name_length + 2],
+                    lambda word, position: word IN ({_LEADING_ROLES_SQL})
+                        AND (position = 1 OR words[name_length + 1]
+                            IN ({_LEADING_ROLES_SQL}))) AS roles,
+                list_position(list_transform(words[:least(name_length, 4)], lambda word:
+                    word NOT IN ({_LEADING_GENERIC_SQL})), true) AS meaningful_start,
+                list_transform(words, lambda word:
+                    CASE WHEN regexp_full_match(word, '[A-Z]{{4,}}')
+                        AND word NOT IN ({_LEADING_GENERIC_SQL}) THEN word END
+                ) AS context
+            FROM lengths
+            WHERE name_length > 0
+        ),
+        spans AS (
+            SELECT ukam_address_id_r, ukam_address_id_l, postcode,
+                unit, civic, qualifiers, later_numbers, later_units, roles, context,
+                list_transform(
+                    range(meaningful_start, least(name_length, 4) + 1), lambda n:
+                    struct_pack(
+                        word_count := n,
+                        name := array_to_string(words[:n], ' '),
+                        key := array_to_string(words[:n], ''),
+                        next_words := CASE WHEN n + 2 <= len(words)
+                            THEN array_to_string(words[n + 1:n + 2], ' ') END
+                    )
+                ) AS spans
+            FROM roles
+            WHERE meaningful_start IS NOT NULL
+                AND (len(roles) = 0 OR words[name_length + len(roles) + 1] IS NULL
+                    OR words[name_length + len(roles) + 1] NOT IN (
+                        {vocab.sql_values("road_suffixes")}))
+        )
+        SELECT * REPLACE (list_filter(spans, lambda span: len(span.key) >= 5) AS spans)
+        FROM spans
+    """
+
+
 def _rerank_guarded_premise_names(
     con: DuckDBPyConnection,
     predictions: DuckDBPyRelation,
     source: DuckDBPyRelation,
 ) -> DuckDBPyRelation:
+    """Apply one final name adjustment, retaining the guarded bonus as fallback."""
+    adjacent = "s.next_words = c.next_words"
+    s_context = "source_context[s.word_count + 1:]"
+    c_context = "candidate_context[c.word_count + 1:]"
+    shared = f"list_has_any({s_context}, {c_context})"
     return con.sql(f"""
         WITH predictions AS MATERIALIZED (
             SELECT * FROM ({predictions.sql_query()})
+        ),
+        representatives AS MATERIALIZED (
+            SELECT ukam_address_id_r, ukam_address_id_l, unique_id_l,
+                clean_full_address_l, postcode_l
+            FROM predictions
+            QUALIFY row_number() OVER (
+                PARTITION BY ukam_address_id_r, unique_id_l
+                ORDER BY match_weight DESC, ukam_address_id_l
+            ) = 1
+        ),
+        leading_inputs AS MATERIALIZED (
+            SELECT ukam_address_id_r
+            FROM representatives
+            JOIN ({source.sql_query()}) AS source ON ukam_address_id = ukam_address_id_r
+            WHERE nullif(trim(source.postcode), '') IS NOT NULL
+                AND nullif(trim(unique_id_l::VARCHAR), '') IS NOT NULL
+            GROUP BY ukam_address_id_r
+            HAVING count(*) >= 2 AND bool_or(trim(postcode_l) = trim(source.postcode))
+        ),
+        leading_addresses AS (
+            SELECT ukam_address_id_r, ukam_address_id_l,
+                clean_full_address_l AS address, trim(postcode_l) AS postcode
+            FROM representatives JOIN leading_inputs USING (ukam_address_id_r)
+            WHERE nullif(trim(unique_id_l::VARCHAR), '') IS NOT NULL
+            UNION ALL
+            SELECT ukam_address_id_r, NULL, clean_full_address, trim(postcode)
+            FROM ({source.sql_query()}) AS source
+            JOIN leading_inputs ON ukam_address_id = ukam_address_id_r
+        ),
+        leading_names AS MATERIALIZED (
+            {_leading_name_rows_sql()}
+        ),
+        compatible_aliases AS (
+            SELECT candidate.ukam_address_id_r, candidate.ukam_address_id_l,
+                candidate.postcode = source.postcode AS same_postcode,
+                source.context AS source_context, candidate.context AS candidate_context,
+                source.spans AS source_spans, candidate.spans AS candidate_spans
+            FROM leading_names AS source
+            JOIN leading_names AS candidate USING (ukam_address_id_r)
+            WHERE source.ukam_address_id_l IS NULL
+                AND candidate.ukam_address_id_l IS NOT NULL
+                AND len(source.spans) > 0 AND len(candidate.spans) > 0
+                AND source.qualifiers = candidate.qualifiers
+                AND source.roles = candidate.roles
+                AND (source.unit = '' OR source.unit = candidate.unit)
+                AND (source.civic = '' OR source.civic = candidate.civic)
+                AND (source.later_numbers = []
+                    OR source.later_numbers = candidate.later_numbers)
+                AND (source.later_units = []
+                    OR source.later_units = candidate.later_units)
+        ),
+        alias_evidence AS (
+            -- Compare the bounded span lists without expanding the shortlist into rows.
+            SELECT ukam_address_id_r, ukam_address_id_l,
+                flatten(list_transform(source_spans, lambda s:
+                    list_transform(candidate_spans, lambda c: CASE
+                        WHEN abs(len(s.key) - len(c.key)) > 1 THEN 0
+                        WHEN s.name = c.name THEN
+                            CASE WHEN ({adjacent}) OR {shared} THEN 3 ELSE 0 END
+                        WHEN same_postcode IS NOT TRUE THEN 0
+                        WHEN s.key = c.key THEN
+                            CASE WHEN ({adjacent}) OR {shared} THEN 2 ELSE 0 END
+                        WHEN damerau_levenshtein(s.key, c.key) <> 1 THEN 0
+                        WHEN ({adjacent}) OR CASE
+                            WHEN len(s.key) >= 7 THEN {shared}
+                            ELSE len(list_intersect({s_context}, {c_context})) >= 2
+                        END THEN 1 ELSE 0
+                    END)
+                )) AS grades
+            FROM compatible_aliases
+        ),
+        evidence AS (
+            SELECT ukam_address_id_r, ukam_address_id_l,
+                list_contains(grades, 3) AS exact,
+                list_max(list_filter(grades, lambda grade: grade < 3)) AS tier
+            FROM alias_evidence
+        ),
+        support_summary AS (
+            SELECT ukam_address_id_r,
+                count_if(tier = 2) AS spacing_count,
+                count_if(tier = 1) AS edit_count,
+                count_if(exact) AS exact_count,
+                max_by(struct_pack(alias_id := ukam_address_id_l, exact := exact), tier)
+                    FILTER (WHERE tier > 0) AS strongest
+            FROM evidence
+            GROUP BY ukam_address_id_r
+        ),
+        supporters AS MATERIALIZED (
+            SELECT ukam_address_id_r, strongest.alias_id AS ukam_address_id_l
+            FROM support_summary
+            WHERE (spacing_count = 1 OR (spacing_count = 0 AND edit_count = 1))
+                AND exact_count <= CASE WHEN strongest.exact THEN 1 ELSE 0 END
         ),
         source_premises AS MATERIALIZED (
             SELECT ukam_address_id AS ukam_address_id_r,
@@ -1452,14 +1656,10 @@ def _rerank_guarded_premise_names(
         shortlisted_aliases AS MATERIALIZED (
             SELECT candidate.ukam_address_id_r, candidate.ukam_address_id_l,
                 candidate.clean_full_address_l, source.premise
-            FROM predictions AS candidate
+            FROM representatives AS candidate
             JOIN source_premises AS source USING (ukam_address_id_r)
+            ANTI JOIN supporters USING (ukam_address_id_r)
             WHERE len(source.premise.name) >= 5
-            -- Use the same representative alias as the final ranking.
-            QUALIFY row_number() OVER (
-                PARTITION BY candidate.ukam_address_id_r, candidate.unique_id_l
-                ORDER BY candidate.match_weight DESC, candidate.ukam_address_id_l
-            ) = 1
         ),
         canonical_premises AS MATERIALIZED (
             SELECT ukam_address_id_l,
@@ -1485,10 +1685,16 @@ def _rerank_guarded_premise_names(
                 AND list_has_any(source.premise.context, canonical.premise.context)
         )
         SELECT predictions.* REPLACE (
-            match_weight + coalesce(bonuses.bonus, 0.0) AS match_weight
+            predictions.match_weight + CASE
+                WHEN supporters.ukam_address_id_r IS NULL
+                    THEN coalesce(bonuses.bonus, 0.0)
+                WHEN predictions.ukam_address_id_l = supporters.ukam_address_id_l THEN 8.0
+                ELSE 0.0
+            END AS match_weight
         )
         FROM predictions
         LEFT JOIN bonuses USING (ukam_address_id_r, ukam_address_id_l)
+        LEFT JOIN supporters USING (ukam_address_id_r)
     """)
 
 
