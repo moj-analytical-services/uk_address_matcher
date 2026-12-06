@@ -1,5 +1,6 @@
 import os
 import subprocess
+import sys
 
 import duckdb
 
@@ -16,7 +17,7 @@ def test_example_matching():
     timeout_seconds = int(env.get("EXAMPLE_SCRIPT_TIMEOUT", "30"))
 
     result = subprocess.run(
-        ["uv", "run", "python", "examples/example_matching.py"],
+        [sys.executable, "-m", "examples.example_matching"],
         env=env,
         capture_output=True,
         text=True,

@@ -24,11 +24,14 @@ def improve_predictions_using_relation_markers(
     """Prefer target-property evidence over relation-marker anchor evidence."""
 
     return con.sql(f"""
-        WITH source_addresses AS (
+        WITH input_predictions AS (
+            SELECT * FROM ({df_predict.sql_query()})
+        ),
+        source_addresses AS (
             SELECT DISTINCT
                 unique_id_r,
                 clean_full_address_r
-            FROM df_predict
+            FROM input_predictions
         ),
         possible_relation_sources AS (
             SELECT
@@ -68,7 +71,7 @@ def improve_predictions_using_relation_markers(
                 candidates.*,
                 source_relation_parts.source_address,
                 COALESCE(source_relation_parts.relation_marker, '') AS relation_marker
-            FROM df_predict AS candidates
+            FROM input_predictions AS candidates
             LEFT JOIN source_relation_parts USING (unique_id_r, clean_full_address_r)
         ),
         normalised AS (

@@ -228,6 +228,11 @@ results:
 | 20 | 99.45% / 96.78% | 99.60% / 96.31% |
 | 30 | 99.70% / 92.64% | 99.73% / 92.54% |
 
+Both profiles rerank shortlisted candidates for addresses without numeric
+tokens. A named premise can gain weight when its name matches exactly or with
+one small edit, its premise type agrees, and surrounding address text
+corroborates the match. This does not require postcode agreement or change the
+configured acceptance thresholds.
 
 ## Stage API docs
 

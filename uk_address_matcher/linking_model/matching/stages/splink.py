@@ -362,6 +362,7 @@ class SplinkStage(MatchingStage):
         )
         from uk_address_matcher.post_linkage.identify_distinguishing_tokens import (
             _improve_predictions_using_distinguishing_tokens,
+            _rerank_guarded_premise_names,
         )
         from uk_address_matcher.sql_pipeline.helpers import (
             _drop_table_and_registered_aliases,
@@ -526,6 +527,7 @@ class SplinkStage(MatchingStage):
                     df_predict=df_improved,
                     con=con,
                 )
+            df_improved = _rerank_guarded_premise_names(con, df_improved, source_context)
             improved_table_name = f"__ukam__splink__improved_predictions__{_uid()}"
             con.execute(
                 "CREATE OR REPLACE TEMP TABLE "
