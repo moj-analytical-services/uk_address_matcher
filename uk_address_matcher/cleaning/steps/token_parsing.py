@@ -51,6 +51,7 @@ def _guarded_premise_name_sql(address: str) -> str:
     )
     farm_roles = vocab.alternation("farm_secondary_roles")
     relations = vocab.alternation("relation_markers")
+    # DuckDB 1.5 cannot bind a sibling SELECT alias inside this correlated lambda.
     return rf"""(
         SELECT CASE WHEN pos BETWEEN 2 AND 5
             AND NOT list_has_any(list_transform(tokens[:pos-1], lambda word:
@@ -71,10 +72,15 @@ def _guarded_premise_name_sql(address: str) -> str:
         ) END
         FROM (
             SELECT
-                regexp_extract_all(upper(coalesce({address}, '')), '[A-Z0-9]+') AS tokens,
+                tokens,
                 list_position(list_transform(tokens[:5], lambda word:
                     regexp_full_match(word, 'FARM|LODGE|{farm_roles}|{roles}')),
                     true) AS pos
+            FROM (
+                SELECT regexp_extract_all(
+                    upper(coalesce({address}, '')), '[A-Z0-9]+'
+                ) AS tokens
+            ) AS address_tokens
         ) AS premise_tokens
     )"""
 
