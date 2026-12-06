@@ -1,6 +1,7 @@
 import io
 import json
 import logging
+import shutil
 import tempfile
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -134,16 +135,22 @@ def test_reloaded_numeric_slots_match_live_cleaning(con, address):
     assert restored.select(slots).fetchall() == cleaned.select(slots).fetchall()
 
 
-@pytest.fixture
-def prepared_folder(con, canonical_data, tmp_path):
+@pytest.fixture(scope="module")
+def prepared_folder(tmp_path_factory):
     """A ready-made prepared folder for tests that only need to read."""
-    prepare_canonical_folder(
-        canonical_data,
-        output_folder=tmp_path,
-        con=con,
-        overwrite=True,
-    )
-    return tmp_path
+    folder = tmp_path_factory.mktemp("prepared_canonical")
+    with duckdb.connect(database=":memory:") as con:
+        prepare_canonical_folder(
+            con.from_arrow(pyarrow.Table.from_pylist(CANONICAL_RECORDS)),
+            output_folder=folder,
+            con=con,
+        )
+    return folder
+
+
+@pytest.fixture
+def mutable_prepared_folder(prepared_folder, tmp_path):
+    return shutil.copytree(prepared_folder, tmp_path / "prepared")
 
 
 def test_prepare_creates_expected_files(prepared_folder, con):
@@ -1138,20 +1145,22 @@ def test_prepared_canonical_schema_matches_debug_option(
         assert set(manifest["files"][relative_name]["columns"]) == physical_columns
 
 
-def test_old_manifest_without_preparation_options_still_loads(con, prepared_folder):
-    manifest_path = prepared_folder / "ukam_manifest.json"
+def test_old_manifest_without_preparation_options_still_loads(
+    con, mutable_prepared_folder
+):
+    manifest_path = mutable_prepared_folder / "ukam_manifest.json"
     manifest = json.loads(manifest_path.read_text())
     manifest.pop("preparation_options")
     manifest_path.write_text(json.dumps(manifest))
 
-    loaded = load_prepared_canonical_data(prepared_folder, con=con)
+    loaded = load_prepared_canonical_data(mutable_prepared_folder, con=con)
 
     assert loaded.addresses.count("*").fetchall()[0][0] == 3
 
 
-def test_legacy_string_only_canonical_rehydrates_tokens(con, prepared_folder):
-    canonical_path = prepared_folder / "ukam_canonical_addresses.parquet"
-    legacy_path = prepared_folder / "ukam_canonical_addresses.legacy.parquet"
+def test_legacy_string_only_canonical_rehydrates_tokens(con, mutable_prepared_folder):
+    canonical_path = mutable_prepared_folder / "ukam_canonical_addresses.parquet"
+    legacy_path = mutable_prepared_folder / "ukam_canonical_addresses.legacy.parquet"
     con.execute(
         f"""
         COPY (
@@ -1165,7 +1174,7 @@ def test_legacy_string_only_canonical_rehydrates_tokens(con, prepared_folder):
     canonical_path.unlink()
     legacy_path.rename(canonical_path)
 
-    loaded = load_prepared_canonical_data(prepared_folder, con=con)
+    loaded = load_prepared_canonical_data(mutable_prepared_folder, con=con)
 
     assert "clean_full_address" in loaded.addresses.columns
     assert "clean_full_address_tokens" in loaded.addresses.columns
@@ -1301,49 +1310,6 @@ def test_prepare_default_show_progress_enables_live_output(
         output_folder=tmp_path / "prepared",
         con=con,
         overwrite=True,
-    )
-
-    assert enabled_values
-    assert all(value is True for value in enabled_values)
-
-
-def test_prepare_show_progress_true_emits_live_output(
-    con, canonical_data, tmp_path, monkeypatch
-):
-    enabled_values: list[bool] = []
-
-    class _RecordingProgressBar:
-        def __init__(
-            self,
-            *,
-            label: str,
-            total: int,
-            total_units: int | None = None,
-            enabled: bool = True,
-            stream: object | None = None,
-        ) -> None:
-            del label, total, total_units, stream
-            enabled_values.append(enabled)
-
-        def update(
-            self,
-            current: int,
-            *,
-            completed_units: int | None = None,
-        ) -> None:
-            del current, completed_units
-
-        def close(self) -> None:
-            return None
-
-    monkeypatch.setattr(chunking_strategies, "_ProgressBar", _RecordingProgressBar)
-
-    prepare_canonical_folder(
-        canonical_data,
-        output_folder=tmp_path / "prepared",
-        con=con,
-        overwrite=True,
-        show_progress="auto",
     )
 
     assert enabled_values
@@ -1925,47 +1891,44 @@ def test_manifest_contains_expected_fields(prepared_folder):
     ]
 
 
-def test_manifest_version_mismatch_warns(con, prepared_folder):
-    manifest_path = prepared_folder / "ukam_manifest.json"
+def test_manifest_version_mismatch_warns(con, mutable_prepared_folder):
+    manifest_path = mutable_prepared_folder / "ukam_manifest.json"
     manifest = json.loads(manifest_path.read_text())
     manifest["ukam_version"] = "0.0.0"
     manifest_path.write_text(json.dumps(manifest))
 
     with pytest.warns(UserWarning, match="v0.0.0"):
-        load_prepared_canonical_data(prepared_folder, con=con)
+        load_prepared_canonical_data(mutable_prepared_folder, con=con)
 
 
-def test_missing_manifest_warns(con, prepared_folder):
+def test_missing_manifest_warns(con, mutable_prepared_folder):
     """Loading from a folder with no manifest should warn."""
-    (prepared_folder / "ukam_manifest.json").unlink()
+    (mutable_prepared_folder / "ukam_manifest.json").unlink()
 
     with pytest.warns(UserWarning, match="No manifest file found"):
-        load_prepared_canonical_data(prepared_folder, con=con)
+        load_prepared_canonical_data(mutable_prepared_folder, con=con)
 
 
-def test_file_size_mismatch_warns(con, prepared_folder):
+def test_file_size_mismatch_warns(con, mutable_prepared_folder):
     """A recorded size that doesn't match the actual file should warn."""
-    manifest_path = prepared_folder / "ukam_manifest.json"
+    manifest_path = mutable_prepared_folder / "ukam_manifest.json"
     manifest = json.loads(manifest_path.read_text())
     manifest["files"]["ukam_canonical_addresses.parquet"]["size_bytes"] = 1
     manifest_path.write_text(json.dumps(manifest))
 
     with pytest.warns(UserWarning, match="size.*bytes"):
-        load_prepared_canonical_data(prepared_folder, con=con)
+        load_prepared_canonical_data(mutable_prepared_folder, con=con)
 
 
-def test_load_returns_prepared_canonical(con, prepared_folder):
+def test_load_returns_prepared_canonical_relations_with_expected_row_counts(
+    con, prepared_folder
+):
     result = load_prepared_canonical_data(prepared_folder, con=con)
 
     assert isinstance(result, _PreparedCanonical)
     assert isinstance(result.addresses, duckdb.DuckDBPyRelation)
     assert isinstance(result.term_frequencies, duckdb.DuckDBPyRelation)
     assert isinstance(result.inverted_index, duckdb.DuckDBPyRelation)
-
-
-def test_load_prepared_data_has_expected_row_counts(con, prepared_folder):
-    result = load_prepared_canonical_data(prepared_folder, con=con)
-
     assert result.addresses.count("*").fetchall()[0][0] == 3
     assert result.term_frequencies.count("*").fetchall()[0][0] > 0
     assert result.inverted_index.count("*").fetchall()[0][0] > 0
@@ -2085,13 +2048,13 @@ def test_invalid_folder_raises(con):
         load_prepared_canonical_data("/tmp/nonexistent_folder_xyz_123", con=con)
 
 
-def test_corrupt_parquet_raises(con, prepared_folder):
+def test_corrupt_parquet_raises(con, mutable_prepared_folder):
     """A corrupt Parquet file should be caught during validation."""
-    corrupt_path = prepared_folder / "ukam_canonical_addresses.parquet"
+    corrupt_path = mutable_prepared_folder / "ukam_canonical_addresses.parquet"
     corrupt_path.write_bytes(b"not a parquet file")
 
     with pytest.raises(FileNotFoundError, match="not a valid Parquet file"):
-        load_prepared_canonical_data(prepared_folder, con=con)
+        load_prepared_canonical_data(mutable_prepared_folder, con=con)
 
 
 @pytest.mark.parametrize("has_profile", [True, False])
