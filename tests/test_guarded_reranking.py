@@ -547,8 +547,8 @@ def test_splink_stage_materialises_adjusted_scores_for_acceptance(
             minimum_match_weight=-50,
             minimum_distinguishability=None,
             retain_intermediate_calculation_columns=retain_diagnostics,
-            use_relation_marker_reranker=relation_markers,
         )
+        stage._use_relation_marker_reranker = relation_markers
         matched = AddressMatcher(
             canonical_addresses=canonical,
             addresses_to_match=messy,
@@ -609,10 +609,10 @@ def test_numericless_flag_is_internal_to_cleaned_messy_data() -> None:
         stage = SplinkStage(
             minimum_match_weight=-50,
             minimum_distinguishability=None,
-            include_full_postcode_block=True,
-            include_outside_postcode_block=False,
             retain_intermediate_calculation_columns=True,
         )
+        stage._include_full_postcode_block = True
+        stage._include_outside_postcode_block = False
         matcher = AddressMatcher(
             canonical_addresses=canonical,
             addresses_to_match=messy,

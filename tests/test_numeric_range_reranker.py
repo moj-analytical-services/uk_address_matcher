@@ -449,7 +449,7 @@ def test_numeric_window_metadata_is_derived_only_from_supported_tokens():
         canonical_addresses=addresses,
         addresses_to_match=addresses.limit(1),
         con=con,
-        stages=[SplinkStage(final_match_weight_threshold=-50)],
+        stages=[SplinkStage(minimum_match_weight=-50)],
         show_progress=False,
     )
     matcher._resolve_canonical_data()
@@ -481,8 +481,8 @@ def test_enabled_splink_path_collapses_intermediate_numeric_columns():
         ") AS t(unique_id, address_concat, postcode)"
     )
     stage = SplinkStage(
-        final_match_weight_threshold=-50,
-        final_distinguishability_threshold=None,
+        minimum_match_weight=-50,
+        minimum_distinguishability=None,
     )
     matcher = AddressMatcher(
         canonical_addresses=canonical,
@@ -521,8 +521,8 @@ def test_enabled_debug_retention_keeps_factors_without_range_bits():
     )
     stage = SplinkStage(
         retain_intermediate_calculation_columns=True,
-        final_match_weight_threshold=-50,
-        final_distinguishability_threshold=None,
+        minimum_match_weight=-50,
+        minimum_distinguishability=None,
     )
     matcher = AddressMatcher(
         canonical_addresses=canonical,
@@ -551,7 +551,7 @@ def test_splink_always_collapses_numeric_factors():
         "('M', '21 HIGH STREET', 'ST1 1AA')"
         ") AS t(unique_id, address_concat, postcode)"
     )
-    stage = SplinkStage(final_match_weight_threshold=-50)
+    stage = SplinkStage(minimum_match_weight=-50)
     matcher = AddressMatcher(
         canonical_addresses=canonical,
         addresses_to_match=messy,

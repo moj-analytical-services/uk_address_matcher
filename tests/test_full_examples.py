@@ -65,9 +65,7 @@ def test_example_analysis_outputs_render_on_dummy_data():
         stages=[
             ExactMatchStage(),
             SplinkStage(
-                predict_threshold_match_weight=-20,
-                final_match_weight_threshold=10,
-                include_full_postcode_block=True,
+                minimum_match_weight=10,
             ),
         ],
     )

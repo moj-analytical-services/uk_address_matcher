@@ -598,10 +598,11 @@ def test_stage_executes_local_key_comparison(duck_con, tmp_path, prepared_index)
         )
         canonical = folder
     stage = SplinkStage(
-        include_full_postcode_block=True,
-        predict_threshold_match_weight=-100,
         retain_intermediate_calculation_columns=True,
     )
+    stage._include_full_postcode_block = True
+    stage._include_outside_postcode_block = False
+    stage._predict_threshold_match_weight = -100
     result = AddressMatcher(
         con=duck_con,
         addresses_to_match=source,

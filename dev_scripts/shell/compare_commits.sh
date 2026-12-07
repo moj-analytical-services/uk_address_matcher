@@ -173,7 +173,7 @@ weight = float(weight_env) if weight_env else C.SPLINK_BASELINE_WEIGHT
 stages = [
     ExactMatchStage(True),
     PeeledAddressStage(),
-    SplinkStage(final_match_weight_threshold=weight),
+    SplinkStage(minimum_match_weight=weight),
 ]
 
 apply_filter = bool(getattr(C, "APPLY_CANONICAL_FILTER", False))

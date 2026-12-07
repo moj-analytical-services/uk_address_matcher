@@ -179,19 +179,21 @@ def test_exports_reranked_splink_candidates(tmp_path):
             }
         ],
     )
+
+    splink_stage = SplinkStage(
+        minimum_match_weight=-50,
+        minimum_distinguishability=None,
+    )
+    splink_stage._predict_threshold_match_weight = -50
+    splink_stage._improve_threshold_match_weight = -50
+    splink_stage._use_relation_marker_reranker = True
     result = AddressMatcher(
         canonical_addresses=canonical,
         addresses_to_match=messy,
         con=con,
         stages=[
             ExactMatchStage(),
-            SplinkStage(
-                predict_threshold_match_weight=-50,
-                improve_threshold_match_weight=-50,
-                final_match_weight_threshold=-50,
-                final_distinguishability_threshold=None,
-                use_relation_marker_reranker=True,
-            ),
+            splink_stage,
         ],
     ).match()
 
