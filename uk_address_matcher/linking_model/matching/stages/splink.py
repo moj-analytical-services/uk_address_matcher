@@ -1,16 +1,24 @@
 from __future__ import annotations
 
-from contextlib import suppress
+from contextlib import ExitStack
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, ClassVar, Literal
 
-from duckdb import InvalidInputException
-
-from uk_address_matcher.cleaning.local_keys import add_local_key_features
-from uk_address_matcher.cleaning.steps.roadlike_places import (
-    add_road_blocking_features,
+from uk_address_matcher.cleaning.local_keys import (
+    _local_key_workspace,
+    add_local_key_features,
 )
+from uk_address_matcher.linking_model import splink_model
 from uk_address_matcher.linking_model.matching.stages.base_stage import MatchingStage
+from uk_address_matcher.post_linkage import analyse_results
+from uk_address_matcher.post_linkage.distinguishing_features import (
+    learned_reranking,
+    property_text,
+    relation_markers,
+)
+from uk_address_matcher.post_linkage.distinguishing_features.name_aliases import (
+    _preserve_anchored_name_aliases,
+)
 from uk_address_matcher.post_linkage.distinguishing_features.numeric_range import (
     NumericRangeRerankerConfig,
     ensure_numeric_range_struct,
@@ -21,216 +29,77 @@ from uk_address_matcher.post_linkage.distinguishing_features.runner_up_acceptanc
     _acceptance_conditions,
     _source_context,
 )
-from uk_address_matcher.sql_pipeline.helpers import _uid
-from uk_address_matcher.sql_pipeline.runner import InputBinding, create_sql_pipeline
-from uk_address_matcher.sql_pipeline.steps import CTEStep, pipeline_stage
+from uk_address_matcher.post_linkage.identify_distinguishing_tokens import (
+    _improve_predictions_using_distinguishing_tokens,
+    _rerank_guarded_premise_names,
+)
+from uk_address_matcher.sql_pipeline.helpers import (
+    _drop_table_and_registered_aliases,
+    _uid,
+)
+from uk_address_matcher.sql_pipeline.match_reasons import MatchReason
 
 if TYPE_CHECKING:
     import duckdb
-    from splink import SettingsCreator
+    from splink import Linker, SettingsCreator
 
     from uk_address_matcher.sql_pipeline.runner import DebugOptions
 
 
-def _local_key_input_aliases(con: duckdb.DuckDBPyConnection) -> set[str]:
-    return {
-        row[0]
-        for row in con.sql("""
-            SELECT view_name FROM duckdb_views()
-            WHERE view_name LIKE 'local_key_source%'
-                OR view_name LIKE 'local_key_canonical%'
-            UNION ALL
-            SELECT table_name FROM duckdb_tables()
-            WHERE table_name LIKE '__ukam__name_%'
-        """).fetchall()
-    }
+_RERANKER_COLUMNS = (
+    "common_end_tokens_hist",
+    "clean_full_address",
+    "postcode",
+    "road_1_norm",
+)
+_RANGE_INPUT_COLUMNS = ("numeric_range", "numeric_tokens", "flat_identity")
+_RANGE_AUDIT_COLUMNS = (
+    "legacy_numeric_bits",
+    "numeric_range_relationship",
+    "numeric_range_guard_passed",
+    "numeric_range_guard_reason",
+    "numeric_range_base_bits",
+    "numeric_range_tf_bits",
+    "numeric_range_adjustment",
+)
 
 
-@pipeline_stage(name="preserve_anchored_name_aliases", materialized=True)
-def _anchored_name_aliases() -> list[CTEStep]:
-    return [
-        CTEStep(
-            "spacing_predictions",
-            """
-            SELECT predictions.ukam_address_id_l, predictions.ukam_address_id_r,
-                predictions.unique_id_l, predictions.unique_id_r,
-                predictions.match_weight, predictions.__spacing_name_factor
-            FROM {local_key_source_predictions} predictions
-            JOIN {local_key_source_names} source
-                ON predictions.ukam_address_id_r::VARCHAR = source.ukam_address_id
-            WHERE predictions.__spacing_name_factor > 1
-                AND len(source.lk_anchor_uprns) = 1
-                AND list_contains(source.lk_anchor_uprns,
-                    predictions.unique_id_l::VARCHAR)
-                AND map_extract_value(source.lk_level_by_alias,
-                    predictions.ukam_address_id_l::VARCHAR) = 2
-            """,
-        ),
-        CTEStep(
-            "excluded_aliases",
-            """
-            SELECT spacing.ukam_address_id_l, spacing.ukam_address_id_r
-            FROM {spacing_predictions} spacing
-            JOIN {local_key_source_predictions} predictions
-                USING (unique_id_l, unique_id_r)
-            LEFT JOIN {local_key_source_names} source
-                ON predictions.ukam_address_id_r::VARCHAR = source.ukam_address_id
-            WHERE coalesce(map_extract_value(source.lk_level_by_alias,
-                predictions.ukam_address_id_l::VARCHAR), 0) <> 2
-            GROUP BY spacing.ukam_address_id_l, spacing.ukam_address_id_r,
-                spacing.match_weight, spacing.__spacing_name_factor
-            HAVING spacing.match_weight >= max(predictions.match_weight)
-                AND spacing.match_weight - log2(spacing.__spacing_name_factor)
-                    < max(predictions.match_weight)
-            """,
-        ),
-    ]
-
-
-def _preserve_anchored_name_aliases(
+def _materialise_splink_table(
     con: duckdb.DuckDBPyConnection,
-    predictions: duckdb.DuckDBPyRelation,
-    source: duckdb.DuckDBPyRelation,
-) -> duckdb.DuckDBPyRelation:
-    if "mw_postcode_distinguishing_name" not in predictions.columns:
-        return predictions
-    contribution = "mw_postcode_distinguishing_name"
-    if "mw_tf_adj_postcode_distinguishing_name" in predictions.columns:
-        contribution += " + coalesce(mw_tf_adj_postcode_distinguishing_name, 0.0)"
-    factor = f"pow(2.0, ({contribution}))"
-    if (
-        next(
-            iter(
-                source.filter("""
-        len(lk_anchor_uprns) = 1 AND list_contains(map_values(lk_level_by_alias), 2)
-    """)
-                .limit(1)
-                .fetchall()
-            ),
-            None,
-        )
-        is None
-    ):
-        return predictions
-    excluded = create_sql_pipeline(
-        con,
-        [
-            InputBinding(
-                "local_key_source_predictions",
-                predictions.select(
-                    "ukam_address_id_l, ukam_address_id_r, unique_id_l, unique_id_r, "
-                    f"match_weight, ({factor}) AS __spacing_name_factor"
-                ),
-            ),
-            InputBinding(
-                "local_key_source_names",
-                source.select(
-                    "ukam_address_id::VARCHAR AS ukam_address_id, "
-                    "lk_level_by_alias, lk_anchor_uprns"
-                ),
-            ),
-        ],
-        stage_specs=[_anchored_name_aliases],
-        pipeline_name="Preserve exact anchored name aliases",
-    ).run()
-    excluded_name = f"__ukam__name_alias_exclusions_{_uid()}"
-    con.execute(
-        f'CREATE TEMP TABLE "{excluded_name}" AS {excluded.sql_query()}'
-    ).fetchall()
-    excluded = con.table(excluded_name)
-    prediction_alias = f"local_key_source_unfiltered_predictions_{_uid()}"
-    return predictions.query(
-        prediction_alias,
-        f"""
-        SELECT predictions.* FROM "{prediction_alias}" predictions
-        ANTI JOIN ({excluded.sql_query()}) excluded
-            USING (ukam_address_id_l, ukam_address_id_r)
-    """,
-    )
-
-
-def _prepare_inferred_road_scoring_features(
-    con: duckdb.DuckDBPyConnection,
-    df_unmatched: duckdb.DuckDBPyRelation,
-    df_canonical: duckdb.DuckDBPyRelation,
-    canonical_road_keys_path: str | None = None,
-    roadlike_places: duckdb.DuckDBPyRelation | None = None,
-) -> tuple[duckdb.DuckDBPyRelation, duckdb.DuckDBPyRelation]:
-    # TODO(ThomasHepworth): remove in 2.0; support the legacy explicit road-key file.
-    if "road_1_norm" not in df_canonical.columns and canonical_road_keys_path:
-        escaped_path = canonical_road_keys_path.replace("'", "''")
-        df_canonical = con.sql(
-            "SELECT canonical.*, road.road_1_norm "
-            f"FROM ({df_canonical.sql_query()}) AS canonical "
-            f"LEFT JOIN read_parquet('{escaped_path}') AS road "
-            "USING (ukam_address_id)"
-        )
-    elif "road_1_norm" not in df_canonical.columns and roadlike_places is not None:
-        df_canonical = add_road_blocking_features(
-            con,
-            df_canonical,
-            roadlike_places=roadlike_places,
-        )
-
-    if "road_1_norm" in df_canonical.columns:
-        if "road_1_norm" not in df_unmatched.columns:
-            if roadlike_places is not None:
-                df_unmatched = add_road_blocking_features(
-                    con,
-                    df_unmatched,
-                    roadlike_places=roadlike_places,
-                )
-            else:
-                # TODO(ThomasHepworth): remove in 2.0; keep legacy callers neutral.
-                df_unmatched = df_unmatched.select("*, NULL::VARCHAR AS road_1_norm")
-    else:
-        if "road_1_norm" not in df_unmatched.columns:
-            # TODO(ThomasHepworth): remove in 2.0; keep legacy callers neutral.
-            df_unmatched = df_unmatched.select("*, NULL::VARCHAR AS road_1_norm")
-        # TODO(ThomasHepworth): remove in 2.0; keep legacy callers neutral.
-        df_canonical = df_canonical.select("*, NULL::VARCHAR AS road_1_norm")
-
-    return df_unmatched, df_canonical
+    relation: duckdb.DuckDBPyRelation,
+    purpose: str,
+) -> str:
+    name = f"__ukam__splink__{purpose}__{_uid()}"
+    con.execute(f'CREATE TEMP TABLE "{name}" AS {relation.sql_query()}').fetchall()
+    return name
 
 
 @dataclass(repr=False, kw_only=True)
 class SplinkStage(MatchingStage):
     """Probabilistic matching stage built on Splink.
 
-    This stage is usually placed last because it is the only stage that emits a
-    score and therefore requires threshold tuning. Earlier deterministic stages
-    should remove the obvious high-precision matches first, leaving Splink to
-    handle the harder residual cases.
-
-    The stage returns the standard match columns plus two key diagnostics:
-
-    - ``match_weight``: the strength of evidence for the selected canonical
-      candidate. Higher is better.
-    - ``distinguishability``: the gap in ``match_weight`` between the best
-      candidate and the next best candidate for the same messy record. Higher
-      means the winner is clearer. ``NULL`` usually means there was only one
-      candidate left after blocking.
-
-    ``acceptance_profile`` controls how sensitive the final decision is to
-    false positives. ``"balanced"`` targets the pooled F1 optimum, while
-    ``"precision"`` applies a stricter post-reranking boundary.
+    Usually run after deterministic stages. Returns the winner's
+    ``match_weight`` and its lead over the runner-up (``distinguishability``).
 
     Args:
-        custom_splink_settings: Optional custom Splink settings object. Leave as
-            ``None`` to use the library defaults.
-        acceptance_profile: Final acceptance formula. ``"balanced"`` requires
-            ``MW + 2.5 * gap >= 11.35`` for numbered addresses. For numericless
-            addresses it requires an effective gap of at least
-            ``max(0.1, 0.75 - 0.06 * MW)`` and reduces the gap if a third
-            contender meets the match-weight floor. ``"precision"`` requires
-            ``gap >= max(0, 12.85 - 0.12 * MW)``.
+        acceptance_profile: Sets the cut-off for accepting the top candidate
+            after reranking. ``"balanced"`` is tuned for F1 (balancing precision
+            and recall); ``"precision"`` prioritises fewer false matches.
         minimum_match_weight: Minimum ``match_weight`` required after reranking.
         minimum_distinguishability: Minimum distinguishability required after
-            reranking. ``NULL`` distinguishability is accepted as a
-            single-candidate result.
+            reranking. Use ``None`` to disable this minimum. When there is no
+            runner-up, this minimum does not apply.
+        custom_splink_settings: Optional custom Splink settings. Use ``None``
+            for the bundled model.
         retain_intermediate_calculation_columns: Retain Splink comparison
             columns needed for debugging and waterfall charts.
     """
+
+    acceptance_profile: Literal["balanced", "precision"] = "balanced"
+    minimum_match_weight: float = -20.0
+    minimum_distinguishability: float | None = 0.1
+    custom_splink_settings: SettingsCreator | None = field(default=None, repr=False)
+    retain_intermediate_calculation_columns: bool = False
 
     _predict_threshold_match_weight: ClassVar[float] = -20
     _improve_threshold_match_weight: ClassVar[float] = -20
@@ -242,22 +111,8 @@ class SplinkStage(MatchingStage):
     _include_full_postcode_block: ClassVar[bool] = False
     _include_outside_postcode_block: ClassVar[bool] = True
 
-    custom_splink_settings: SettingsCreator | None = field(default=None, repr=False)
-    acceptance_profile: Literal["balanced", "precision"] = "balanced"
-    minimum_match_weight: float = -20.0
-    minimum_distinguishability: float | None = 0.1
-
-    retain_intermediate_calculation_columns: bool = False
-
-    roadlike_places: duckdb.DuckDBPyRelation | None = field(
-        default=None,
-        init=False,
-        repr=False,
-        compare=False,
-    )
-
     # Populated after find_matches runs — used by MatchResult for inspection
-    linker: Any = field(default=None, init=False, repr=False)
+    linker: Linker | None = field(default=None, init=False, repr=False)
     predictions_table: str | None = field(default=None, init=False, repr=False)
     improved_predictions_table: str | None = field(default=None, init=False, repr=False)
     best_matches_table: str | None = field(default=None, init=False, repr=False)
@@ -288,95 +143,41 @@ class SplinkStage(MatchingStage):
         debug_options: DebugOptions | None = None,
         explain: bool = False,
     ) -> duckdb.DuckDBPyRelation | None:
-        from uk_address_matcher.linking_model.splink_model import _get_linker
-        from uk_address_matcher.post_linkage.analyse_results import (
-            best_matches_with_distinguishability,
-        )
-        from uk_address_matcher.post_linkage.distinguishing_features import (
-            learned_reranking,
-            property_text,
-            relation_markers,
-        )
-        from uk_address_matcher.post_linkage.identify_distinguishing_tokens import (
-            _improve_predictions_using_distinguishing_tokens,
-            _rerank_guarded_premise_names,
-        )
-        from uk_address_matcher.sql_pipeline.helpers import (
-            _drop_table_and_registered_aliases,
-            _uid,
-        )
-        from uk_address_matcher.sql_pipeline.match_reasons import MatchReason
-
-        if explain:
+        if explain or not df_unmatched.select("1").limit(1).fetchall():
             return None
 
-        unmatched_count = df_unmatched.count("*").fetchall()[0][0]
-        if unmatched_count == 0:
-            return None
-
-        local_key_aliases_before = _local_key_input_aliases(con)
         owned_frames: list = []
-        reranker_matches_table: str | None = None
         self.linker = None
         self.predictions_table = None
         self.improved_predictions_table = None
         self.best_matches_table = None
         self._owned_splink_frames = ()
         completed = False
+        workspace = ExitStack()
         try:
+            workspace.enter_context(_local_key_workspace(con))
             source_context = _source_context(con, df_unmatched)
-            df_unmatched, df_canonical = _prepare_inferred_road_scoring_features(
-                con,
-                df_unmatched,
-                df_canonical,
-                roadlike_places=self.roadlike_places,
-            )
-
             df_unmatched, df_canonical = add_local_key_features(
                 con, df_unmatched, df_canonical
             )
 
-            numeric_range_reranker = NumericRangeRerankerConfig()
-            range_metadata_available = (
-                "numeric_range" in df_canonical.columns
-                and "numeric_range" in df_unmatched.columns
-                and "numeric_tokens" in df_canonical.columns
-                and "numeric_tokens" in df_unmatched.columns
-                and "flat_identity" in df_canonical.columns
-                and "flat_identity" in df_unmatched.columns
-            )
-            if range_metadata_available:
+            linker_columns = list(_RERANKER_COLUMNS)
+            numeric_range_reranker = None
+            if set(_RANGE_INPUT_COLUMNS).issubset(
+                set(df_unmatched.columns).intersection(df_canonical.columns)
+            ):
+                numeric_range_reranker = NumericRangeRerankerConfig()
                 df_unmatched = ensure_numeric_range_struct(df_unmatched)
                 df_canonical = ensure_numeric_range_struct(df_canonical)
-                range_input_columns = [
-                    "numeric_range",
-                    "numeric_tokens",
-                    "flat_identity",
-                ]
-            else:
-                numeric_range_reranker = None
-                range_input_columns = []
-            linker_columns = [
-                "common_end_tokens_hist",
-                "clean_full_address",
-                "postcode",
-            ]
-            if (
-                "road_1_norm" in df_canonical.columns
-                and "road_1_norm" in df_unmatched.columns
-            ):
-                linker_columns.append("road_1_norm")
-            linker_columns.extend(range_input_columns)
-            linker_columns = list(dict.fromkeys(linker_columns))
+                linker_columns.extend(_RANGE_INPUT_COLUMNS)
 
-            # Step 1: Build linker
-            linker = _get_linker(
+            linker = splink_model._get_linker(
                 df_addresses_to_match=df_unmatched,
                 df_addresses_to_search_within=df_canonical,
                 con=con,
                 include_full_postcode_block=self._include_full_postcode_block,
                 include_outside_postcode_block=self._include_outside_postcode_block,
-                additional_columns_to_retain=linker_columns or None,
+                additional_columns_to_retain=linker_columns,
                 retain_intermediate_calculation_columns=True,
                 retain_signature_map_columns=(
                     self.retain_intermediate_calculation_columns
@@ -390,7 +191,6 @@ class SplinkStage(MatchingStage):
 
             self.linker = linker
 
-            # Step 2: Predict
             blocked_pairs = linker.inference.compute_blocked_pairs_for_predict_chunk()
             owned_frames.append(blocked_pairs)
             linker.table_management.register_blocked_pairs_for_predict(blocked_pairs)
@@ -407,16 +207,10 @@ class SplinkStage(MatchingStage):
                     self.retain_intermediate_calculation_columns
                 ),
             )
-            table_name = f"__ukam__splink__predictions__{_uid()}"
-            con.execute(
-                "CREATE OR REPLACE TEMP TABLE "
-                + table_name
-                + " AS SELECT * FROM ("
-                + prediction_output.sql_query()
-                + ")"
-            ).fetchall()
-            self.predictions_table = table_name
-            df_predict_ddb = con.table(table_name)
+            self.predictions_table = _materialise_splink_table(
+                con, prediction_output, "predictions"
+            )
+            prediction_columns = set(prediction_output.columns)
             df_predict_for_improvement = _preserve_anchored_name_aliases(
                 con, raw_prediction_ddb, df_unmatched
             )
@@ -438,10 +232,8 @@ class SplinkStage(MatchingStage):
                 BIGRAM_REWARD_MULTIPLIER=self._reranker_bigram_reward_multiplier,
                 additional_columns_to_retain=[
                     column
-                    for column in linker_columns
-                    if column not in range_input_columns
-                    if f"{column}_l" in df_predict_ddb.columns
-                    and f"{column}_r" in df_predict_ddb.columns
+                    for column in _RERANKER_COLUMNS
+                    if {f"{column}_l", f"{column}_r"} <= prediction_columns
                 ]
                 or None,
                 numeric_range_reranker=numeric_range_reranker,
@@ -451,7 +243,7 @@ class SplinkStage(MatchingStage):
                     "full" if self.retain_intermediate_calculation_columns else "lean"
                 ),
             )
-            reranker_matches_table = df_improved.alias
+            workspace.callback(_drop_table_and_registered_aliases, con, df_improved.alias)
             df_improved = learned_reranking.learned_reranker_relation(con, df_improved)
             if self._use_relation_marker_reranker:
                 df_improved = relation_markers.improve_predictions_using_relation_markers(
@@ -462,57 +254,23 @@ class SplinkStage(MatchingStage):
             adjusted = property_text.promote_named_properties(
                 con, adjusted, source_context
             )
-            improved_table_name = f"__ukam__splink__improved_predictions__{_uid()}"
-            con.execute(
-                "CREATE OR REPLACE TEMP TABLE "
-                + improved_table_name
-                + " AS SELECT * FROM ("
-                + adjusted.sql_query()
-                + ")"
-            ).fetchall()
-            self.improved_predictions_table = improved_table_name
-            df_improved = con.table(improved_table_name)
+            self.improved_predictions_table = _materialise_splink_table(
+                con, adjusted, "improved_predictions"
+            )
 
-            # Step 4: Compute distinguishability and select best match per record
-            # This returns an unmaterialised relation
-            df_best = best_matches_with_distinguishability(
-                df_predict=df_improved,
+            shortlist = analyse_results.best_matches_with_distinguishability(
+                df_predict=con.table(self.improved_predictions_table),
                 df_addresses_to_match=df_unmatched,
                 con=con,
                 best_match_only=False,
             )
-
-            df_best_name = f"__ukam__splink__best_matches__{_uid()}"
-            con.execute(
-                "CREATE OR REPLACE TEMP TABLE "
-                + df_best_name
-                + " AS SELECT * FROM ("
-                + df_best.sql_query()
-                + ")"
-            ).fetchall()
-            self.best_matches_table = df_best_name
-
-            # Step 5: Apply thresholds and project to standard columns
-            splink_label = MatchReason.SPLINK.value
-
-            range_audit_projection = ""
-            range_audit_projection = "".join(
-                f", best_match.{column}"
-                for column in (
-                    "legacy_numeric_bits",
-                    "numeric_range_relationship",
-                    "numeric_range_guard_passed",
-                    "numeric_range_guard_reason",
-                    "numeric_range_base_bits",
-                    "numeric_range_tf_bits",
-                    "numeric_range_adjustment",
-                )
-                if column in df_best.columns
+            self.best_matches_table = _materialise_splink_table(
+                con, shortlist, "best_matches"
             )
 
             accepted = _accept_shortlist(
                 con,
-                con.table(df_best_name),
+                con.table(self.best_matches_table),
                 source_context,
                 _acceptance_conditions(
                     self.acceptance_profile,
@@ -525,42 +283,38 @@ class SplinkStage(MatchingStage):
                     else None
                 ),
             )
-            result = con.sql(f"""
-                SELECT
-                    best_match.ukam_address_id_r AS ukam_address_id,
-                    best_match.unique_id_l AS resolved_canonical_id,
-                    best_match.ukam_address_id_l AS canonical_ukam_address_id,
-                    '{splink_label}' AS match_reason,
-                    best_match.match_weight,
-                    best_match.distinguishability
-                    {range_audit_projection}
-                FROM (
-                    SELECT *
-                    FROM ({accepted.sql_query()}) AS accepted
-                ) AS best_match
+            audit_columns = "".join(
+                f", {column}"
+                for column in _RANGE_AUDIT_COLUMNS
+                if column in shortlist.columns
+            )
+            result = accepted.project(f"""
+                ukam_address_id_r AS ukam_address_id,
+                unique_id_l AS resolved_canonical_id,
+                ukam_address_id_l AS canonical_ukam_address_id,
+                '{MatchReason.SPLINK.value}' AS match_reason,
+                match_weight,
+                distinguishability
+                {audit_columns}
             """)
+            workspace.close()
             completed = True
             return result
         finally:
-            for input_name in _local_key_input_aliases(con) - local_key_aliases_before:
-                if input_name.startswith("__ukam__name_"):
-                    con.execute(f'DROP TABLE "{input_name}"').fetchall()
-                    continue
-                with suppress(InvalidInputException):
-                    con.unregister(input_name)
             self._owned_splink_frames = tuple(owned_frames)
-            if reranker_matches_table is not None:
-                _drop_table_and_registered_aliases(con, reranker_matches_table)
             if not completed:
-                self._release_splink_tables()
-                for table_name in (
-                    self.predictions_table,
-                    self.improved_predictions_table,
-                    self.best_matches_table,
-                ):
-                    if table_name is not None:
-                        _drop_table_and_registered_aliases(con, table_name)
-                self.linker = None
-                self.predictions_table = None
-                self.improved_predictions_table = None
-                self.best_matches_table = None
+                try:
+                    workspace.close()
+                finally:
+                    self._release_splink_tables()
+                    for table_name in (
+                        self.predictions_table,
+                        self.improved_predictions_table,
+                        self.best_matches_table,
+                    ):
+                        if table_name is not None:
+                            _drop_table_and_registered_aliases(con, table_name)
+                    self.linker = None
+                    self.predictions_table = None
+                    self.improved_predictions_table = None
+                    self.best_matches_table = None

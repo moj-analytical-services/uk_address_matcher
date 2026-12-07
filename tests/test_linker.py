@@ -8,15 +8,13 @@ from splink.internals.testing import is_in_level
 from uk_address_matcher import AddressMatcher
 from uk_address_matcher.cleaning.chunking_strategies import prepare_data_for_matching
 from uk_address_matcher.cleaning.steps.roadlike_places import add_road_blocking_features
-from uk_address_matcher.linking_model.matching.stages.splink import (
-    _prepare_inferred_road_scoring_features,
-)
 from uk_address_matcher.linking_model.splink_model import (
     _align_address_structure_feature_columns,
     _align_clean_address_token_columns,
     _align_distinguishing_token_columns,
     _align_name_words_columns,
     _align_numeric_range_columns,
+    _align_road_key_columns,
     _get_linker,
     _get_model_settings_dict,
     _get_production_model_settings,
@@ -430,39 +428,12 @@ def test_legacy_canonical_gets_neutral_inferred_road_columns(duck_con):
     messy = duck_con.sql("SELECT 1 AS unique_id, '12 HIGH STREET' AS address_concat")
     canonical = duck_con.sql("SELECT 2 AS unique_id, '12 HIGH STREET' AS address_concat")
 
-    aligned_messy, aligned_canonical = _prepare_inferred_road_scoring_features(
-        duck_con,
-        messy,
-        canonical,
-    )
+    aligned_messy, aligned_canonical = _align_road_key_columns(messy, canonical)
 
     assert (aligned_messy.project("road_1_norm").limit(1).fetchall())[0] == (None,)
     assert (aligned_canonical.project("road_1_norm").limit(1).fetchall())[0] == (None,)
     assert str(aligned_messy.types[-1]) == "VARCHAR"
     assert str(aligned_canonical.types[-1]) == "VARCHAR"
-
-
-def test_inferred_road_artifact_loads_canonical_road_key(duck_con, tmp_path):
-    road_keys_path = tmp_path / "road_keys.parquet"
-    duck_con.execute(
-        "COPY (SELECT 20 AS ukam_address_id, 'HIGH STREET' AS road_1_norm, "
-        "'E8' AS unused_outward_postcode) "
-        f"TO '{road_keys_path}' (FORMAT PARQUET)"
-    ).fetchall()
-    messy = duck_con.sql("SELECT 1 AS unique_id, 'HIGH STREET'::VARCHAR AS road_1_norm")
-    canonical = duck_con.sql("SELECT 2 AS unique_id, 20 AS ukam_address_id")
-
-    _, aligned_canonical = _prepare_inferred_road_scoring_features(
-        duck_con,
-        messy,
-        canonical,
-        canonical_road_keys_path=str(road_keys_path),
-    )
-
-    assert (aligned_canonical.project("road_1_norm").limit(1).fetchall())[0] == (
-        "HIGH STREET",
-    )
-    assert "outward_postcode" not in aligned_canonical.columns
 
 
 def test_packaged_numberless_comparison_omits_reordered_token_level():

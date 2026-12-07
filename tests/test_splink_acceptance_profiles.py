@@ -19,15 +19,14 @@ def test_public_api_is_focused_and_keyword_only() -> None:
     parameters = signature(SplinkStage).parameters
 
     assert list(parameters) == [
-        "custom_splink_settings",
         "acceptance_profile",
         "minimum_match_weight",
         "minimum_distinguishability",
+        "custom_splink_settings",
         "retain_intermediate_calculation_columns",
     ]
     assert all(
-        parameter.kind is Parameter.KEYWORD_ONLY
-        for parameter in parameters.values()
+        parameter.kind is Parameter.KEYWORD_ONLY for parameter in parameters.values()
     )
 
 

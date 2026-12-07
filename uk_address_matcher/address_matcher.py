@@ -374,10 +374,6 @@ class AddressMatcher:
             )
             self._register_inverted_index(inverted_index)
 
-        for stage in self.stages:
-            if isinstance(stage, SplinkStage):
-                stage.roadlike_places = self._roadlike_places
-
     def _resolve_messy_data(self, *, show_progress: ShowProgress | None = None) -> None:
         """Cleans messy data, reusing the canonical term frequencies and index."""
 
