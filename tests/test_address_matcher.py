@@ -256,9 +256,7 @@ def test_chunked_splink_reuses_and_cleans_canonical_cache(
         for index in range(12)
     ]
     settings = _get_production_model_settings().create_settings_dict("duckdb")
-    settings["additional_columns_to_retain"].extend(
-        ["cached_number", "cached_enum"]
-    )
+    settings["additional_columns_to_retain"].extend(["cached_number", "cached_enum"])
     matcher = AddressMatcher(
         folder,
         _make_addresses(con, records).select(

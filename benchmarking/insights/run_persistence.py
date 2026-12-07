@@ -338,9 +338,7 @@ def _serialisable_stage(stage: Any) -> dict[str, Any]:
             value = getattr(stage, field.name)
             if callable(value):
                 continue
-            if field.name == "custom_splink_settings" and isinstance(
-                stage, SplinkStage
-            ):
+            if field.name == "custom_splink_settings" and isinstance(stage, SplinkStage):
                 settings = (
                     value if value is not None else _get_production_model_settings()
                 )

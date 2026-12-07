@@ -71,12 +71,8 @@ def _splink_configuration(match_result: MatchResult) -> dict[str, object]:
     return {
         "configured": True,
         "ran": stage.linker is not None,
-        "predict_threshold_match_weight": float(
-            stage._predict_threshold_match_weight
-        ),
-        "improve_threshold_match_weight": float(
-            stage._improve_threshold_match_weight
-        ),
+        "predict_threshold_match_weight": float(stage._predict_threshold_match_weight),
+        "improve_threshold_match_weight": float(stage._improve_threshold_match_weight),
         "improve_top_n_matches": int(stage._improve_top_n_matches),
         "use_relation_marker_reranker": bool(stage._use_relation_marker_reranker),
         "acceptance_profile": stage.acceptance_profile,
