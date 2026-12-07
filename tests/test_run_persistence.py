@@ -80,10 +80,10 @@ def test_generate_benchmark_run_id_hashes_timestamp_seed() -> None:
 
 def test_splink_stage_definition_resolves_default_and_custom_settings() -> None:
     default_stage = _serialisable_stage(SplinkStage())
-    default_settings = default_stage["params"]["settings"]
+    default_settings = default_stage["params"]["custom_splink_settings"]
     custom_settings = _serialisable_stage(
-        SplinkStage(settings=_get_production_model_settings())
-    )["params"]["settings"]
+        SplinkStage(custom_splink_settings=_get_production_model_settings())
+    )["params"]["custom_splink_settings"]
 
     assert isinstance(default_settings, dict)
     assert default_settings == custom_settings

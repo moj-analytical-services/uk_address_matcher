@@ -335,15 +335,12 @@ def _serialisable_stage(stage: Any) -> dict[str, Any]:
         for field in fields(stage):
             if not field.init:
                 continue
-            if isinstance(stage, SplinkStage) and field.name in {
-                "final_match_weight_threshold",
-                "final_distinguishability_threshold",
-            }:
-                continue
             value = getattr(stage, field.name)
             if callable(value):
                 continue
-            if field.name == "settings" and isinstance(stage, SplinkStage):
+            if field.name == "custom_splink_settings" and isinstance(
+                stage, SplinkStage
+            ):
                 settings = (
                     value if value is not None else _get_production_model_settings()
                 )

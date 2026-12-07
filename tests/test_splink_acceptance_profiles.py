@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from inspect import Parameter, signature
+
 import duckdb
 import pytest
 
@@ -13,16 +15,20 @@ from uk_address_matcher.post_linkage.distinguishing_features.runner_up_acceptanc
 )
 
 
-def test_deprecated_threshold_names_remain_compatible() -> None:
-    stage = SplinkStage(
-        final_match_weight_threshold=12,
-        final_distinguishability_threshold=2,
-    )
+def test_public_api_is_focused_and_keyword_only() -> None:
+    parameters = signature(SplinkStage).parameters
 
-    assert stage.minimum_match_weight == 12
-    assert stage.minimum_distinguishability == 2
-    assert stage.final_match_weight_threshold == 12
-    assert stage.final_distinguishability_threshold == 2
+    assert list(parameters) == [
+        "custom_splink_settings",
+        "acceptance_profile",
+        "minimum_match_weight",
+        "minimum_distinguishability",
+        "retain_intermediate_calculation_columns",
+    ]
+    assert all(
+        parameter.kind is Parameter.KEYWORD_ONLY
+        for parameter in parameters.values()
+    )
 
 
 def test_labelling_manifest_uses_new_acceptance_names() -> None:
@@ -217,14 +223,6 @@ def test_premise_conflict_vetoes_winner_without_promoting_rival(
         )
 
         assert winners.project("unique_id_l").fetchall() == [(uid,) for uid in accepted]
-
-
-def test_new_and_deprecated_thresholds_cannot_both_be_set() -> None:
-    with pytest.raises(ValueError, match="not both"):
-        SplinkStage(
-            minimum_match_weight=10,
-            final_match_weight_threshold=12,
-        )
 
 
 @pytest.mark.parametrize("profile", ["coverage", "strict"])

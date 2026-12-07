@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from contextlib import suppress
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from duckdb import InvalidInputException
 
@@ -193,7 +193,7 @@ def _prepare_inferred_road_scoring_features(
     return df_unmatched, df_canonical
 
 
-@dataclass(repr=False)
+@dataclass(repr=False, kw_only=True)
 class SplinkStage(MatchingStage):
     """Probabilistic matching stage built on Splink.
 
@@ -216,21 +216,8 @@ class SplinkStage(MatchingStage):
     ``"precision"`` applies a stricter post-reranking boundary.
 
     Args:
-        predict_threshold_match_weight: Initial minimum score passed to
-            ``linker.inference.predict()``. Lower values retain more candidate
-            pairs for later refinement.
-        improve_threshold_match_weight: Minimum score considered when applying
-            the token-based score adjustment step.
-        improve_top_n_matches: Number of top candidate pairs per messy address
-            to retain for the token-based score adjustment step.
-        improve_use_bigrams: Whether the token-based improvement step should
-            use bigrams as well as single tokens.
-        use_relation_marker_reranker: Whether to apply the optional relation-
-            marker score adjustment after token-based reranking.
-        reranker_token_reward_multiplier: Multiplier for distinctive token
-            agreement in the local reranker.
-        reranker_bigram_reward_multiplier: Multiplier for distinctive bigram
-            agreement in the local reranker.
+        custom_splink_settings: Optional custom Splink settings object. Leave as
+            ``None`` to use the library defaults.
         acceptance_profile: Final acceptance formula. ``"balanced"`` requires
             ``MW + 2.5 * gap >= 11.35`` for numbered addresses. For numericless
             addresses it requires an effective gap of at least
@@ -241,54 +228,27 @@ class SplinkStage(MatchingStage):
         minimum_distinguishability: Minimum distinguishability required after
             reranking. ``NULL`` distinguishability is accepted as a
             single-candidate result.
-        final_match_weight_threshold: Deprecated alias for
-            ``minimum_match_weight``.
-        final_distinguishability_threshold: Deprecated alias for
-            ``minimum_distinguishability``. ``None`` disables that minimum.
-        include_full_postcode_block: Whether to include a strict full-postcode
-            blocking rule when generating Splink candidate pairs.
-        include_outside_postcode_block: Whether to include broader blocking
-            rules that can generate candidate pairs across postcode boundaries.
-        additional_columns_to_retain: Extra columns to keep in the Splink
-            predictions and downstream inspection output.
-        settings: Optional custom Splink settings object. Leave as ``None`` to
-            use the library defaults.
         retain_intermediate_calculation_columns: Retain Splink comparison
             columns needed for debugging and waterfall charts.
     """
 
-    # Prediction threshold for initial Splink predict() call
-    predict_threshold_match_weight: float = -20
+    _predict_threshold_match_weight: ClassVar[float] = -20
+    _improve_threshold_match_weight: ClassVar[float] = -20
+    _improve_top_n_matches: ClassVar[int] = 5
+    _improve_use_bigrams: ClassVar[bool] = True
+    _use_relation_marker_reranker: ClassVar[bool] = False
+    _reranker_token_reward_multiplier: ClassVar[float] = 3.0
+    _reranker_bigram_reward_multiplier: ClassVar[float] = 2.2
+    _include_full_postcode_block: ClassVar[bool] = False
+    _include_outside_postcode_block: ClassVar[bool] = True
 
-    # Threshold for improve_predictions_using_distinguishing_tokens
-    improve_threshold_match_weight: float = -20
-    improve_top_n_matches: int = 5
-    improve_use_bigrams: bool = True
-    use_relation_marker_reranker: bool = False
-    reranker_token_reward_multiplier: float = 3.0
-    reranker_bigram_reward_multiplier: float = 2.2
-
+    custom_splink_settings: SettingsCreator | None = field(default=None, repr=False)
     acceptance_profile: Literal["balanced", "precision"] = "balanced"
     minimum_match_weight: float = -20.0
     minimum_distinguishability: float | None = 0.1
-    # Deprecated aliases retained for compatibility during the API transition.
-    final_match_weight_threshold: float = field(default=-20.0, repr=False)
-    final_distinguishability_threshold: float | None = field(default=0.1, repr=False)
 
-    # Blocking configuration
-    include_full_postcode_block: bool = False
-    include_outside_postcode_block: bool = True
-
-    # Additional columns to retain through Splink
-    additional_columns_to_retain: list[str] | None = field(default=None)
-
-    # Advanced: supply custom Splink settings
-    settings: SettingsCreator | None = field(default=None, repr=False)
-
-    # Whether to retain intermediate calculation columns (for debugging)
     retain_intermediate_calculation_columns: bool = False
 
-    canonical_road_keys_path: str | None = None
     roadlike_places: duckdb.DuckDBPyRelation | None = field(
         default=None,
         init=False,
@@ -310,30 +270,6 @@ class SplinkStage(MatchingStage):
     def __post_init__(self) -> None:
         if self.acceptance_profile not in {"balanced", "precision"}:
             raise ValueError("acceptance_profile must be 'balanced' or 'precision'.")
-
-        if self.final_match_weight_threshold != -20.0:
-            if (
-                self.minimum_match_weight != -20.0
-                and self.minimum_match_weight != self.final_match_weight_threshold
-            ):
-                raise ValueError(
-                    "Set minimum_match_weight or final_match_weight_threshold, not both."
-                )
-            self.minimum_match_weight = self.final_match_weight_threshold
-        self.final_match_weight_threshold = self.minimum_match_weight
-
-        if self.final_distinguishability_threshold != 0.1:
-            if (
-                self.minimum_distinguishability != 0.1
-                and self.minimum_distinguishability
-                != self.final_distinguishability_threshold
-            ):
-                raise ValueError(
-                    "Set minimum_distinguishability or "
-                    "final_distinguishability_threshold, not both."
-                )
-            self.minimum_distinguishability = self.final_distinguishability_threshold
-        self.final_distinguishability_threshold = self.minimum_distinguishability
 
     def _release_splink_tables(self) -> None:
         """Drop this run's Splink tables via Splink's public API."""
@@ -393,7 +329,6 @@ class SplinkStage(MatchingStage):
                 con,
                 df_unmatched,
                 df_canonical,
-                canonical_road_keys_path=self.canonical_road_keys_path,
                 roadlike_places=self.roadlike_places,
             )
 
@@ -431,11 +366,6 @@ class SplinkStage(MatchingStage):
                 and "road_1_norm" in df_unmatched.columns
             ):
                 linker_columns.append("road_1_norm")
-            linker_columns.extend(
-                column
-                for column in self.additional_columns_to_retain or []
-                if column != "is_numericless"
-            )
             linker_columns.extend(range_input_columns)
             linker_columns = list(dict.fromkeys(linker_columns))
 
@@ -444,14 +374,14 @@ class SplinkStage(MatchingStage):
                 df_addresses_to_match=df_unmatched,
                 df_addresses_to_search_within=df_canonical,
                 con=con,
-                include_full_postcode_block=self.include_full_postcode_block,
-                include_outside_postcode_block=self.include_outside_postcode_block,
+                include_full_postcode_block=self._include_full_postcode_block,
+                include_outside_postcode_block=self._include_outside_postcode_block,
                 additional_columns_to_retain=linker_columns or None,
                 retain_intermediate_calculation_columns=True,
                 retain_signature_map_columns=(
                     self.retain_intermediate_calculation_columns
                 ),
-                settings=self.settings,
+                settings=self.custom_splink_settings,
                 owned_splink_frames=owned_frames,
                 retain_matching_columns=False,
                 canonical_cache_path=self._canonical_cache_path,
@@ -465,7 +395,7 @@ class SplinkStage(MatchingStage):
             owned_frames.append(blocked_pairs)
             linker.table_management.register_blocked_pairs_for_predict(blocked_pairs)
             df_predict = linker.inference.predict(
-                threshold_match_weight=self.predict_threshold_match_weight
+                threshold_match_weight=self._predict_threshold_match_weight
             )
             owned_frames.append(df_predict)
             raw_prediction_ddb = df_predict.as_duckdbpyrelation()
@@ -501,11 +431,11 @@ class SplinkStage(MatchingStage):
             df_improved = _improve_predictions_using_distinguishing_tokens(
                 df_predict=df_predict_for_improvement,
                 con=con,
-                match_weight_threshold=self.improve_threshold_match_weight,
-                top_n_matches=self.improve_top_n_matches,
-                use_bigrams=self.improve_use_bigrams,
-                REWARD_MULTIPLIER=self.reranker_token_reward_multiplier,
-                BIGRAM_REWARD_MULTIPLIER=self.reranker_bigram_reward_multiplier,
+                match_weight_threshold=self._improve_threshold_match_weight,
+                top_n_matches=self._improve_top_n_matches,
+                use_bigrams=self._improve_use_bigrams,
+                REWARD_MULTIPLIER=self._reranker_token_reward_multiplier,
+                BIGRAM_REWARD_MULTIPLIER=self._reranker_bigram_reward_multiplier,
                 additional_columns_to_retain=[
                     column
                     for column in linker_columns
@@ -523,7 +453,7 @@ class SplinkStage(MatchingStage):
             )
             reranker_matches_table = df_improved.alias
             df_improved = learned_reranking.learned_reranker_relation(con, df_improved)
-            if self.use_relation_marker_reranker:
+            if self._use_relation_marker_reranker:
                 df_improved = relation_markers.improve_predictions_using_relation_markers(
                     df_predict=df_improved,
                     con=con,
