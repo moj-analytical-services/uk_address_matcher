@@ -573,34 +573,24 @@ def test_model_includes_local_key_comparison_and_block():
     } <= {level.get("label_for_charts") for level in numeric_levels}
 
 
-@pytest.mark.parametrize(
-    "source_name,target_name,expected_level",
-    [
-        ("MEADOW COTTAGE", "MEADOW COTTAGE", "Unique leading property-name phrase"),
-        ("ROSE BANK", "ROSEBANK", "Unique joined split property name in postcode"),
-    ],
-)
 @pytest.mark.parametrize("prepared_index", [False, True])
-def test_stage_executes_local_key_comparison(
-    duck_con, tmp_path, source_name, target_name, expected_level, prepared_index
-):
-    source = duck_con.sql(
-        """
-        SELECT 'query' AS unique_id, $name || ' TEST VILLAGE' AS address_concat,
-            'ZZ1 1ZZ' AS postcode, '001' AS ukam_label
-    """,
-        params={"name": source_name},
-    )
-    canonical = duck_con.sql(
-        """
+def test_stage_executes_local_key_comparison(duck_con, tmp_path, prepared_index):
+    source = duck_con.sql("""
         SELECT * FROM (VALUES
-            ('001', $name || ' 54 TEST ROAD', 'ZZ1 1ZZ'),
+            ('phrase', 'MEADOW COTTAGE TEST VILLAGE', 'ZZ1 1ZZ', '001'),
+            ('spacing', 'ROSE BANK TEST VILLAGE', 'ZZ2 1ZZ', '003')
+        ) AS queries(unique_id, address_concat, postcode, ukam_label)
+    """)
+    canonical = duck_con.sql("""
+        SELECT * FROM (VALUES
+            ('001', 'MEADOW COTTAGE 54 TEST ROAD', 'ZZ1 1ZZ'),
             ('002', 'MEADOW HOUSE 56 TEST ROAD', 'ZZ1 1ZZ'),
-            ('001', $source_name || ' 58 TEST ROAD', 'ZZ1 1ZZ')
+            ('001', 'MEADOW COTTAGE 58 TEST ROAD', 'ZZ1 1ZZ'),
+            ('003', 'ROSEBANK 54 TEST ROAD', 'ZZ2 1ZZ'),
+            ('004', 'MEADOW HOUSE 56 TEST ROAD', 'ZZ2 1ZZ'),
+            ('003', 'ROSE BANK 58 TEST ROAD', 'ZZ2 1ZZ')
         ) AS addresses(unique_id, address_concat, postcode)
-    """,
-        params={"name": target_name, "source_name": source_name},
-    )
+    """)
     if prepared_index:
         folder = tmp_path / "canonical"
         prepare_canonical_folder(
@@ -619,24 +609,32 @@ def test_stage_executes_local_key_comparison(
         stages=[stage],
     ).match()
     raw = result._splink_predictions()
-    target = raw.filter(
-        "unique_id_l = '001' AND clean_full_address_l LIKE '% 54 TEST ROAD'"
-    )
     comparison = next(
         comparison
         for comparison in _get_model_settings_dict()["comparisons"]
         if comparison["output_column_name"] == "postcode_distinguishing_name"
     )
-    level = next(
-        level
-        for level in comparison["comparison_levels"]
-        if level["label_for_charts"] == expected_level
-    )
-    expected_bf = level["m_probability"] / level["u_probability"] if prepared_index else 1
-    (actual,) = (
-        target.select("pow(2, mw_postcode_distinguishing_name)").limit(1).fetchall()
-    )
-    assert actual == pytest.approx((expected_bf,))
+    for source_id, canonical_id, expected_level in (
+        ("phrase", "001", "Unique leading property-name phrase"),
+        ("spacing", "003", "Unique joined split property name in postcode"),
+    ):
+        level = next(
+            level
+            for level in comparison["comparison_levels"]
+            if level["label_for_charts"] == expected_level
+        )
+        expected_bf = (
+            level["m_probability"] / level["u_probability"] if prepared_index else 1
+        )
+        (actual,) = (
+            raw.filter(
+                f"unique_id_r = '{source_id}' AND unique_id_l = '{canonical_id}' "
+                "AND clean_full_address_l LIKE '% 54 TEST ROAD'"
+            )
+            .select("pow(2, mw_postcode_distinguishing_name)")
+            .fetchall()
+        )
+        assert actual == pytest.approx((expected_bf,)), source_id
     assert not any(column.startswith("lk_") for column in raw.columns)
     improved = duck_con.table(stage.improved_predictions_table)
     assert not any(column.startswith("lk_") for column in improved.columns)

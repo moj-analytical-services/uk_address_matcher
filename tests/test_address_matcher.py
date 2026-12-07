@@ -273,7 +273,7 @@ def test_chunked_splink_reuses_and_cleans_canonical_cache(
         ).fetchall() == [(int(matcher.matching_num_chunks == 1),)]
 
     monkeypatch.setattr(matcher, "_register_inverted_index", register_index)
-    expected = matcher.match()
+    expected = None if fail_on_second_chunk else matcher.match()
     cached_files = []
     original_get_linker = splink_model._get_linker
 
@@ -309,16 +309,15 @@ def test_chunked_splink_reuses_and_cleans_canonical_cache(
 
     monkeypatch.setattr(splink_model, "_get_linker", get_linker)
     matcher.matching_num_chunks = 3
-    if fail_on_second_chunk:
+    if expected is None:
         with pytest.raises(RuntimeError, match="stop on second chunk"):
             matcher.match()
     else:
-        actual = matcher.match()
-        stable_columns = "* EXCLUDE (ukam_address_id, canonical_ukam_address_id)"
-        assert actual.matches().select(stable_columns).order("ALL").fetchall() == (
-            expected.matches().select(stable_columns).order("ALL").fetchall()
-        )
-        actual.close()
+        with expected, matcher.match() as actual:
+            stable_columns = "* EXCLUDE (ukam_address_id, canonical_ukam_address_id)"
+            assert actual.matches().select(stable_columns).order("ALL").fetchall() == (
+                expected.matches().select(stable_columns).order("ALL").fetchall()
+            )
     assert len(cached_files) > 1
     assert len(set(cached_files)) == 1
     assert all(not path.exists() for path, _ in cached_files)
@@ -331,7 +330,6 @@ def test_chunked_splink_reuses_and_cleans_canonical_cache(
         ).fetchall()
         == []
     )
-    expected.close()
 
 
 def test_chunked_canonical_count_refreshes_between_matches(con, canonical_data):
