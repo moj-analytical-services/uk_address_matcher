@@ -1,11 +1,11 @@
 import math
 
 import pytest
-from splink import DuckDBAPI, SettingsCreator
+from splink import DuckDBAPI, SettingsCreator, block_on
 from splink.comparison_level_library import CustomLevel
 from splink.internals.testing import is_in_level
 
-from uk_address_matcher import AddressMatcher
+from uk_address_matcher import AddressMatcher, SplinkStage
 from uk_address_matcher.cleaning.chunking_strategies import prepare_data_for_matching
 from uk_address_matcher.cleaning.steps.roadlike_places import add_road_blocking_features
 from uk_address_matcher.linking_model.splink_model import (
@@ -664,6 +664,33 @@ def test_linker_keeps_inferred_road_scoring_with_additional_blocking_rules(duck_
     assert "l.road_1_norm = r.road_1_norm" in rule_text
     assert "inferred_road" in comparison_columns
     assert "inferred_road_top_2" not in comparison_columns
+
+
+def test_splink_stage_preserves_postcode_only_custom_blocking(duck_con):
+    canonical = duck_con.sql("""
+        SELECT * FROM (VALUES
+            ('same-postcode', '12 HIGH STREET', 'AB1 2CD'),
+            ('different-postcode', '12 HIGH STREET', 'XY1 2CD')
+        ) AS rows(unique_id, address_concat, postcode)
+    """)
+    messy = duck_con.sql("""
+        SELECT 'source' AS unique_id, '12 HIGH ST' AS address_concat,
+            'AB1 2CD' AS postcode
+    """)
+    settings = _get_production_model_settings().create_settings_dict("duckdb")
+    settings["blocking_rules_to_generate_predictions"] = [
+        block_on("postcode").get_blocking_rule("duckdb").as_dict()
+    ]
+    stage = SplinkStage(
+        custom_splink_settings=SettingsCreator.from_path_or_dict(settings)
+    )
+
+    with AddressMatcher(
+        canonical, messy, con=duck_con, stages=[stage], show_progress="off"
+    ).match() as result:
+        assert result._splink_predictions().select("unique_id_l").fetchall() == [
+            ("same-postcode",)
+        ]
 
 
 def test_packaged_model_includes_postcode_district_recovery_rules():

@@ -743,12 +743,13 @@ def _get_linker(
         )
 
     if not include_full_postcode_block:
-        brs = [
-            br
-            for br in brs
-            if br["blocking_rule"]
-            != block_on("postcode").get_blocking_rule("duckdb").blocking_rule_sql
-        ]
+        postcode_rule_sql = (
+            block_on("postcode").get_blocking_rule("duckdb").blocking_rule_sql
+        )
+        filtered_rules = [br for br in brs if br["blocking_rule"] != postcode_rule_sql]
+        # An empty rule list would make Splink compare every pair.
+        if filtered_rules or additional_blocking_rules or using_bundled_settings:
+            brs = filtered_rules
 
     if not include_outside_postcode_block:
         brs = [block_on("postcode").get_blocking_rule("duckdb").as_dict()]
