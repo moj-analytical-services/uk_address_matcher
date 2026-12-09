@@ -30,8 +30,8 @@ from uk_address_matcher.cleaning.steps.inverted_index import (
     TRIGRAM_SINGLETON_DISTRICT_INDEX,
 )
 from uk_address_matcher.cleaning.steps.minhash import (
+    _WORD_MINHASH_CONFIG,
     _hash_fingerprint,
-    _word_minhash_config,
     _WordMinHash,
 )
 from uk_address_matcher.helpers.canonical_inputs import (
@@ -1386,7 +1386,7 @@ def _load_word_minhash_sidecar(
 
     if not isinstance(manifest, dict):
         raise ValueError("Invalid MinHash manifest; rebuild the prepared folder.")
-    config = _word_minhash_config()
+    config = _WORD_MINHASH_CONFIG.manifest
     compatibility_fields = (
         "format_version",
         "representation",
