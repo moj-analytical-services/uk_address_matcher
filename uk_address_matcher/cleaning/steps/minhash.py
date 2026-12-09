@@ -386,7 +386,7 @@ def _word_minhash_new_blocked_pairs(
                     fallback := p.df < {config.rare_min_document_frequency},
                     frequency := CASE WHEN p.df >= {config.rare_min_document_frequency}
                         THEN p.df ELSE -p.df END,
-                    position := d.position, word := p.word, id := p.word_id
+                    "position" := d.position, word := p.word, id := p.word_id
                 ))).id AS rare
             FROM (
                 SELECT q, variant, unnest(words) AS word,
