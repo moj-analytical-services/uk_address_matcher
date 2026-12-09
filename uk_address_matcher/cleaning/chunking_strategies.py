@@ -1098,9 +1098,7 @@ def _derive_word_minhash(
     *,
     num_of_chunks: int,
     native_storage: bool = False,
-) -> AbstractContextManager[
-    tuple[DuckDBPyRelation, DuckDBPyRelation, dict[str, int | str]]
-]:
+) -> AbstractContextManager[tuple[DuckDBPyRelation, DuckDBPyRelation, dict[str, object]]]:
     aliases = cleaned_addresses.count("*").fetchall()[0][0]
     return _build_word_minhash(
         cleaned_addresses,

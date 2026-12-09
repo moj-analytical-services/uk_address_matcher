@@ -24,7 +24,13 @@ from uk_address_matcher.cleaning.rehydration.token_views import (
 )
 from uk_address_matcher.cleaning.steps.inverted_index import (
     BASE_INDEX_PORTFOLIO,
+    MESSY_INVERTED_INDEX_LOOKUP_STRATEGIES,
     TRIGRAM_SINGLETON_DISTRICT_INDEX,
+)
+from uk_address_matcher.cleaning.steps.minhash import (
+    _hash_fingerprint,
+    _word_minhash_config,
+    _WordMinHash,
 )
 from uk_address_matcher.helpers.canonical_inputs import (
     normalise_and_validate_raw_canonical,
@@ -533,7 +539,7 @@ def _build_manifest(
     files_meta: dict[str, dict[str, object]],
     row_counts: dict[str, int],
     preparation_options: dict[str, object],
-    minhash: dict[str, int | str],
+    minhash: dict[str, object],
 ) -> dict[str, object]:
     """Build the manifest payload shared by local and remote writers."""
     from uk_address_matcher import __version__
@@ -542,6 +548,8 @@ def _build_manifest(
         {
             "name": strategy.name,
             "maximum_posting_size": strategy.maximum_posting_size,
+            "key_generator": strategy.key_generator.name,
+            "keys_sql_expr": strategy.keys_sql_expr,
         }
         for strategy in (
             *BASE_INDEX_PORTFOLIO.physical_indexes,
@@ -557,6 +565,24 @@ def _build_manifest(
         "inverted_index_portfolio": {
             "name": BASE_INDEX_PORTFOLIO.name,
             "physical_indexes": physical_indexes,
+            "token_column": "clean_full_address_tokens",
+            "posting_unit": "distinct_canonical_ids",
+            "oversized_postings": "discard",
+            "messy_lookup_strategies": [
+                {
+                    "name": strategy.name,
+                    "source_key_generator": strategy.source_key_generator.name,
+                    "source_keys_sql_expr": strategy.source_key_generator.keys_sql_expr,
+                    "target_index": strategy.target_index.name,
+                    "maximum_posting_size": strategy.maximum_posting_size,
+                    "contributes_signature_evidence": (
+                        strategy.contributes_signature_evidence
+                    ),
+                    "transformation_cost": strategy.transformation_cost,
+                    "lookup_precedence": strategy.lookup_precedence,
+                }
+                for strategy in MESSY_INVERTED_INDEX_LOOKUP_STRATEGIES
+            ],
         },
         "minhash": minhash,
         "files": files_meta,
@@ -1019,7 +1045,7 @@ def _write_manifest_local(
     artefact_columns: dict[str, list[str]],
     row_counts: dict[str, int],
     preparation_options: dict[str, object],
-    minhash: dict[str, int | str],
+    minhash: dict[str, object],
 ) -> None:
     """Write a JSON manifest recording provenance information.
 
@@ -1062,7 +1088,7 @@ def _write_manifest_remote(
     artefact_columns: dict[str, list[str]],
     row_counts: dict[str, int],
     preparation_options: dict[str, object],
-    minhash: dict[str, int | str],
+    minhash: dict[str, object],
 ) -> None:
     """Write a JSON manifest to a remote folder via DuckDB COPY."""
     import duckdb as _duckdb
@@ -1282,3 +1308,60 @@ def load_prepared_canonical_data(
         inverted_index=inverted_index,
         roadlike_places=roadlike_places,
     )
+
+
+def _load_word_minhash_sidecar(
+    folder: str | Path, con: duckdb.DuckDBPyConnection
+) -> _WordMinHash:
+    """Load and validate the optional v2 MinHash sidecar for a prepared folder."""
+    if is_remote_folder_reference(folder):
+        manifest_path = join_remote_path(str(folder), MANIFEST_FILENAME)
+        # The remote manifest writer emits a single JSON record.
+        manifest = json.loads(
+            con.read_json(manifest_path).select("to_json(minhash)").fetchall()[0][0]
+        )
+        word_path = join_remote_path(str(folder), PREPARED_MINHASH_WORDS_FILENAME)
+        index_path = join_remote_path(str(folder), PREPARED_MINHASH_INDEX_FILENAME)
+    else:
+        folder = Path(folder)
+        manifest = json.loads((folder / MANIFEST_FILENAME).read_text()).get("minhash", {})
+        word_path = str(folder / PREPARED_MINHASH_WORDS_FILENAME)
+        index_path = str(folder / PREPARED_MINHASH_INDEX_FILENAME)
+
+    if not isinstance(manifest, dict):
+        raise ValueError("Invalid MinHash manifest; rebuild the prepared folder.")
+    config = _word_minhash_config()
+    compatibility_fields = (
+        "format_version",
+        "representation",
+        "hash",
+        "seed",
+        "weighted_bands",
+        "rows_per_band",
+        "weighting",
+        "weight_document_frequency",
+        "rare_band",
+        "rare_document_frequency",
+        "rare_min_document_frequency",
+        "maximum_posting_size",
+    )
+    bits = manifest.get("word_id_bits")
+    if (
+        any(manifest.get(key) != config[key] for key in compatibility_fields)
+        or manifest.get("hash_fingerprint") != _hash_fingerprint(con)
+        or not isinstance(bits, int)
+        or not 1 <= bits <= 32
+    ):
+        raise ValueError(
+            "Incompatible MinHash sidecar; re-run prepare_canonical_folder() "
+            "with the current UKAM and DuckDB versions."
+        )
+    words = con.read_parquet(word_path)
+    postings = con.read_parquet(index_path)
+    if not {"word", "word_id", "df", "uprn_df"}.issubset(words.columns) or not {
+        "key",
+        "band_mask",
+        "unique_ids",
+    }.issubset(postings.columns):
+        raise ValueError("Invalid MinHash sidecar schema; rebuild the prepared folder.")
+    return _WordMinHash(words, postings, bits)

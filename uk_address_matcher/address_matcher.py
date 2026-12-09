@@ -47,7 +47,10 @@ from uk_address_matcher.logging.progress import (
     resolve_progress_mode,
 )
 from uk_address_matcher.post_linkage.match_result import MatchResult
-from uk_address_matcher.prepare_canonical import load_prepared_canonical_data
+from uk_address_matcher.prepare_canonical import (
+    _load_word_minhash_sidecar,
+    load_prepared_canonical_data,
+)
 from uk_address_matcher.sql_pipeline.helpers import (
     _drop_table_and_registered_aliases,
     _quote_identifier,
@@ -62,6 +65,8 @@ if TYPE_CHECKING:
     from uk_address_matcher.sql_pipeline.runner import DebugOptions
 
 logger = logging.getLogger("uk_address_matcher")
+
+_MINHASH_MATCHING_PROMOTED = False
 
 
 def _default_stages() -> list[MatchingStage]:
@@ -357,6 +362,15 @@ class AddressMatcher:
         for stage in self.stages:
             if isinstance(stage, SplinkStage):
                 stage.roadlike_places = self._roadlike_places
+                stage._word_minhash = None
+                if _MINHASH_MATCHING_PROMOTED and stage.include_outside_postcode_block:
+                    if not isinstance(self._raw_canonical, (str, Path)):
+                        raise ValueError(
+                            "MinHash blocking requires a prepared canonical folder."
+                        )
+                    stage._word_minhash = _load_word_minhash_sidecar(
+                        self._raw_canonical, self.con
+                    )
 
     def _resolve_messy_data(self, *, show_progress: ShowProgress | None = None) -> None:
         """Cleans messy data, reusing the canonical term frequencies and index."""
