@@ -327,7 +327,7 @@ def test_wrong_postcode_recovery_end_to_end(tmp_path):
                 messy,
                 con=con,
                 matching_num_chunks=chunks,
-                stages=[SplinkStage(final_match_weight_threshold=-20)],
+                stages=[SplinkStage(minimum_match_weight=-20)],
                 canonical_address_filter=canonical_filter,
             ).match()
             try:

@@ -15,12 +15,12 @@ from uk_address_matcher.cleaning.local_keys import (
     prepare_source_local_keys,
 )
 from uk_address_matcher.cleaning.steps.token_parsing import _derive_local_key_tokens
-from uk_address_matcher.linking_model.matching.stages.splink import (
-    _preserve_anchored_name_aliases as preserve_anchored_name_aliases,
-)
 from uk_address_matcher.linking_model.splink_model import (
     _align_postcode_name_columns,
     _get_model_settings_dict,
+)
+from uk_address_matcher.post_linkage.distinguishing_features.name_aliases import (
+    _preserve_anchored_name_aliases as preserve_anchored_name_aliases,
 )
 from uk_address_matcher.sql_pipeline.runner import create_sql_pipeline
 
@@ -598,10 +598,12 @@ def test_stage_executes_local_key_comparison(duck_con, tmp_path, prepared_index)
         )
         canonical = folder
     stage = SplinkStage(
-        include_full_postcode_block=True,
-        predict_threshold_match_weight=-100,
         retain_intermediate_calculation_columns=True,
     )
+    stage._include_full_postcode_block = True
+    stage._include_outside_postcode_block = False
+    stage._predict_threshold_match_weight = -100
+    duck_con.execute("CREATE TEMP TABLE __ukam__name_existing AS SELECT 42 AS value")
     result = AddressMatcher(
         con=duck_con,
         addresses_to_match=source,
@@ -641,18 +643,17 @@ def test_stage_executes_local_key_comparison(duck_con, tmp_path, prepared_index)
     assert (
         duck_con.sql("""
         SELECT view_name FROM duckdb_views()
-        WHERE view_name LIKE 'local_key_source_names%'
+        WHERE temporary AND (
+            starts_with(view_name, '__ukam__name_')
+            OR starts_with(view_name, '__ukam_source_local_keys_')
+        )
     """).fetchall()
         == []
     )
-    assert (
-        duck_con.sql("""
+    assert duck_con.sql("""
         SELECT table_name FROM duckdb_tables()
-        WHERE table_name LIKE '__ukam__name_alias_exclusions_%'
-            OR table_name LIKE '__ukam__name_source_features_%'
-    """).fetchall()
-        == []
-    )
+    WHERE temporary AND starts_with(table_name, '__ukam__name_')
+    """).fetchall() == [("__ukam__name_existing",)]
 
 
 @pytest.mark.parametrize(

@@ -1,14 +1,43 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 from uk_address_matcher.cleaning.steps.token_parsing import _derive_local_key_tokens
-from uk_address_matcher.sql_pipeline.helpers import _uid
+from uk_address_matcher.sql_pipeline.helpers import _quote_identifier, _uid
 from uk_address_matcher.sql_pipeline.runner import create_sql_pipeline
 from uk_address_matcher.sql_pipeline.steps import CTEStep, pipeline_stage
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     import duckdb
+
+
+@contextmanager
+def _local_key_workspace(con: duckdb.DuckDBPyConnection) -> Iterator[None]:
+    """Keep local-name intermediates alive until candidate scores are materialised."""
+
+    def temporary_names() -> set[tuple[str, str]]:
+        return set(
+            con.sql("""
+            SELECT 'VIEW', view_name FROM duckdb_views()
+            WHERE temporary AND (
+                starts_with(view_name, '__ukam__name_')
+                OR starts_with(view_name, '__ukam_source_local_keys_')
+            )
+            UNION ALL
+            SELECT 'TABLE', table_name FROM duckdb_tables()
+            WHERE temporary AND starts_with(table_name, '__ukam__name_')
+        """).fetchall()
+        )
+
+    existing = temporary_names()
+    try:
+        yield
+    finally:
+        for kind, name in temporary_names() - existing:
+            con.execute(f"DROP {kind} temp.main.{_quote_identifier(name)}").fetchall()
 
 
 def _canonical_local_key_gate(prefix: str) -> str:
@@ -252,7 +281,7 @@ def add_local_key_features(
             SELECT unique_id, postcode, clean_full_address
             FROM "{canonical_input}"
             WHERE postcode IN (SELECT postcode FROM "{spacing_table}")
-        """)
+        """).set_alias(f"__ukam__name_spacing_source_{uid}")
         spacing_tokens = create_sql_pipeline(
             con,
             input_rel=spacing_source,

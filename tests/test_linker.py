@@ -1,22 +1,20 @@
 import math
 
 import pytest
-from splink import DuckDBAPI, SettingsCreator
+from splink import DuckDBAPI, SettingsCreator, block_on
 from splink.comparison_level_library import CustomLevel
 from splink.internals.testing import is_in_level
 
-from uk_address_matcher import AddressMatcher
+from uk_address_matcher import AddressMatcher, SplinkStage
 from uk_address_matcher.cleaning.chunking_strategies import prepare_data_for_matching
 from uk_address_matcher.cleaning.steps.roadlike_places import add_road_blocking_features
-from uk_address_matcher.linking_model.matching.stages.splink import (
-    _prepare_inferred_road_scoring_features,
-)
 from uk_address_matcher.linking_model.splink_model import (
     _align_address_structure_feature_columns,
     _align_clean_address_token_columns,
     _align_distinguishing_token_columns,
     _align_name_words_columns,
     _align_numeric_range_columns,
+    _align_road_key_columns,
     _get_linker,
     _get_model_settings_dict,
     _get_production_model_settings,
@@ -430,39 +428,12 @@ def test_legacy_canonical_gets_neutral_inferred_road_columns(duck_con):
     messy = duck_con.sql("SELECT 1 AS unique_id, '12 HIGH STREET' AS address_concat")
     canonical = duck_con.sql("SELECT 2 AS unique_id, '12 HIGH STREET' AS address_concat")
 
-    aligned_messy, aligned_canonical = _prepare_inferred_road_scoring_features(
-        duck_con,
-        messy,
-        canonical,
-    )
+    aligned_messy, aligned_canonical = _align_road_key_columns(messy, canonical)
 
     assert (aligned_messy.project("road_1_norm").limit(1).fetchall())[0] == (None,)
     assert (aligned_canonical.project("road_1_norm").limit(1).fetchall())[0] == (None,)
     assert str(aligned_messy.types[-1]) == "VARCHAR"
     assert str(aligned_canonical.types[-1]) == "VARCHAR"
-
-
-def test_inferred_road_artifact_loads_canonical_road_key(duck_con, tmp_path):
-    road_keys_path = tmp_path / "road_keys.parquet"
-    duck_con.execute(
-        "COPY (SELECT 20 AS ukam_address_id, 'HIGH STREET' AS road_1_norm, "
-        "'E8' AS unused_outward_postcode) "
-        f"TO '{road_keys_path}' (FORMAT PARQUET)"
-    ).fetchall()
-    messy = duck_con.sql("SELECT 1 AS unique_id, 'HIGH STREET'::VARCHAR AS road_1_norm")
-    canonical = duck_con.sql("SELECT 2 AS unique_id, 20 AS ukam_address_id")
-
-    _, aligned_canonical = _prepare_inferred_road_scoring_features(
-        duck_con,
-        messy,
-        canonical,
-        canonical_road_keys_path=str(road_keys_path),
-    )
-
-    assert (aligned_canonical.project("road_1_norm").limit(1).fetchall())[0] == (
-        "HIGH STREET",
-    )
-    assert "outward_postcode" not in aligned_canonical.columns
 
 
 def test_packaged_numberless_comparison_omits_reordered_token_level():
@@ -693,6 +664,33 @@ def test_linker_keeps_inferred_road_scoring_with_additional_blocking_rules(duck_
     assert "l.road_1_norm = r.road_1_norm" in rule_text
     assert "inferred_road" in comparison_columns
     assert "inferred_road_top_2" not in comparison_columns
+
+
+def test_splink_stage_preserves_postcode_only_custom_blocking(duck_con):
+    canonical = duck_con.sql("""
+        SELECT * FROM (VALUES
+            ('same-postcode', '12 HIGH STREET', 'AB1 2CD'),
+            ('different-postcode', '12 HIGH STREET', 'XY1 2CD')
+        ) AS rows(unique_id, address_concat, postcode)
+    """)
+    messy = duck_con.sql("""
+        SELECT 'source' AS unique_id, '12 HIGH ST' AS address_concat,
+            'AB1 2CD' AS postcode
+    """)
+    settings = _get_production_model_settings().create_settings_dict("duckdb")
+    settings["blocking_rules_to_generate_predictions"] = [
+        block_on("postcode").get_blocking_rule("duckdb").as_dict()
+    ]
+    stage = SplinkStage(
+        custom_splink_settings=SettingsCreator.from_path_or_dict(settings)
+    )
+
+    with AddressMatcher(
+        canonical, messy, con=duck_con, stages=[stage], show_progress="off"
+    ).match() as result:
+        assert result._splink_predictions().select("unique_id_l").fetchall() == [
+            ("same-postcode",)
+        ]
 
 
 def test_packaged_model_includes_postcode_district_recovery_rules():

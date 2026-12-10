@@ -64,9 +64,7 @@ matcher = AddressMatcher(
         ExactMatchStage(),
         PeeledAddressStage(),
         SplinkStage(
-            predict_threshold_match_weight=-20,
-            final_match_weight_threshold=12,
-            include_full_postcode_block=True,
+            minimum_match_weight=12,
             retain_intermediate_calculation_columns=True,
         ),
     ],
