@@ -74,6 +74,13 @@ Use `uv` for local development commands, such as `uv sync` and
 [development notes](readme.md#development) and
 [security checks](security/README.md) for further setup guidance.
 
+For a quicker local run, use `uv run --group model-training --group security pytest -m "not e2e and not slow"`.
+Use `e2e` for complete application workflows and `slow` for expensive tests
+identified with `pytest --durations=25`. Neither marker skips tests by default.
+The primary Python CI job runs all non-labelling tests, including both marked
+groups; the Python and DuckDB compatibility jobs skip them. Labelling tests,
+including Chromium, still run in their dedicated workflow.
+
 PR workflows from external forks require approval before they run. This approval
 allows CI to execute; it is not approval to merge or permission to change
 maintainer-owned security controls. Do not disable checks or change security

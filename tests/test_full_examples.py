@@ -3,10 +3,12 @@ import subprocess
 import sys
 
 import duckdb
+import pytest
 
 from uk_address_matcher import AddressMatcher, ExactMatchStage, SplinkStage
 
 
+@pytest.mark.e2e
 def test_example_matching():
     env = os.environ.copy()
 
