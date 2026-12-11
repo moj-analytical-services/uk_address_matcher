@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
+from uk_address_matcher.run_modes import _DEFAULTS, _RunProfile
 from uk_address_matcher.sql_pipeline.steps import CTEStep, pipeline_stage
 
-BASE_POSTING_CAP = 20
+BASE_POSTING_CAP = _DEFAULTS.posting_cap
 
 
 @dataclass(frozen=True)
@@ -267,6 +268,25 @@ MESSY_INVERTED_INDEX_LOOKUP_STRATEGIES = [
     SKIP1_TRIGRAM_LOOKUP,
     SKIP2_TRIGRAM_LOOKUP,
 ]
+
+
+def _physical_indexes(profile: _RunProfile) -> list[PhysicalIndexStrategy]:
+    return [
+        replace(index, maximum_posting_size=profile.posting_cap)
+        for index in DEFAULT_INDEXING_STRATEGIES
+    ]
+
+
+def _messy_lookup_strategies(profile: _RunProfile) -> list[InvertedIndexLookupStrategy]:
+    indexes = {index.name: index for index in _physical_indexes(profile)}
+    if profile.postcode_features:
+        indexes[TRIGRAM_SINGLETON_DISTRICT_INDEX.name] = TRIGRAM_SINGLETON_DISTRICT_INDEX
+    return [
+        replace(strategy, target_index=indexes[strategy.target_index.name])
+        for strategy in MESSY_INVERTED_INDEX_LOOKUP_STRATEGIES
+        if strategy.target_index.name in indexes
+        and (profile.skipped_ngrams or not strategy.transformation_cost)
+    ]
 
 
 def _derive_district_singleton_trigrams():

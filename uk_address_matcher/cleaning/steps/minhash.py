@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from uk_address_matcher.cleaning.materialisation import (
@@ -11,6 +11,7 @@ from uk_address_matcher.cleaning.materialisation import (
     _parquet_preserves_type,
 )
 from uk_address_matcher.cleaning.steps.inverted_index import _token_array_expression
+from uk_address_matcher.run_modes import _DEFAULTS, _RunProfile
 from uk_address_matcher.sql_pipeline.helpers import _uid
 
 if TYPE_CHECKING:
@@ -21,7 +22,7 @@ if TYPE_CHECKING:
 class _WordMinHashConfig:
     format_version: int = 2
     seed: int = 20261201
-    weighted_bands: int = 4
+    weighted_bands: int = _DEFAULTS.minhash_bands
     maximum_posting_size: int = 5
     rare_min_document_frequency: int = 3
     min_fuzzy_word_length: int = 5
@@ -29,7 +30,7 @@ class _WordMinHashConfig:
     minimum_target_frequency_ratio: int = 3
     max_fuzzy_alternatives: int = 8
     maximum_fuzzy_variants_per_query: int = 16
-    max_new_uprns_per_query: int = 2
+    max_new_uprns_per_query: int = _DEFAULTS.minhash_candidates
     minimum_retrieval_score: float = 1.5
     splink_match_key: str = "99"
     unknown_word_penalty: float = 0.15
@@ -79,14 +80,25 @@ class _WordMinHashConfig:
 _WORD_MINHASH_CONFIG = _WordMinHashConfig()
 
 
-def _hash_fingerprint(con: DuckDBPyConnection) -> str:
+def _minhash_config(profile: _RunProfile) -> _WordMinHashConfig:
+    return replace(
+        _WORD_MINHASH_CONFIG,
+        weighted_bands=profile.minhash_bands,
+        max_new_uprns_per_query=profile.minhash_candidates,
+    )
+
+
+def _hash_fingerprint(
+    con: DuckDBPyConnection, config: _WordMinHashConfig = _WORD_MINHASH_CONFIG
+) -> str:
     # DuckDB's hash implementation may change across versions.
-    seed = _WORD_MINHASH_CONFIG.seed
+    seed = config.seed
     return str(con.sql(f"SELECT hash({seed}, 0, 0, 'UKAM_MINHASH')").fetchall()[0][0])
 
 
-def _word_minhash_priorities_sql(words: str, word_id_bits: int) -> str:
-    config = _WORD_MINHASH_CONFIG
+def _word_minhash_priorities_sql(
+    words: str, word_id_bits: int, config: _WordMinHashConfig
+) -> str:
     ranks = ", ".join(
         f"((row_number() OVER (ORDER BY races[{i}], word, word_id))::UBIGINT "
         f"<< {word_id_bits}) | word_id AS rank_{i}"
@@ -111,10 +123,12 @@ class _WordMinHash:
     words: DuckDBPyRelation
     postings: DuckDBPyRelation
     word_id_bits: int
+    config: _WordMinHashConfig = _WORD_MINHASH_CONFIG
 
 
-def _word_minhash_keys_sql(source: str, priorities: str, word_id_bits: int) -> str:
-    config = _WORD_MINHASH_CONFIG
+def _word_minhash_keys_sql(
+    source: str, priorities: str, word_id_bits: int, config: _WordMinHashConfig
+) -> str:
     word_id_mask = (1 << word_id_bits) - 1
     winners = ", ".join(
         f"(min(p.rank_{i}) & {word_id_mask})"
@@ -154,9 +168,9 @@ def _build_word_minhash(
     aliases: int,
     chunk_size: int,
     native_storage: bool,
+    config: _WordMinHashConfig = _WORD_MINHASH_CONFIG,
 ) -> Iterator[tuple[DuckDBPyRelation, DuckDBPyRelation, dict[str, object]]]:
     """Build the compact R07+R15 sidecar from canonical token arrays."""
-    config = _WORD_MINHASH_CONFIG
     token_column = (
         "clean_full_address_tokens"
         if "clean_full_address_tokens" in cleaned_addresses.columns
@@ -210,7 +224,7 @@ def _build_word_minhash(
         # Rank once per word, including tie-breaks. The low bits carry the
         # winner's word ID so each alias only needs scalar minimums.
         materialise(
-            con.sql(_word_minhash_priorities_sql(words_name, word_id_bits)),
+            con.sql(_word_minhash_priorities_sql(words_name, word_id_bits, config)),
             priorities,
         )
         cap_probe = config.maximum_posting_size + 1
@@ -220,7 +234,9 @@ def _build_word_minhash(
                 f"(FROM {source_sql} WHERE ukam_address_id BETWEEN "
                 f"{batch * chunk_size + 1} AND {(batch + 1) * chunk_size})"
             )
-            keys_sql = _word_minhash_keys_sql(batch_source, priorities, word_id_bits)
+            keys_sql = _word_minhash_keys_sql(
+                batch_source, priorities, word_id_bits, config
+            )
             # Keep one more than the cap so an oversized bucket stays oversized
             # when all batches are merged and duplicate IDs are removed.
             partial_keys_sql = f"""
@@ -280,7 +296,7 @@ def _build_word_minhash(
             | {
                 "canonical_aliases": aliases,
                 "word_id_bits": word_id_bits,
-                "hash_fingerprint": _hash_fingerprint(con),
+                "hash_fingerprint": _hash_fingerprint(con, config),
             },
         )
 
@@ -297,7 +313,7 @@ def _word_minhash_new_blocked_pairs(
     Spelling variants and alternate hash winners affect retrieval only. Stock
     candidates and the original features used by Splink are left untouched.
     """
-    config = _WORD_MINHASH_CONFIG
+    config = sidecar.config
     bits = sidecar.word_id_bits
     mask = (1 << bits) - 1
     ranks = ", ".join(
@@ -328,7 +344,7 @@ def _word_minhash_new_blocked_pairs(
         WITH dictionary AS MATERIALIZED (
             SELECT * FROM ({sidecar.words.sql_query()})
         ), priorities AS MATERIALIZED (
-            {_word_minhash_priorities_sql("dictionary", bits)}
+            {_word_minhash_priorities_sql("dictionary", bits, config)}
         ), source AS MATERIALIZED (
             SELECT * FROM ({source_sql.sql_query()})
         ), query_words AS (

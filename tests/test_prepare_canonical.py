@@ -4,7 +4,7 @@ import json
 import logging
 import shutil
 import tempfile
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -35,6 +35,7 @@ from uk_address_matcher.prepare_canonical import (
     MAX_CHUNK_COUNT,
     _coerce_prepare_input_to_relation,
     _PreparedCanonical,
+    _read_preparation_options,
     _rehydrate_canonical_addresses,
     load_prepared_canonical_data,
 )
@@ -1227,7 +1228,11 @@ def test_prepared_canonical_schema_matches_debug_option(
     )
     assert actual_clean_address_views == expected_clean_address_views
     assert canonical_relation.count("*").fetchall()[0][0] == 3
-    assert manifest["preparation_options"] == {"add_debug_features": add_debug_features}
+    assert manifest["preparation_options"] == {
+        "add_debug_features": add_debug_features,
+        "preparation_mode": "medium",
+        "feature_profile_version": 1,
+    }
 
     for canonical_path in canonical_paths:
         relative_name = str(canonical_path.relative_to(tmp_path))
@@ -1709,9 +1714,11 @@ def test_prepare_remote_csv_input_writes_remote_output(
         for call in con.execute.call_args_list
         if len(call.args) > 1 and "preparation_options" in str(call.args[0])
     ]
-    assert manifest_parameters[0][4] == json.dumps(
-        {"add_debug_features": add_debug_features}
-    )
+    assert json.loads(manifest_parameters[0][4]) == {
+        "add_debug_features": add_debug_features,
+        "preparation_mode": "medium",
+        "feature_profile_version": 1,
+    }
     assert (
         json.loads(manifest_parameters[0][7])["index_file"]
         == "ukam_minhash_index.parquet"
@@ -1834,9 +1841,11 @@ def test_prepare_remote_output_writes_chunked_paths(
         for call in con.execute.call_args_list
         if len(call.args) > 1 and "preparation_options" in str(call.args[0])
     ]
-    assert manifest_parameters[0][4] == json.dumps(
-        {"add_debug_features": add_debug_features}
-    )
+    assert json.loads(manifest_parameters[0][4]) == {
+        "add_debug_features": add_debug_features,
+        "preparation_mode": "medium",
+        "feature_profile_version": 1,
+    }
 
 
 def test_prepared_canonical_chunks_are_compression_sorted_and_use_parquet_v2(
@@ -1983,7 +1992,7 @@ def test_manifest_contains_expected_fields(prepared_folder):
     assert manifest["row_counts"]["canonical_output_chunks"] == 1
     assert manifest["row_counts"]["roadlike_places"] > 0
     assert manifest["row_counts"]["district_endings"] == 0
-    assert manifest["preparation_options"] == {"add_debug_features": False}
+    assert manifest["preparation_options"]["add_debug_features"] is False
 
     # Per-file metadata
     assert "files" in manifest
@@ -2219,6 +2228,16 @@ def test_load_remote_folder_reads_chunked_layout_and_applies_filter(has_profile)
     addresses_rel.filter.assert_called_once_with("postcode = 'SW1A2AA'")
 
 
+def test_read_remote_preparation_profile(con, tmp_path):
+    options = {"preparation_mode": "high", "feature_profile_version": 1}
+    manifest_path = tmp_path / "ukam_manifest.json"
+    manifest_path.write_text(json.dumps({"preparation_options": options}))
+    remote_con = MagicMock()
+    remote_con.read_json.return_value = con.read_json(str(manifest_path))
+
+    assert _read_preparation_options("s3://test-bucket/prepared", remote_con) == options
+
+
 def test_load_remote_folder_reads_single_dataset_directory_layout():
     folder_uri = "s3://test-bucket/prepared"
 
@@ -2446,13 +2465,18 @@ def test_collated_folder_input_uses_native_storage(
     assert (tmp_path / "ukam_manifest.json").exists()
 
 
-def test_minhash_novel_candidates_expand_aliases_and_cap_uprns(con):
+@pytest.mark.parametrize("memory_limit", ["1GB", "-1"])
+def test_minhash_batches_keep_stock_pairs_and_cap_novel_uprns(
+    con, monkeypatch, memory_limit
+):
     from uk_address_matcher.cleaning.steps.minhash import (
         _build_word_minhash,
-        _word_minhash_new_blocked_pairs,
         _WordMinHash,
     )
+    from uk_address_matcher.linking_model.matching.stages import splink
 
+    con.execute("SET memory_limit = ?", [memory_limit])
+    monkeypatch.setattr(splink, "_MINHASH_BATCH_ROWS_PER_GB", 1)
     canonical = con.sql("""
         SELECT * FROM (VALUES
             (1, 'A', ['CHURCH']), (2, 'B', ['CHURCH']),
@@ -2461,21 +2485,35 @@ def test_minhash_novel_candidates_expand_aliases_and_cap_uprns(con):
         ) t(ukam_address_id, unique_id, clean_full_address_tokens)
     """)
     source = con.sql("""
-        SELECT 12 AS ukam_address_id, ['CHURHC'] AS clean_full_address_tokens
+        SELECT * FROM (VALUES (12, ['CHURHC']), (14, ['CHURHC']))
+            t(ukam_address_id, clean_full_address_tokens)
     """)
     stock = con.sql("""
-        SELECT '0' AS match_key, 'c_-__-1' AS join_key_l, 'm_-__-12' AS join_key_r
+        SELECT * FROM (VALUES
+            ('0', 'c_-__-1', 'm_-__-12'), ('0', 'c_-__-4', 'm_-__-14')
+        ) t(match_key, join_key_l, join_key_r)
     """)
-    with _build_word_minhash(
-        canonical, con, aliases=5, chunk_size=2, native_storage=False
-    ) as (words, postings, info):
+    with (
+        _build_word_minhash(
+            canonical, con, aliases=5, chunk_size=2, native_storage=False
+        ) as (words, postings, info),
+        ExitStack() as workspace,
+    ):
         sidecar = _WordMinHash(words, postings, info["word_id_bits"])
-        pairs = _word_minhash_new_blocked_pairs(con, source, canonical, stock, sidecar)
-        assert pairs.order("join_key_l").fetchall() == [
+        combined = splink._materialise_minhash_blocked_pairs(
+            con, source, canonical, stock, sidecar, workspace
+        )
+        assert con.table(combined).order("join_key_r, join_key_l").fetchall() == [
+            ("0", "c_-__-1", "m_-__-12"),
             ("99", "c_-__-2", "m_-__-12"),
             ("99", "c_-__-3", "m_-__-12"),
             ("99", "c_-__-4", "m_-__-12"),
+            ("99", "c_-__-1", "m_-__-14"),
+            ("99", "c_-__-2", "m_-__-14"),
+            ("99", "c_-__-3", "m_-__-14"),
+            ("0", "c_-__-4", "m_-__-14"),
         ]
+    assert (combined,) not in con.sql("SHOW TABLES").fetchall()
 
 
 @pytest.mark.parametrize(
@@ -2535,3 +2573,103 @@ def test_minhash_rejects_old_sidecar(con, prepared_folder):
     path.write_text(json.dumps(manifest))
     with pytest.raises(ValueError, match="Incompatible MinHash sidecar"):
         _load_word_minhash_sidecar(prepared_folder, con)
+
+
+@pytest.mark.parametrize(
+    ("preparation_mode", "allowed_modes", "bands"),
+    [
+        ("low", {"low"}, 0),
+        ("medium", {"low", "medium"}, 4),
+        ("high", {"low", "medium", "high"}, 6),
+    ],
+)
+def test_run_modes_prepare_and_match(
+    con, tmp_path, monkeypatch, preparation_mode, allowed_modes, bands
+):
+    canonical = con.sql("""
+        SELECT 'A' AS unique_id, 'CHURCH' AS address_concat, 'SW1A 1AA' AS postcode
+    """)
+    prepare_canonical_folder(
+        canonical,
+        tmp_path,
+        con=con,
+        preparation_mode=preparation_mode,
+        show_progress="off",
+    )
+    manifest_path = tmp_path / "ukam_manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    assert manifest["preparation_options"]["preparation_mode"] == preparation_mode
+    assert (tmp_path / DISTRICT_ENDINGS_FILENAME).exists() == bool(bands)
+    assert (tmp_path / "ukam_minhash_index.parquet").exists() == bool(bands)
+    if preparation_mode == "low":
+        prepared = load_prepared_canonical_data(tmp_path, con)
+        assert prepared.roadlike_places is None
+        assert {
+            "local_key_index",
+            "road_1_norm",
+            "distinguishing_adj_start_tokens",
+        }.isdisjoint(prepared.addresses.columns)
+        assert manifest["minhash"] == {}
+        assert {
+            s["name"]
+            for s in manifest["inverted_index_portfolio"]["messy_lookup_strategies"]
+        } == {"trigram", "bigram"}
+    else:
+        assert manifest["minhash"]["weighted_bands"] == bands
+
+    source = con.sql("""
+        SELECT 'Q' AS unique_id, 'CHURHC' AS address_concat, NULL::VARCHAR AS postcode
+    """)
+    monkeypatch.setattr(SplinkStage, "_predict_threshold_match_weight", -100)
+    for mode in ("low", "medium", "high"):
+        stage = SplinkStage()
+        matcher = AddressMatcher(
+            canonical_addresses=tmp_path,
+            addresses_to_match=source,
+            con=con,
+            stages=[stage],
+            run_mode=mode,
+            show_progress="off",
+        )
+        if mode not in allowed_modes:
+            with pytest.raises(ValueError, match=f"Cannot run in '{mode}' mode"):
+                matcher.match()
+            continue
+        with matcher.match():
+            pairs = con.table(stage.predictions_table).project("match_key").fetchall()
+            assert pairs == ([("99",)] if mode == "high" else [])
+    assert json.loads(manifest_path.read_text()) == manifest
+
+
+def test_high_mode_indexes_larger_postings(con, tmp_path):
+    canonical = con.sql("""
+        SELECT i::VARCHAR AS unique_id, i || ' DEMO ORCHARD ROAD' AS address_concat,
+            'SW' || i || ' 1AA' AS postcode
+        FROM range(1, 26) AS records(i)
+    """)
+    for mode in ("medium", "high"):
+        folder = tmp_path / mode
+        prepare_canonical_folder(
+            canonical, folder, con=con, preparation_mode=mode, show_progress="off"
+        )
+        index = load_prepared_canonical_data(folder, con).inverted_index
+        observed = index.filter("key = 'DEMO ORCHARD ROAD'").project("len(unique_ids)")
+        assert observed.fetchall() == ([(25,)] if mode == "high" else [])
+
+    source = con.sql("""
+        SELECT 'Q' AS unique_id, 'DEMO ORCHARD ROAD' AS address_concat,
+            'SW1 1AA' AS postcode
+    """)
+    folder = tmp_path / "high"
+    for mode in ("low", "medium", "high"):
+        matcher = AddressMatcher(
+            canonical_addresses=folder,
+            addresses_to_match=source,
+            con=con,
+            stages=[ExactMatchStage()],
+            run_mode=mode,
+            show_progress="off",
+        )
+        with matcher.match():
+            counts = matcher._messy_clean.project("len(exploding_unique_ids)").fetchall()
+            assert counts == [({"low": 0, "medium": 1, "high": 25}[mode],)]
