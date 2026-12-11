@@ -245,6 +245,10 @@ class SplinkStage(MatchingStage):
             )
             workspace.callback(_drop_table_and_registered_aliases, con, df_improved.alias)
             df_improved = learned_reranking.learned_reranker_relation(con, df_improved)
+            df_improved = relation_markers.improve_predictions_using_property_roles(
+                df_predict=df_improved,
+                con=con,
+            )
             if self._use_relation_marker_reranker:
                 df_improved = relation_markers.improve_predictions_using_relation_markers(
                     df_predict=df_improved,

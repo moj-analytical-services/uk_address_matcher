@@ -18,6 +18,18 @@ class _AddressVocabulary:
     weak_site_words: tuple[str, ...] = ("FARM", "WOOD", "END", "SIDE", "HALL")
     farm_secondary_roles: tuple[str, ...] = ("COTTAGE", "BARN", "HOUSE", "BUNGALOW")
     annexe_forms: tuple[str, ...] = ("ANNEXE", "ANNEX")
+    # Descriptors that identify a separate property at an address. MAISONETTE is
+    # excluded because councils use it where the gazetteer records a flat.
+    property_roles: tuple[str, ...] = (
+        "ANNEXE",
+        "BUNGALOW",
+        "COTTAGE",
+        "STUDIO",
+        "LODGE",
+        "CARAVAN",
+        "GARAGE",
+        "CHALET",
+    )
     flat_forms: tuple[str, ...] = ("FLAT", "FFLAT")
     residential_sub_premises: tuple[str, ...] = ("APARTMENT", "MAISONETTE", "PENTHOUSE")
     business_sub_premises: tuple[str, ...] = (

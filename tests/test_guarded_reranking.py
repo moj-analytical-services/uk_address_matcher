@@ -13,6 +13,9 @@ from uk_address_matcher.post_linkage.analyse_results import (
 from uk_address_matcher.post_linkage.distinguishing_features.learned_reranking import (
     learned_reranker_relation,
 )
+from uk_address_matcher.post_linkage.distinguishing_features.relation_markers import (
+    improve_predictions_using_property_roles,
+)
 from uk_address_matcher.post_linkage.identify_distinguishing_tokens import (
     _improve_predictions_using_distinguishing_tokens,
     improve_predictions_using_distinguishing_tokens,
@@ -634,3 +637,81 @@ def test_numericless_flag_is_internal_to_cleaned_messy_data() -> None:
         assert stage.best_matches_table is not None
         assert "is_numericless" not in con.table(stage.improved_predictions_table).columns
         assert "is_numericless" not in con.table(stage.best_matches_table).columns
+
+
+def test_property_role_prefers_target_only_among_supported_rivals():
+    con = duckdb.connect()
+    candidates = con.sql("""
+        SELECT *, 10.0 AS match_weight_original, match_weight - 10.0
+            AS mw_adjustment, 0.0 AS learned_reranker_adjustment,
+            'HIGH STREET' AS road_1_norm_l, 'HIGH STREET' AS road_1_norm_r
+        FROM (VALUES
+            (1, 'annex', 'THE ANNEXE 12 HIGH STREET TOWN',
+                'THE ANNEXE 12 HIGH STREET TOWN', 10.0),
+            (1, 'parent', '12 HIGH STREET TOWN',
+                'THE ANNEXE 12 HIGH STREET TOWN', 10.0),
+            (1, 'wrong_number', '13 HIGH STREET TOWN',
+                'THE ANNEXE 12 HIGH STREET TOWN', 10.0),
+            (2, 'solo', 'THE ANNEXE 12 HIGH STREET TOWN',
+                'THE ANNEXE 12 HIGH STREET TOWN', 10.0),
+            (3, 'street', '12 COTTAGE ROAD TOWN',
+                '12 COTTAGE ROAD TOWN', 10.0),
+            (3, 'street_other', '12 ELM ROAD TOWN',
+                '12 COTTAGE ROAD TOWN', 10.0)
+        ) t(ukam_address_id_r, unique_id_l, clean_full_address_l,
+            clean_full_address_r, match_weight)
+    """)
+    result = improve_predictions_using_property_roles(con=con, df_predict=candidates)
+    scores = dict(result.project("unique_id_l, property_role_adjustment").fetchall())
+    assert scores == {
+        "annex": 3.0,
+        "parent": -2.0,
+        "wrong_number": 0.0,
+        "solo": 0.0,
+        "street": 0.0,
+        "street_other": 0.0,
+    }
+    protected = candidates.select("""
+        *, CASE WHEN unique_id_l = 'annex' THEN 1.0 ELSE 0.0 END
+            AS numeric_range_adjustment
+    """)
+    assert improve_predictions_using_property_roles(con=con, df_predict=protected).filter(
+        "property_role_adjustment <> 0"
+    ).count("*").fetchall() == [(0,)]
+
+
+def test_property_role_penalises_unrequested_roles_only_for_role_free_sources():
+    con = duckdb.connect()
+    candidates = con.sql("""
+        SELECT *, 10.0 AS match_weight_original, 0.0 AS mw_adjustment,
+            0.0 AS learned_reranker_adjustment,
+            NULL AS road_1_norm_l, NULL AS road_1_norm_r
+        FROM (VALUES
+            (1, 'bare', 'FERNLEA GLENVIEW TOWN', 'FERNLEA GLENVIEW TOWN', 10.0),
+            (1, 'adds_role', 'FERNLEA COTTAGES GLENVIEW TOWN',
+                'FERNLEA GLENVIEW TOWN', 10.0),
+            (2, 'adds_role_alone', 'ASHBANK COTTAGE GLENVIEW TOWN',
+                'ASHBANK GLENVIEW TOWN', 10.0),
+            -- A trailing role names the property rather than requesting a role.
+            (3, 'named', 'PITSCUR COTTAGE GLENVIEW TOWN',
+                'PITSCUR COTTAGE GLENVIEW TOWN', 10.0),
+            (3, 'named_parent', 'PITSCUR GLENVIEW TOWN',
+                'PITSCUR COTTAGE GLENVIEW TOWN', 10.0),
+            (4, 'maisonette_flat', 'FLAT 4 OAK ROAD TOWN',
+                'MAISONETTE 4 OAK ROAD TOWN', 10.0),
+            (4, 'maisonette_house', '4 OAK ROAD TOWN',
+                'MAISONETTE 4 OAK ROAD TOWN', 10.0)
+        ) t(ukam_address_id_r, unique_id_l, clean_full_address_l,
+            clean_full_address_r, match_weight)
+    """)
+    result = improve_predictions_using_property_roles(con=con, df_predict=candidates)
+    scores = dict(result.project("unique_id_l, property_role_adjustment").fetchall())
+    assert scores == {
+        "bare": 0.0,
+        "adds_role": -3.0,
+        "adds_role_alone": 0.0,
+        "named": 0.0,
+        "named_parent": 0.0,
+        "maisonette_flat": 0.0,
+        "maisonette_house": 0.0,
+    }
