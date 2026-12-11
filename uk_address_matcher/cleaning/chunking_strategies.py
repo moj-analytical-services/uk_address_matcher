@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Collection, Iterator
-from contextlib import closing
+from contextlib import AbstractContextManager, closing
 from pathlib import Path
 from shutil import rmtree
 from tempfile import TemporaryDirectory
@@ -13,7 +13,9 @@ from duckdb import DuckDBPyConnection, DuckDBPyRelation
 from uk_address_matcher.cleaning.local_keys import prepare_canonical_local_keys
 from uk_address_matcher.cleaning.materialisation import (
     _CanonicalIntermediates,
+    _drop_materialised_relation,
     _input_has_collation,
+    _materialise_relation,
     _parquet_preserves_type,
 )
 from uk_address_matcher.cleaning.pipelines import (
@@ -39,6 +41,7 @@ from uk_address_matcher.cleaning.steps.inverted_index import (
     _derive_keys_for_strategy,
     _lookup_keys_in_inverted_index,
 )
+from uk_address_matcher.cleaning.steps.minhash import _build_word_minhash
 from uk_address_matcher.cleaning.steps.roadlike_places import (
     _prepare_roadlike_place_input,
     derive_top_1_road_keys,
@@ -85,48 +88,6 @@ DISTINGUISHING_FEATURE_COLUMNS = (
     "distinguishing_lexical_tokens",
     "distinguishing_token_parts",
 )
-
-
-def _materialise_relation(
-    con: DuckDBPyConnection,
-    relation: DuckDBPyRelation,
-    table_name: str,
-    *,
-    _storage: _CanonicalIntermediates | None = None,
-    append: bool = False,
-    temporary: bool = False,
-    partition_by: str | None = None,
-    order_by: str | None = None,
-) -> DuckDBPyRelation:
-    if not append:
-        _drop_materialised_relation(con, table_name, _storage)
-    if _storage is not None:
-        return _storage.write(
-            relation,
-            table_name,
-            append=append,
-            partition_by=partition_by,
-            order_by=order_by,
-        )
-    if append:
-        relation.insert_into(table_name)
-    else:
-        temporary_sql = "TEMPORARY " if temporary else ""
-        con.execute(
-            f"CREATE {temporary_sql}TABLE {table_name} AS {relation.sql_query()}"
-        ).fetchall()
-    return con.table(table_name)
-
-
-def _drop_materialised_relation(
-    con: DuckDBPyConnection,
-    table_name: str,
-    _storage: _CanonicalIntermediates | None = None,
-) -> None:
-    if _storage is not None:
-        _storage.drop(table_name)
-    else:
-        _drop_table_and_registered_aliases(con, table_name)
 
 
 def _drop_tables_with_prefix(
@@ -1175,6 +1136,25 @@ def _derive_term_frequencies_from_precleaned(
     con.sql(f"DROP TABLE IF EXISTS {result_table}")
     con.sql(tf_sql).create(result_table)
     return con.table(result_table)
+
+
+def _derive_word_minhash(
+    cleaned_addresses: DuckDBPyRelation,
+    con: DuckDBPyConnection,
+    *,
+    num_of_chunks: int,
+    native_storage: bool = False,
+) -> AbstractContextManager[
+    tuple[DuckDBPyRelation, DuckDBPyRelation, dict[str, int | str]]
+]:
+    aliases = cleaned_addresses.count("*").fetchall()[0][0]
+    return _build_word_minhash(
+        cleaned_addresses,
+        con,
+        aliases=aliases,
+        chunk_size=_calculate_chunk_size(aliases, num_of_chunks),
+        native_storage=native_storage,
+    )
 
 
 def _index_keys_have_collation(con: DuckDBPyConnection, keys: DuckDBPyRelation) -> bool:
