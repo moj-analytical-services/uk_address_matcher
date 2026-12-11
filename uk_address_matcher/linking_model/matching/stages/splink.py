@@ -8,6 +8,10 @@ from uk_address_matcher.cleaning.local_keys import (
     _local_key_workspace,
     add_local_key_features,
 )
+from uk_address_matcher.cleaning.steps.minhash import (
+    _word_minhash_new_blocked_pairs,
+    _WordMinHash,
+)
 from uk_address_matcher.linking_model import splink_model
 from uk_address_matcher.linking_model.matching.stages.base_stage import MatchingStage
 from uk_address_matcher.post_linkage import analyse_results
@@ -110,6 +114,9 @@ class SplinkStage(MatchingStage):
     _reranker_bigram_reward_multiplier: ClassVar[float] = 2.2
     _include_full_postcode_block: ClassVar[bool] = False
     _include_outside_postcode_block: ClassVar[bool] = True
+    _word_minhash: _WordMinHash | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     # Populated after find_matches runs — used by MatchResult for inspection
     linker: Linker | None = field(default=None, init=False, repr=False)
@@ -193,6 +200,28 @@ class SplinkStage(MatchingStage):
 
             blocked_pairs = linker.inference.compute_blocked_pairs_for_predict_chunk()
             owned_frames.append(blocked_pairs)
+            if self._word_minhash is not None:
+                extra_pairs = _word_minhash_new_blocked_pairs(
+                    con,
+                    df_unmatched,
+                    df_canonical,
+                    blocked_pairs.as_duckdbpyrelation(),
+                    self._word_minhash,
+                )
+                # The helper anti-joins at UPRN level before alias expansion;
+                # therefore the two sets are disjoint and UNION ALL is safe.
+                combined = con.sql(
+                    f"SELECT * FROM {blocked_pairs.physical_name} UNION ALL "
+                    f"SELECT * FROM ({extra_pairs.sql_query()})"
+                )
+                combined_name = _materialise_splink_table(
+                    con, combined, "minhash_blocked"
+                )
+                workspace.callback(_drop_table_and_registered_aliases, con, combined_name)
+                blocked_pairs = linker.table_management.register_table(
+                    combined_name, combined_name
+                )
+                owned_frames.append(blocked_pairs)
             linker.table_management.register_blocked_pairs_for_predict(blocked_pairs)
             df_predict = linker.inference.predict(
                 threshold_match_weight=self._predict_threshold_match_weight
