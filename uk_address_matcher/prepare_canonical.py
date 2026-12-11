@@ -323,15 +323,9 @@ def _rollback_if_needed(con: duckdb.DuckDBPyConnection) -> None:
 def _rehydrate_canonical_addresses(
     addresses: duckdb.DuckDBPyRelation,
 ) -> duckdb.DuckDBPyRelation:
-    """Restore compatibility columns missing from older canonical parquet.
-
-    New canonical outputs persist the active address-structure feature views.
-    This fallback keeps older lean bundles usable. ``address_tokens`` and
-    ``common_adj_start_tokens`` are not part of the matching contract;
-    inverted-index stages derive address tokens inline and the linker adds a
-    neutral common-token array for legacy schema alignment when required.
-    """
+    """Restore logical address columns from compact or legacy canonical Parquet."""
     addresses = _ensure_sub_premise_views(_ensure_clean_full_address_views(addresses))
+    addresses = _rehydrate_compact_canonical_features(addresses)
     columns = addresses.columns
     if "address_tokens" in columns:
         addresses = addresses.select("* EXCLUDE (address_tokens)")
@@ -370,15 +364,76 @@ def _rehydrate_canonical_addresses(
     return addresses
 
 
+def _rehydrate_compact_canonical_features(
+    addresses: duckdb.DuckDBPyRelation,
+) -> duckdb.DuckDBPyRelation:
+    columns = set(addresses.columns)
+    if "ukam_distinguishing_prefix_length" in columns:
+        views = {
+            "distinguishing_adj_start_tokens": (
+                "list_slice(clean_full_address_tokens, 1, "
+                "ukam_distinguishing_prefix_length)"
+            ),
+            "common_adj_start_tokens": (
+                "list_slice(clean_full_address_tokens, "
+                "ukam_distinguishing_prefix_length + 1, "
+                "len(clean_full_address_tokens))"
+            ),
+        }
+        projection = ["* EXCLUDE (ukam_distinguishing_prefix_length)"]
+        projection.extend(
+            f"{expr} AS {name}" for name, expr in views.items() if name not in columns
+        )
+        addresses = addresses.project(", ".join(projection))
+    if "ukam_local_key_parts" in columns:
+        addresses = addresses.project("""
+            * EXCLUDE (ukam_local_key_parts),
+            list_transform(ukam_local_key_parts, lambda part: struct_pack(
+                pos := part.pos, kind := part.kind,
+                key := CASE part.kind
+                    WHEN 'word' THEN clean_full_address_tokens[part.pos]
+                    WHEN 'phrase' THEN clean_full_address_tokens[part.pos] || ' '
+                        || clean_full_address_tokens[part.pos + 1]
+                    ELSE error('Invalid compact canonical local key kind')
+                END,
+                df_uprns := part.df_uprns, n_uprns := part.n_uprns
+            )) AS local_key_index
+        """)
+    return addresses
+
+
 def _canonical_storage_relation(
     addresses: duckdb.DuckDBPyRelation,
 ) -> duckdb.DuckDBPyRelation:
-    """Persist the token array while retaining the string only in memory."""
-    if "clean_full_address_tokens" not in addresses.columns:
+    """Store cleaned token text once, together with the metadata needed to reuse it."""
+    columns = set(addresses.columns)
+    if "clean_full_address_tokens" not in columns:
         raise ValueError("Canonical output must contain clean_full_address_tokens.")
-    if "clean_full_address" in addresses.columns:
-        addresses = addresses.select("* EXCLUDE (clean_full_address)")
-    return addresses
+    reserved = columns & {"ukam_distinguishing_prefix_length", "ukam_local_key_parts"}
+    if reserved:
+        raise ValueError(
+            f"Canonical input contains reserved columns: {sorted(reserved)}."
+        )
+
+    excluded = ["clean_full_address"] if "clean_full_address" in columns else []
+    compact = []
+    if {"distinguishing_token_parts", "common_adj_start_tokens"} <= columns:
+        excluded.extend(("distinguishing_token_parts", "common_adj_start_tokens"))
+        compact.append(
+            "len(distinguishing_token_parts)::UINTEGER "
+            "AS ukam_distinguishing_prefix_length"
+        )
+    if "local_key_index" in columns:
+        excluded.append("local_key_index")
+        compact.append("""
+            list_transform(local_key_index, lambda part: struct_pack(
+                pos := part.pos, kind := part.kind,
+                df_uprns := part.df_uprns, n_uprns := part.n_uprns
+            )) AS ukam_local_key_parts
+        """)
+    if not excluded:
+        return addresses
+    return addresses.project(", ".join([f"* EXCLUDE ({', '.join(excluded)})", *compact]))
 
 
 def _load_prepared_canonical_data_remote(
@@ -657,6 +712,9 @@ def prepare_canonical_folder(
       weighted MinHash and rare-word postings with their shared dictionary
       (medium and high)
     - `ukam_manifest.json` — provenance metadata (version, row counts, hashes)
+
+    The prepared-data loader reconstructs adjacent tokens and local-key text
+    from the compact canonical Parquet.
 
     Args:
         data: Raw canonical address data as a DuckDB relation, a CSV/Parquet
