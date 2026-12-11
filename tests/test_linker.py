@@ -401,6 +401,7 @@ def test_packaged_name_agreement_comparison_has_merged_levels():
         "Shifted prefix or partial agreement; different or missing postcode",
         "Weak name agreement; local name support",
         "Weak name agreement; same postcode without local name support",
+        "Role-normalised partial name agreement; different or missing postcode",
         "Weak name agreement; different or missing postcode",
     ]
 
@@ -467,9 +468,9 @@ def test_primary_numeric_comparison_neutralises_numericless_source_evidence(duck
     experiment_level = experiment_comparison["comparison_levels"][0]
     assert production_level["sql_condition"] == experiment_level["sql_condition"]
     assert production_level["label_for_charts"] == experiment_level["label_for_charts"]
-    assert experiment_level["sql_condition"] == (
+    assert experiment_level["sql_condition"].startswith(
         "is_numericless_r AND "
-        "NOT COALESCE(REGEXP_MATCHES(numeric_token_1_r, '[0-9]'), FALSE)"
+        "NOT COALESCE(REGEXP_MATCHES(numeric_token_1_r, '[0-9]'), FALSE)\nAND NOT "
     )
     assert production_level["is_null_level"] is experiment_level["is_null_level"] is True
     assert (
@@ -483,9 +484,16 @@ def test_primary_numeric_comparison_neutralises_numericless_source_evidence(duck
     condition = production_level["sql_condition"]
     assert duck_con.sql(f"""
         SELECT case_id FROM (VALUES
-            (1, TRUE, 'WILLOW'), (2, TRUE, NULL),
-            (3, TRUE, 'A12'), (4, FALSE, 'WILLOW')
-        ) AS cases(case_id, is_numericless_r, numeric_token_1_r)
+            (1, TRUE, 'WILLOW', 'OAKLEY', 'N1 1AA'),
+            (2, TRUE, NULL, 'OAKLEY', 'N1 1AA'),
+            (3, TRUE, 'A12', 'OAKLEY', 'N1 1AA'),
+            (4, FALSE, 'WILLOW', 'OAKLEY', 'N1 1AA'),
+            -- Exact lexical agreement in the same postcode keeps its own level.
+            (5, TRUE, 'WILLOW', 'WILLOW', 'N1 1AA')
+        ) AS cases(case_id, is_numericless_r, numeric_token_1_r, numeric_token_1_l,
+            postcode)
+        CROSS JOIN (SELECT [] AS numeric_tokens_l, [] AS numeric_tokens_r,
+            postcode AS postcode_l, postcode AS postcode_r)
         WHERE {condition} ORDER BY case_id
     """).fetchall() == [(1,), (2,)]
 
