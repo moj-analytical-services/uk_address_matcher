@@ -1,13 +1,7 @@
-"""Feature profiles shared by canonical preparation and matching."""
-
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 RunMode = Literal["low", "medium", "high"]
-_PROFILE_VERSION = 1
-_STANDARD_POSTING_CAP = 20
-_STANDARD_MINHASH_BANDS = 4
-_STANDARD_MINHASH_CANDIDATES = 2
 
 
 @dataclass(frozen=True)
@@ -20,39 +14,40 @@ class _RunProfile:
     minhash_bands: int
     minhash_candidates: int
     minhash_matching: bool = False
+    feature_profile_version: int = 1
 
     @property
     def manifest(self) -> dict[str, str | int | bool]:
         return {
             "preparation_mode": self.mode,
-            "feature_profile_version": _PROFILE_VERSION,
+            "feature_profile_version": self.feature_profile_version,
         }
 
 
+_DEFAULTS = _RunProfile(
+    mode="medium",
+    postcode_features=True,
+    adjacent_distinguishing=True,
+    skipped_ngrams=True,
+    posting_cap=20,
+    minhash_bands=4,
+    minhash_candidates=2,
+)
+
 _PROFILES = {
-    "low": _RunProfile(
+    "low": replace(
+        _DEFAULTS,
         mode="low",
         postcode_features=False,
         adjacent_distinguishing=False,
         skipped_ngrams=False,
-        posting_cap=_STANDARD_POSTING_CAP,
         minhash_bands=0,
         minhash_candidates=0,
     ),
-    "medium": _RunProfile(
-        mode="medium",
-        postcode_features=True,
-        adjacent_distinguishing=True,
-        skipped_ngrams=True,
-        posting_cap=_STANDARD_POSTING_CAP,
-        minhash_bands=_STANDARD_MINHASH_BANDS,
-        minhash_candidates=_STANDARD_MINHASH_CANDIDATES,
-    ),
-    "high": _RunProfile(
+    _DEFAULTS.mode: _DEFAULTS,
+    "high": replace(
+        _DEFAULTS,
         mode="high",
-        postcode_features=True,
-        adjacent_distinguishing=True,
-        skipped_ngrams=True,
         posting_cap=30,
         minhash_bands=6,
         minhash_candidates=3,
@@ -69,13 +64,13 @@ def _run_profile(mode: object) -> _RunProfile:
 
 def _validate_preparation_mode(profile: _RunProfile, options: dict[str, object]) -> None:
     if "preparation_mode" in options:
-        if options.get("feature_profile_version") != _PROFILE_VERSION:
+        if options.get("feature_profile_version") != _DEFAULTS.feature_profile_version:
             raise ValueError(
                 "Unsupported preparation profile version; rebuild the folder."
             )
         prepared = options["preparation_mode"]
     else:
-        prepared = "medium"
+        prepared = _DEFAULTS.mode
     allowed_modes = tuple(_PROFILES)
     if prepared not in allowed_modes:
         raise ValueError(f"Unknown preparation mode {prepared!r}; rebuild the folder.")

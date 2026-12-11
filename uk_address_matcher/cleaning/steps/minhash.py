@@ -11,11 +11,7 @@ from uk_address_matcher.cleaning.materialisation import (
     _parquet_preserves_type,
 )
 from uk_address_matcher.cleaning.steps.inverted_index import _token_array_expression
-from uk_address_matcher.run_modes import (
-    _STANDARD_MINHASH_BANDS,
-    _STANDARD_MINHASH_CANDIDATES,
-    _RunProfile,
-)
+from uk_address_matcher.run_modes import _DEFAULTS, _RunProfile
 from uk_address_matcher.sql_pipeline.helpers import _uid
 
 if TYPE_CHECKING:
@@ -26,7 +22,7 @@ if TYPE_CHECKING:
 class _WordMinHashConfig:
     format_version: int = 2
     seed: int = 20261201
-    weighted_bands: int = _STANDARD_MINHASH_BANDS
+    weighted_bands: int = _DEFAULTS.minhash_bands
     maximum_posting_size: int = 5
     rare_min_document_frequency: int = 3
     min_fuzzy_word_length: int = 5
@@ -34,7 +30,7 @@ class _WordMinHashConfig:
     minimum_target_frequency_ratio: int = 3
     max_fuzzy_alternatives: int = 8
     maximum_fuzzy_variants_per_query: int = 16
-    max_new_uprns_per_query: int = _STANDARD_MINHASH_CANDIDATES
+    max_new_uprns_per_query: int = _DEFAULTS.minhash_candidates
     minimum_retrieval_score: float = 1.5
     splink_match_key: str = "99"
     unknown_word_penalty: float = 0.15

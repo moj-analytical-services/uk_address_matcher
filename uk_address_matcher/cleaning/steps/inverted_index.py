@@ -3,10 +3,10 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 
-from uk_address_matcher.run_modes import _STANDARD_POSTING_CAP, _RunProfile
+from uk_address_matcher.run_modes import _DEFAULTS, _RunProfile
 from uk_address_matcher.sql_pipeline.steps import CTEStep, pipeline_stage
 
-BASE_POSTING_CAP = _STANDARD_POSTING_CAP
+BASE_POSTING_CAP = _DEFAULTS.posting_cap
 
 
 @dataclass(frozen=True)
