@@ -237,6 +237,7 @@ def test_chunked_matching_preserves_all_rows(
     expected.close()
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("fail_on_second_chunk", [False, True])
 def test_chunked_splink_reuses_and_cleans_canonical_cache(
     con, canonical_data, tmp_path, monkeypatch, fail_on_second_chunk
@@ -367,6 +368,7 @@ def test_chunked_canonical_count_refreshes_between_matches(con, canonical_data):
         result.close()
 
 
+@pytest.mark.slow
 def test_chunked_matching_with_prepared_canonical(con, canonical_data, tmp_path):
     folder = tmp_path / "prepared"
     prepare_canonical_folder(
@@ -435,6 +437,7 @@ def test_matching_num_chunks_requires_positive_integer(
         AddressMatcher(canonical_data, messy_data, con=con, matching_num_chunks=value)
 
 
+@pytest.mark.slow
 def test_match_5000_rows_with_repeated_external_ids(
     con, canonical_data, tmp_path, record_property
 ):
@@ -758,6 +761,7 @@ def test_join_input_columns_lifetime_is_scoped_to_each_result(
     assert messy_data.count("*").fetchall()[0][0] == 2
 
 
+@pytest.mark.slow
 def test_lean_and_debug_prepared_canonical_matching_is_identical(
     con, canonical_data, messy_data, tmp_path
 ):

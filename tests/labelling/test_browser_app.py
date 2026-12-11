@@ -22,10 +22,13 @@ from uk_address_matcher.labelling.server import (
     _static_root,
 )
 
-pytestmark = pytest.mark.skipif(
-    os.environ.get("RUN_LABELLING_BROWSER_TESTS") != "1",
-    reason="set RUN_LABELLING_BROWSER_TESTS=1 to run Chromium labelling tests",
-)
+pytestmark = [
+    pytest.mark.e2e,
+    pytest.mark.skipif(
+        os.environ.get("RUN_LABELLING_BROWSER_TESTS") != "1",
+        reason="set RUN_LABELLING_BROWSER_TESTS=1 to run Chromium labelling tests",
+    ),
+]
 
 
 @contextmanager

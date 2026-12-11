@@ -85,6 +85,10 @@ include-package-data = true
 python_files = "test_*.py"
 testpaths = ["tests"]
 pythonpath = [".", "src"]
+markers = [
+    "e2e: exercise a complete application workflow",
+    "slow: materially increase test runtime based on measured durations",
+]
 
 # log level settings used when running pytest
 log_cli = true
