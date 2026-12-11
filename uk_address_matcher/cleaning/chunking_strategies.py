@@ -32,7 +32,6 @@ from uk_address_matcher.cleaning.steps.inverted_index import (
     BASE_POSTING_CAP,
     DEFAULT_INDEXING_STRATEGIES,
     DEFAULT_INVERTED_INDEX_LOOKUP_STRATEGIES,
-    MESSY_INVERTED_INDEX_LOOKUP_STRATEGIES,
     TRIGRAM_SINGLETON_DISTRICT_INDEX,
     InvertedIndexLookupStrategy,
     PhysicalIndexStrategy,
@@ -70,7 +69,7 @@ from uk_address_matcher.logging.progress import (
     _ProgressBar,
     resolve_progress_mode,
 )
-from uk_address_matcher.run_modes import _RunProfile
+from uk_address_matcher.run_modes import _DEFAULTS, _RunProfile
 from uk_address_matcher.sql_pipeline.helpers import (
     _drop_table_and_registered_aliases,
     _uid,
@@ -1820,9 +1819,8 @@ def prepare_data_for_matching(
         else "clean_full_address"
     )
 
-    if derive_distinguishing_wrt_adjacent_records and (
-        _profile is None or _profile.adjacent_distinguishing
-    ):
+    profile = _DEFAULTS if _profile is None else _profile
+    if derive_distinguishing_wrt_adjacent_records and profile.adjacent_distinguishing:
         try:
             logger.debug("Deriving adjacent-record distinguishing tokens")
             distinguishing_table_name = f"__ukam_distinguishing_tokens_{uid}"
@@ -1849,11 +1847,7 @@ def prepare_data_for_matching(
         lookup_strategies = _inverted_index_strategies
         if lookup_strategies is None:
             lookup_strategies = (
-                (
-                    _messy_lookup_strategies(_profile)
-                    if _profile is not None
-                    else MESSY_INVERTED_INDEX_LOOKUP_STRATEGIES
-                )
+                _messy_lookup_strategies(profile)
                 if dataset_role == "messy"
                 else DEFAULT_INVERTED_INDEX_LOOKUP_STRATEGIES
             )
@@ -1868,7 +1862,7 @@ def prepare_data_for_matching(
             if inv_idx_table_name is not None
             else list(QUEUE_INVERTED_INDEX_SELF)
         )
-        if dataset_role == "messy" and (_profile is None or _profile.postcode_features):
+        if dataset_role == "messy" and profile.postcode_features:
             additional_stages.append(
                 _annotate_locality_endings(
                     district_endings_sql=(

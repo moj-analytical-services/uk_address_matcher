@@ -448,9 +448,5 @@ def add_local_key_features(
         LEFT JOIN "{feature_table}" AS features
             ON source.ukam_address_id::VARCHAR = features.alias_id
     """).fetchall()
-    con.register(canonical_input, _ensure_local_key_evidence(canonical))
-    con.execute(f"""
-        CREATE TEMP VIEW "{canonical_table}" AS
-        SELECT * FROM "{canonical_input}"
-    """).fetchall()
+    con.register(canonical_table, _ensure_local_key_evidence(canonical))
     return con.table(source_table), con.table(canonical_table)

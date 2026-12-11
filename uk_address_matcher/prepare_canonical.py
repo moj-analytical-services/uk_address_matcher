@@ -741,6 +741,12 @@ def _prepare_canonical_folder(
     output_is_remote = is_remote_folder_reference(output_folder)
     output_folder_uri = str(output_folder) if output_is_remote else None
     output_folder_path = None if output_is_remote else Path(output_folder)
+
+    def artefact_path(name: str) -> str | Path:
+        if output_folder_uri is not None:
+            return join_remote_path(output_folder_uri, name)
+        return Path(output_folder) / name
+
     progress_mode = resolve_progress_mode(show_progress)
     data = _coerce_prepare_input_to_relation(data, con=con)
     if _input_has_collation(con, data):
@@ -842,7 +848,7 @@ def _prepare_canonical_folder(
         _storage=_storage,
     )
     base_inverted_index_rows = inverted_index.count("*").fetchall()[0][0]
-    minhash_files: list[tuple[str | Path, list[str], int]] = []
+    minhash_files: list[tuple[str, str | Path, list[str], int]] = []
     minhash = {}
     if profile.minhash_bands:
         logger.info("Building canonical R07+R15 MinHash sidecar")
@@ -869,14 +875,10 @@ def _prepare_canonical_folder(
                     _MINHASH_INDEX_PARQUET_SETTINGS,
                 ),
             ):
-                path = (
-                    join_remote_path(str(output_folder_uri), name)
-                    if output_is_remote
-                    else Path(output_folder) / name
-                )
+                path = artefact_path(name)
                 _write_parquet_artefact(con, relation, path, settings=settings)
                 minhash_files.append(
-                    (path, relation.columns, relation.count("*").fetchall()[0][0])
+                    (name, path, relation.columns, relation.count("*").fetchall()[0][0])
                 )
     roadlike_places = district_endings = None
     if profile.postcode_features:
@@ -921,26 +923,10 @@ def _prepare_canonical_folder(
     addr_count = df_clean.count("*").fetchall()[0][0]
 
     # Write parquet files
-    tf_path = (
-        join_remote_path(output_folder_uri, PREPARED_TERM_FREQUENCIES_FILENAME)
-        if output_is_remote
-        else output_folder_path / PREPARED_TERM_FREQUENCIES_FILENAME
-    )
-    idx_path = (
-        join_remote_path(output_folder_uri, PREPARED_INVERTED_INDEX_FILENAME)
-        if output_is_remote
-        else output_folder_path / PREPARED_INVERTED_INDEX_FILENAME
-    )
-    roadlike_places_path = (
-        join_remote_path(output_folder_uri, ROADLIKE_PLACES_FILENAME)
-        if output_is_remote
-        else output_folder_path / ROADLIKE_PLACES_FILENAME
-    )
-    district_endings_path = (
-        join_remote_path(output_folder_uri, DISTRICT_ENDINGS_FILENAME)
-        if output_is_remote
-        else output_folder_path / DISTRICT_ENDINGS_FILENAME
-    )
+    tf_path = artefact_path(PREPARED_TERM_FREQUENCIES_FILENAME)
+    idx_path = artefact_path(PREPARED_INVERTED_INDEX_FILENAME)
+    roadlike_places_path = artefact_path(ROADLIKE_PLACES_FILENAME)
+    district_endings_path = artefact_path(DISTRICT_ENDINGS_FILENAME)
 
     _write_parquet_artefact(con, tf_table, tf_path)
     _write_parquet_artefact(
@@ -957,11 +943,7 @@ def _prepare_canonical_folder(
     canonical_paths: list[str | Path]
     chunk_output_location: str | Path | None = None
     if output_chunk_count == 1:
-        addr_path = (
-            join_remote_path(output_folder_uri, PREPARED_ADDRESSES_FILENAME)
-            if output_is_remote
-            else output_folder_path / PREPARED_ADDRESSES_FILENAME
-        )
+        addr_path = artefact_path(PREPARED_ADDRESSES_FILENAME)
         _write_parquet_artefact(
             con,
             canonical_storage_relation,
@@ -971,11 +953,7 @@ def _prepare_canonical_folder(
         )
         canonical_paths = [addr_path]
     else:
-        chunk_dir = (
-            join_remote_path(output_folder_uri, PREPARED_ADDRESSES_CHUNK_DIRNAME)
-            if output_is_remote
-            else output_folder_path / PREPARED_ADDRESSES_CHUNK_DIRNAME
-        )
+        chunk_dir = artefact_path(PREPARED_ADDRESSES_CHUNK_DIRNAME)
         chunk_output_location = chunk_dir
         if not output_is_remote:
             Path(chunk_dir).mkdir(parents=True, exist_ok=True)
@@ -993,14 +971,8 @@ def _prepare_canonical_folder(
                 FROM ({canonical_storage_relation.sql_query()}) AS canonical
                 WHERE canonical.ukam_address_id BETWEEN {first_id} AND {last_id}
             """)
-            chunk_path = (
-                join_remote_path(
-                    str(chunk_dir),
-                    _chunk_file_name(chunk_index, output_chunk_count),
-                )
-                if output_is_remote
-                else Path(chunk_dir) / _chunk_file_name(chunk_index, output_chunk_count)
-            )
+            filename = _chunk_file_name(chunk_index, output_chunk_count)
+            chunk_path = artefact_path(f"{PREPARED_ADDRESSES_CHUNK_DIRNAME}/{filename}")
             _write_parquet_artefact(
                 con,
                 chunk_query,
@@ -1074,14 +1046,9 @@ def _prepare_canonical_folder(
         manifest_row_counts[TRIGRAM_SINGLETON_DISTRICT_INDEX.name] = (
             idx_count - base_inverted_index_rows
         )
-    for (path, columns, count), metric in zip(
+    for (name, path, columns, count), metric in zip(
         minhash_files, ("minhash_words", "minhash_index")
     ):
-        name = (
-            path.name
-            if isinstance(path, Path)
-            else relative_remote_path(str(output_folder_uri), path)
-        )
         artefact_paths.append(path)
         artefact_columns[name] = columns
         manifest_row_counts[metric] = count
