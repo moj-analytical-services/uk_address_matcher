@@ -177,14 +177,31 @@ def _align_name_words_columns(
     df_addresses_to_match: DuckDBPyRelation,
     df_addresses_to_search_within: DuckDBPyRelation,
 ) -> tuple[DuckDBPyRelation, DuckDBPyRelation]:
-    """Project the first six cleaned tokens for name comparisons."""
+    """Project the existing name prefix and a role-normalised lexical prefix."""
 
     def add_name_words(relation: DuckDBPyRelation) -> DuckDBPyRelation:
-        if "name_words" in relation.columns:
-            return relation
-        return relation.select(
-            "*, list_slice(clean_full_address_tokens, 1, 6) AS name_words"
-        )
+        if "name_words" not in relation.columns:
+            relation = relation.select(
+                "*, list_slice(clean_full_address_tokens, 1, 6) AS name_words"
+            )
+        if "role_name_words" not in relation.columns:
+            tokens = (
+                "string_split(clean_full_address, ' ')"
+                if "clean_full_address" in relation.columns
+                else "clean_full_address_tokens"
+            )
+            relation = relation.select(f"""
+                *, list_slice(list_filter(
+                    {tokens},
+                    lambda w: regexp_full_match(w, '[A-Z]{{2,}}')
+                        AND w NOT IN (
+                            'THE', 'FLAT', 'UNIT', 'APARTMENT', 'ROOM', 'FLOOR',
+                            'FIRST', 'SECOND', 'THIRD', 'GROUND', 'UPPER',
+                            'LOWER', 'BASEMENT'
+                        )
+                ), 1, 3) AS role_name_words
+            """)
+        return relation
 
     return add_name_words(df_addresses_to_match), add_name_words(
         df_addresses_to_search_within

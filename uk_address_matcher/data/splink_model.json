@@ -506,7 +506,7 @@
       "output_column_name": "numeric_token_1",
       "comparison_levels": [
         {
-          "sql_condition": "is_numericless_r AND NOT COALESCE(REGEXP_MATCHES(numeric_token_1_r, '[0-9]'), FALSE)",
+          "sql_condition": "is_numericless_r AND NOT COALESCE(REGEXP_MATCHES(numeric_token_1_r, '[0-9]'), FALSE)\nAND NOT COALESCE((len(numeric_tokens_l) = 0 AND len(numeric_tokens_r) = 0\nAND regexp_full_match(numeric_token_1_l, '[A-Z]{4,}')\nAND regexp_full_match(numeric_token_1_r, '[A-Z]{4,}')\nAND numeric_token_1_l = numeric_token_1_r\nAND postcode_l = postcode_r), FALSE)",
           "label_for_charts": "Numericless source primary evidence",
           "is_null_level": true
         },
@@ -530,12 +530,42 @@
           "is_null_level": true
         },
         {
+          "sql_condition": "(LENGTH(numeric_specific_markers_l) >= 1\nAND LENGTH(numeric_specific_markers_r) >= 1\nAND NOT numeric_specific_markers_l[1] IS NULL\nAND NOT numeric_specific_markers_r[1] IS NULL\nAND (\n  NULLIF(REGEXP_EXTRACT(numeric_token_1_l, '\\d+'), '') = NULLIF(REGEXP_EXTRACT(numeric_token_1_r, '\\d+'), '')\n  OR numeric_token_1_l = numeric_token_1_r\n)\nAND numeric_specific_markers_l[1] <> numeric_specific_markers_r[1]) AND (len(numeric_tokens_l) = 1 AND len(numeric_tokens_r) = 1\nAND regexp_full_match(numeric_tokens_l[1], '[0-9]+[A-Z]')\nAND regexp_full_match(numeric_tokens_r[1], '[0-9]+[A-Z]')\nAND regexp_extract(numeric_tokens_l[1], '[0-9]+') = regexp_extract(numeric_tokens_r[1], '[0-9]+')\nAND numeric_tokens_l[1] <> numeric_tokens_r[1])",
+          "label_for_charts": "Explicit suffix conflict; numeric 1 agrees but role marker conflicts (cap 6)",
+          "m_probability": 1,
+          "u_probability": 1.0,
+          "fix_m_probability": true,
+          "fix_u_probability": true
+        },
+        {
           "sql_condition": "LENGTH(numeric_specific_markers_l) >= 1\nAND LENGTH(numeric_specific_markers_r) >= 1\nAND NOT numeric_specific_markers_l[1] IS NULL\nAND NOT numeric_specific_markers_r[1] IS NULL\nAND (\n  NULLIF(REGEXP_EXTRACT(numeric_token_1_l, '\\d+'), '') = NULLIF(REGEXP_EXTRACT(numeric_token_1_r, '\\d+'), '')\n  OR numeric_token_1_l = numeric_token_1_r\n)\nAND numeric_specific_markers_l[1] <> numeric_specific_markers_r[1]",
           "label_for_charts": "Numeric 1 agrees but role marker conflicts (cap 6)",
           "m_probability": 45.41174954919133,
           "u_probability": 1.0,
           "fix_m_probability": true,
           "fix_u_probability": true
+        },
+        {
+          "sql_condition": "((\"numeric_token_1_l\" = \"numeric_token_1_r\") OR (NULLIF(REGEXP_EXTRACT(numeric_token_1_l, '\\d+'), '') = NULLIF(REGEXP_EXTRACT(numeric_token_1_r, '\\d+'), ''))) AND (len(numeric_tokens_l) = 1 AND len(numeric_tokens_r) = 1\nAND regexp_full_match(numeric_tokens_l[1], '[0-9]+[A-Z]')\nAND regexp_full_match(numeric_tokens_r[1], '[0-9]+[A-Z]')\nAND regexp_extract(numeric_tokens_l[1], '[0-9]+') = regexp_extract(numeric_tokens_r[1], '[0-9]+')\nAND numeric_tokens_l[1] <> numeric_tokens_r[1])",
+          "label_for_charts": "Explicit suffix conflict; exact primary token or matching numeric part",
+          "m_probability": 1,
+          "u_probability": 1.0,
+          "fix_m_probability": true,
+          "fix_u_probability": true,
+          "tf_adjustment_column": "numeric_token_1",
+          "tf_adjustment_weight": 0.1,
+          "disable_tf_exact_match_detection": true
+        },
+        {
+          "sql_condition": "len(numeric_tokens_l) = 0 AND len(numeric_tokens_r) = 0\nAND regexp_full_match(numeric_token_1_l, '[A-Z]{4,}')\nAND regexp_full_match(numeric_token_1_r, '[A-Z]{4,}')\nAND numeric_token_1_l = numeric_token_1_r\nAND postcode_l = postcode_r",
+          "label_for_charts": "Exact lexical fallback agreement; same postcode",
+          "m_probability": 16,
+          "u_probability": 1.0,
+          "fix_m_probability": true,
+          "fix_u_probability": true,
+          "tf_adjustment_column": "numeric_token_1",
+          "tf_adjustment_weight": 0.1,
+          "disable_tf_exact_match_detection": true
         },
         {
           "sql_condition": "(\"numeric_token_1_l\" = \"numeric_token_1_r\") OR (NULLIF(REGEXP_EXTRACT(numeric_token_1_l, '\\d+'), '') = NULLIF(REGEXP_EXTRACT(numeric_token_1_r, '\\d+'), ''))",
@@ -547,6 +577,14 @@
           "tf_adjustment_column": "numeric_token_1",
           "tf_adjustment_weight": 0.1,
           "disable_tf_exact_match_detection": true
+        },
+        {
+          "sql_condition": "(numeric_token_1_l = numeric_token_2_r OR numeric_token_1_r = numeric_token_2_l) AND (len(numeric_tokens_l) = 1 AND len(numeric_tokens_r) = 1\nAND regexp_full_match(numeric_tokens_l[1], '[0-9]+[A-Z]')\nAND regexp_full_match(numeric_tokens_r[1], '[0-9]+[A-Z]')\nAND regexp_extract(numeric_tokens_l[1], '[0-9]+') = regexp_extract(numeric_tokens_r[1], '[0-9]+')\nAND numeric_tokens_l[1] <> numeric_tokens_r[1])",
+          "label_for_charts": "Explicit suffix conflict; exact match inverted numbers",
+          "m_probability": 1,
+          "u_probability": 1.0,
+          "fix_m_probability": true,
+          "fix_u_probability": true
         },
         {
           "sql_condition": "numeric_token_1_l = numeric_token_2_r OR numeric_token_1_r = numeric_token_2_l",
@@ -1060,7 +1098,7 @@
           "is_null_level": true
         },
         {
-          "sql_condition": "map_extract_value(signature_unique_hits_map_r, CAST(unique_id_l AS VARCHAR)) >= 2 AND numeric_token_1_l = numeric_token_1_r AND NOT (flat_identity_l IS NOT NULL AND flat_identity_r IS NOT NULL AND flat_identity_l != flat_identity_r)",
+          "sql_condition": "(map_extract_value(signature_unique_hits_map_r, CAST(unique_id_l AS VARCHAR)) >= 2 AND numeric_token_1_l = numeric_token_1_r AND NOT (flat_identity_l IS NOT NULL AND flat_identity_r IS NOT NULL AND flat_identity_l != flat_identity_r)) AND coalesce((len(numeric_tokens_l) > 0 AND len(numeric_tokens_r) > 0\nAND regexp_matches(numeric_token_1_l, '[0-9]') AND regexp_matches(numeric_token_1_r, '[0-9]')), false)",
           "label_for_charts": "2+ unique signature hits + number agreement",
           "m_probability": 268.43358294132025,
           "u_probability": 1,
@@ -1068,8 +1106,24 @@
           "fix_u_probability": true
         },
         {
-          "sql_condition": "map_extract_value(signature_unique_hits_map_r, CAST(unique_id_l AS VARCHAR)) >= 1 AND numeric_token_1_l = numeric_token_1_r AND NOT (flat_identity_l IS NOT NULL AND flat_identity_r IS NOT NULL AND flat_identity_l != flat_identity_r)",
+          "sql_condition": "(map_extract_value(signature_unique_hits_map_r, CAST(unique_id_l AS VARCHAR)) >= 2 AND numeric_token_1_l = numeric_token_1_r AND NOT (flat_identity_l IS NOT NULL AND flat_identity_r IS NOT NULL AND flat_identity_l != flat_identity_r)) AND NOT coalesce((len(numeric_tokens_l) > 0 AND len(numeric_tokens_r) > 0\nAND regexp_matches(numeric_token_1_l, '[0-9]') AND regexp_matches(numeric_token_1_r, '[0-9]')), false)",
+          "label_for_charts": "2+ unique signature hits + lexical or non-numeric primary-token corroboration",
+          "m_probability": 268.43358294132025,
+          "u_probability": 1,
+          "fix_m_probability": true,
+          "fix_u_probability": true
+        },
+        {
+          "sql_condition": "(map_extract_value(signature_unique_hits_map_r, CAST(unique_id_l AS VARCHAR)) >= 1 AND numeric_token_1_l = numeric_token_1_r AND NOT (flat_identity_l IS NOT NULL AND flat_identity_r IS NOT NULL AND flat_identity_l != flat_identity_r)) AND coalesce((len(numeric_tokens_l) > 0 AND len(numeric_tokens_r) > 0\nAND regexp_matches(numeric_token_1_l, '[0-9]') AND regexp_matches(numeric_token_1_r, '[0-9]')), false)",
           "label_for_charts": "1 unique signature hit + number agreement",
+          "m_probability": 113.52228318895641,
+          "u_probability": 1,
+          "fix_m_probability": true,
+          "fix_u_probability": true
+        },
+        {
+          "sql_condition": "(map_extract_value(signature_unique_hits_map_r, CAST(unique_id_l AS VARCHAR)) >= 1 AND numeric_token_1_l = numeric_token_1_r AND NOT (flat_identity_l IS NOT NULL AND flat_identity_r IS NOT NULL AND flat_identity_l != flat_identity_r)) AND NOT coalesce((len(numeric_tokens_l) > 0 AND len(numeric_tokens_r) > 0\nAND regexp_matches(numeric_token_1_l, '[0-9]') AND regexp_matches(numeric_token_1_r, '[0-9]')), false)",
+          "label_for_charts": "1 unique signature hit + lexical or non-numeric primary-token corroboration",
           "m_probability": 113.52228318895641,
           "u_probability": 1,
           "fix_m_probability": true,
@@ -1442,6 +1496,14 @@
           "label_for_charts": "Weak name agreement; same postcode without local name support",
           "m_probability": 0.34414291466474484,
           "u_probability": 0.5844170261305293
+        },
+        {
+          "sql_condition": "NOT coalesce(postcode_l = postcode_r, false)\nAND numeric_tokens_l = numeric_tokens_r\nAND len(role_name_words_l) >= 2 AND len(role_name_words_r) >= 2\nAND len(list_intersect(role_name_words_l, role_name_words_r)) >= 2\nAND (list_has_all(role_name_words_l, role_name_words_r)\n     OR list_has_all(role_name_words_r, role_name_words_l))",
+          "label_for_charts": "Role-normalised partial name agreement; different or missing postcode",
+          "m_probability": 0.9726549474122855,
+          "u_probability": 1.0,
+          "fix_m_probability": true,
+          "fix_u_probability": true
         },
         {
           "sql_condition": "ELSE",
