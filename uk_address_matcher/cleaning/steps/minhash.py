@@ -34,7 +34,7 @@ def _word_minhash_keys_sql(source: str, priorities: str, word_id_bits: int) -> s
                     fallback := p.df < {_WORD_MINHASH_RELIABLE_DF},
                     frequency := CASE WHEN p.df >= {_WORD_MINHASH_RELIABLE_DF}
                                       THEN p.df ELSE -p.df END,
-                    position := d.position, word := p.word, id := p.word_id
+                    "position" := d.position, word := p.word, id := p.word_id
                 ))).id AS rare
             FROM (
                 SELECT ukam_address_id, unique_id, unnest(words) AS word,
