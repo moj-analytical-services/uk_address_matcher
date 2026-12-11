@@ -98,6 +98,7 @@ class SplinkStage(MatchingStage):
             for the bundled model.
         retain_intermediate_calculation_columns: Retain Splink comparison
             columns needed for debugging and waterfall charts.
+        rerank_candidates: Apply candidate-level reranking to the Splink scores.
     """
 
     acceptance_profile: Literal["balanced", "precision"] = "balanced"
@@ -105,6 +106,7 @@ class SplinkStage(MatchingStage):
     minimum_distinguishability: float | None = 0.1
     custom_splink_settings: SettingsCreator | None = field(default=None, repr=False)
     retain_intermediate_calculation_columns: bool = False
+    rerank_candidates: bool = True
 
     _predict_threshold_match_weight: ClassVar[float] = -20
     _improve_threshold_match_weight: ClassVar[float] = -20
@@ -176,7 +178,7 @@ class SplinkStage(MatchingStage):
 
             linker_columns = list(_RERANKER_COLUMNS)
             numeric_range_reranker = None
-            if set(_RANGE_INPUT_COLUMNS).issubset(
+            if self.rerank_candidates and set(_RANGE_INPUT_COLUMNS).issubset(
                 set(df_unmatched.columns).intersection(df_canonical.columns)
             ):
                 numeric_range_reranker = NumericRangeRerankerConfig()
@@ -245,54 +247,65 @@ class SplinkStage(MatchingStage):
             self.predictions_table = _materialise_splink_table(
                 con, prediction_output, "predictions"
             )
-            prediction_columns = set(prediction_output.columns)
-            df_predict_for_improvement = _preserve_anchored_name_aliases(
-                con, raw_prediction_ddb, df_unmatched
-            )
-            if numeric_range_reranker is None:
-                df_predict_for_improvement = project_splink_predictions(
-                    con,
-                    df_predict_for_improvement,
-                    retain_intermediate_calculation_columns=(
-                        self.retain_intermediate_calculation_columns
+            if self.rerank_candidates:
+                prediction_columns = set(prediction_output.columns)
+                df_predict_for_improvement = _preserve_anchored_name_aliases(
+                    con, raw_prediction_ddb, df_unmatched
+                )
+                if numeric_range_reranker is None:
+                    df_predict_for_improvement = project_splink_predictions(
+                        con,
+                        df_predict_for_improvement,
+                        retain_intermediate_calculation_columns=(
+                            self.retain_intermediate_calculation_columns
+                        ),
+                    )
+                df_improved = _improve_predictions_using_distinguishing_tokens(
+                    df_predict=df_predict_for_improvement,
+                    con=con,
+                    match_weight_threshold=self._improve_threshold_match_weight,
+                    top_n_matches=self._improve_top_n_matches,
+                    use_bigrams=self._improve_use_bigrams,
+                    REWARD_MULTIPLIER=self._reranker_token_reward_multiplier,
+                    BIGRAM_REWARD_MULTIPLIER=self._reranker_bigram_reward_multiplier,
+                    additional_columns_to_retain=[
+                        column
+                        for column in _RERANKER_COLUMNS
+                        if {f"{column}_l", f"{column}_r"} <= prediction_columns
+                    ]
+                    or None,
+                    numeric_range_reranker=numeric_range_reranker,
+                    df_addresses_to_match=df_unmatched,
+                    df_addresses_to_search_within=df_canonical,
+                    _projection=(
+                        "full" if self.retain_intermediate_calculation_columns else "lean"
                     ),
                 )
-            df_improved = _improve_predictions_using_distinguishing_tokens(
-                df_predict=df_predict_for_improvement,
-                con=con,
-                match_weight_threshold=self._improve_threshold_match_weight,
-                top_n_matches=self._improve_top_n_matches,
-                use_bigrams=self._improve_use_bigrams,
-                REWARD_MULTIPLIER=self._reranker_token_reward_multiplier,
-                BIGRAM_REWARD_MULTIPLIER=self._reranker_bigram_reward_multiplier,
-                additional_columns_to_retain=[
-                    column
-                    for column in _RERANKER_COLUMNS
-                    if {f"{column}_l", f"{column}_r"} <= prediction_columns
-                ]
-                or None,
-                numeric_range_reranker=numeric_range_reranker,
-                df_addresses_to_match=df_unmatched,
-                df_addresses_to_search_within=df_canonical,
-                _projection=(
-                    "full" if self.retain_intermediate_calculation_columns else "lean"
-                ),
-            )
-            workspace.callback(_drop_table_and_registered_aliases, con, df_improved.alias)
-            df_improved = learned_reranking.learned_reranker_relation(con, df_improved)
-            df_improved = relation_markers.improve_predictions_using_property_roles(
-                df_predict=df_improved,
-                con=con,
-            )
-            if self._use_relation_marker_reranker:
-                df_improved = relation_markers.improve_predictions_using_relation_markers(
+                workspace.callback(
+                    _drop_table_and_registered_aliases, con, df_improved.alias
+                )
+                df_improved = learned_reranking.learned_reranker_relation(
+                    con, df_improved
+                )
+                df_improved = relation_markers.improve_predictions_using_property_roles(
                     df_predict=df_improved,
                     con=con,
                 )
-            adjusted = _rerank_guarded_premise_names(con, df_improved, source_context)
-            adjusted = property_text.promote_named_properties(
-                con, adjusted, source_context
-            )
+                if self._use_relation_marker_reranker:
+                    df_improved = (
+                        relation_markers.improve_predictions_using_relation_markers(
+                            df_predict=df_improved,
+                            con=con,
+                        )
+                    )
+                adjusted = _rerank_guarded_premise_names(con, df_improved, source_context)
+                adjusted = property_text.promote_named_properties(
+                    con, adjusted, source_context
+                )
+            else:
+                adjusted = con.table(self.predictions_table).project(
+                    "*, 0.0 AS mw_adjustment"
+                )
             self.improved_predictions_table = _materialise_splink_table(
                 con, adjusted, "improved_predictions"
             )
