@@ -4,7 +4,7 @@ import json
 import logging
 import shutil
 import tempfile
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -2465,13 +2465,18 @@ def test_collated_folder_input_uses_native_storage(
     assert (tmp_path / "ukam_manifest.json").exists()
 
 
-def test_minhash_novel_candidates_expand_aliases_and_cap_uprns(con):
+@pytest.mark.parametrize("memory_limit", ["1GB", "-1"])
+def test_minhash_batches_keep_stock_pairs_and_cap_novel_uprns(
+    con, monkeypatch, memory_limit
+):
     from uk_address_matcher.cleaning.steps.minhash import (
         _build_word_minhash,
-        _word_minhash_new_blocked_pairs,
         _WordMinHash,
     )
+    from uk_address_matcher.linking_model.matching.stages import splink
 
+    con.execute("SET memory_limit = ?", [memory_limit])
+    monkeypatch.setattr(splink, "_MINHASH_BATCH_ROWS_PER_GB", 1)
     canonical = con.sql("""
         SELECT * FROM (VALUES
             (1, 'A', ['CHURCH']), (2, 'B', ['CHURCH']),
@@ -2480,21 +2485,35 @@ def test_minhash_novel_candidates_expand_aliases_and_cap_uprns(con):
         ) t(ukam_address_id, unique_id, clean_full_address_tokens)
     """)
     source = con.sql("""
-        SELECT 12 AS ukam_address_id, ['CHURHC'] AS clean_full_address_tokens
+        SELECT * FROM (VALUES (12, ['CHURHC']), (14, ['CHURHC']))
+            t(ukam_address_id, clean_full_address_tokens)
     """)
     stock = con.sql("""
-        SELECT '0' AS match_key, 'c_-__-1' AS join_key_l, 'm_-__-12' AS join_key_r
+        SELECT * FROM (VALUES
+            ('0', 'c_-__-1', 'm_-__-12'), ('0', 'c_-__-4', 'm_-__-14')
+        ) t(match_key, join_key_l, join_key_r)
     """)
-    with _build_word_minhash(
-        canonical, con, aliases=5, chunk_size=2, native_storage=False
-    ) as (words, postings, info):
+    with (
+        _build_word_minhash(
+            canonical, con, aliases=5, chunk_size=2, native_storage=False
+        ) as (words, postings, info),
+        ExitStack() as workspace,
+    ):
         sidecar = _WordMinHash(words, postings, info["word_id_bits"])
-        pairs = _word_minhash_new_blocked_pairs(con, source, canonical, stock, sidecar)
-        assert pairs.order("join_key_l").fetchall() == [
+        combined = splink._materialise_minhash_blocked_pairs(
+            con, source, canonical, stock, sidecar, workspace
+        )
+        assert con.table(combined).order("join_key_r, join_key_l").fetchall() == [
+            ("0", "c_-__-1", "m_-__-12"),
             ("99", "c_-__-2", "m_-__-12"),
             ("99", "c_-__-3", "m_-__-12"),
             ("99", "c_-__-4", "m_-__-12"),
+            ("99", "c_-__-1", "m_-__-14"),
+            ("99", "c_-__-2", "m_-__-14"),
+            ("99", "c_-__-3", "m_-__-14"),
+            ("0", "c_-__-4", "m_-__-14"),
         ]
+    assert (combined,) not in con.sql("SHOW TABLES").fetchall()
 
 
 @pytest.mark.parametrize(

@@ -67,6 +67,7 @@ _RANGE_AUDIT_COLUMNS = (
     "numeric_range_tf_bits",
     "numeric_range_adjustment",
 )
+_MINHASH_BATCH_ROWS_PER_GB = 12_500
 
 
 def _materialise_splink_table(
@@ -77,6 +78,48 @@ def _materialise_splink_table(
     name = f"__ukam__splink__{purpose}__{_uid()}"
     con.execute(f'CREATE TEMP TABLE "{name}" AS {relation.sql_query()}').fetchall()
     return name
+
+
+def _materialise_minhash_blocked_pairs(
+    con: duckdb.DuckDBPyConnection,
+    source: duckdb.DuckDBPyRelation,
+    canonical: duckdb.DuckDBPyRelation,
+    stock_pairs: duckdb.DuckDBPyRelation,
+    sidecar: _WordMinHash,
+    workspace: ExitStack,
+) -> str:
+    # DuckDB formats an unlimited budget in PiB, beyond its byte parser's range.
+    ((query_count, memory_bytes),) = con.sql(f"""
+        SELECT count(*),
+            CASE WHEN NOT ends_with(current_setting('memory_limit'), ' PiB')
+                THEN parse_formatted_bytes(current_setting('memory_limit'))
+            END
+        FROM ({source.sql_query()})
+    """).fetchall()
+    batch_count = 1
+    if memory_bytes is not None:
+        # Size intermediate probe and overlap joins using the observed 8 GB run.
+        batch_rows = max(1, _MINHASH_BATCH_ROWS_PER_GB * memory_bytes // 1_000_000_000)
+        batch_count = max(1, (query_count + batch_rows - 1) // batch_rows)
+    combined_name = _materialise_splink_table(con, stock_pairs, "minhash_blocked")
+    workspace.callback(_drop_table_and_registered_aliases, con, combined_name)
+    for batch in range(batch_count):
+        batch_source = source
+        batch_stock = stock_pairs
+        if batch_count > 1:
+            batch_source = source.filter(
+                f"hash(ukam_address_id::BIGINT) % {batch_count} = {batch}"
+            )
+            batch_stock = stock_pairs.filter(
+                "hash(try_cast(split_part(join_key_r, '-__-', 2) AS BIGINT)) "
+                f"% {batch_count} = {batch}"
+            )
+        extra_pairs = _word_minhash_new_blocked_pairs(
+            con, batch_source, canonical, batch_stock, sidecar
+        )
+        # Retrieval excludes stock candidates at UPRN level before expanding aliases.
+        con.execute(f'INSERT INTO "{combined_name}" BY NAME {extra_pairs.sql_query()}')
+    return combined_name
 
 
 @dataclass(repr=False, kw_only=True)
@@ -209,23 +252,14 @@ class SplinkStage(MatchingStage):
             blocked_pairs = linker.inference.compute_blocked_pairs_for_predict_chunk()
             owned_frames.append(blocked_pairs)
             if self._word_minhash is not None:
-                extra_pairs = _word_minhash_new_blocked_pairs(
+                combined_name = _materialise_minhash_blocked_pairs(
                     con,
                     df_unmatched,
                     df_canonical,
                     blocked_pairs.as_duckdbpyrelation(),
                     self._word_minhash,
+                    workspace,
                 )
-                # The helper anti-joins at UPRN level before alias expansion;
-                # therefore the two sets are disjoint and UNION ALL is safe.
-                combined = con.sql(
-                    f"SELECT * FROM {blocked_pairs.physical_name} UNION ALL "
-                    f"SELECT * FROM ({extra_pairs.sql_query()})"
-                )
-                combined_name = _materialise_splink_table(
-                    con, combined, "minhash_blocked"
-                )
-                workspace.callback(_drop_table_and_registered_aliases, con, combined_name)
                 blocked_pairs = linker.table_management.register_table(
                     combined_name, combined_name
                 )
