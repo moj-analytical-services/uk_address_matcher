@@ -16,6 +16,7 @@ from duckdb import (
 from splink import DuckDBAPI, Linker, SettingsCreator, block_on
 from sqlglot import exp, parse_one
 
+from uk_address_matcher.cleaning.local_keys import _ensure_local_key_evidence
 from uk_address_matcher.cleaning.materialisation import _parquet_preserves_type
 from uk_address_matcher.cleaning.pipelines import _classify_numericless
 from uk_address_matcher.cleaning.rehydration.token_views import (
@@ -416,22 +417,10 @@ def _align_postcode_name_columns(
     df_addresses_to_match: DuckDBPyRelation,
     df_addresses_to_search_within: DuckDBPyRelation,
 ) -> tuple[DuckDBPyRelation, DuckDBPyRelation]:
-    """Add neutral typed evidence fields where prepared inputs lack them."""
-    for column, expression in (
-        ("lk_level_by_alias", "MAP([]::VARCHAR[], []::INTEGER[])"),
-        ("lk_anchor_uprns", "[]::VARCHAR[]"),
-        ("lk_word_support_by_uprn", "MAP([]::VARCHAR[], []::INTEGER[])"),
-        ("lk_eligible", "false"),
-    ):
-        if column not in df_addresses_to_match.columns:
-            df_addresses_to_match = df_addresses_to_match.select(
-                f"*, {expression} AS {column}"
-            )
-        if column not in df_addresses_to_search_within.columns:
-            df_addresses_to_search_within = df_addresses_to_search_within.select(
-                f"*, {expression} AS {column}"
-            )
-    return df_addresses_to_match, df_addresses_to_search_within
+    return (
+        _ensure_local_key_evidence(df_addresses_to_match),
+        _ensure_local_key_evidence(df_addresses_to_search_within),
+    )
 
 
 def _get_linker(

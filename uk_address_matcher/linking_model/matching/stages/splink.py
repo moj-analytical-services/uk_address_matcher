@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, ClassVar, Literal
 
 from uk_address_matcher.cleaning.local_keys import (
+    _ensure_local_key_evidence,
     _local_key_workspace,
     add_local_key_features,
 )
@@ -117,6 +118,7 @@ class SplinkStage(MatchingStage):
     _word_minhash: _WordMinHash | None = field(
         default=None, init=False, repr=False, compare=False
     )
+    _local_keys_enabled: bool = field(default=True, init=False, repr=False, compare=False)
 
     # Populated after find_matches runs — used by MatchResult for inspection
     linker: Linker | None = field(default=None, init=False, repr=False)
@@ -162,11 +164,15 @@ class SplinkStage(MatchingStage):
         completed = False
         workspace = ExitStack()
         try:
-            workspace.enter_context(_local_key_workspace(con))
             source_context = _source_context(con, df_unmatched)
-            df_unmatched, df_canonical = add_local_key_features(
-                con, df_unmatched, df_canonical
-            )
+            if self._local_keys_enabled:
+                workspace.enter_context(_local_key_workspace(con))
+                df_unmatched, df_canonical = add_local_key_features(
+                    con, df_unmatched, df_canonical
+                )
+            else:
+                df_unmatched = _ensure_local_key_evidence(df_unmatched)
+                df_canonical = _ensure_local_key_evidence(df_canonical)
 
             linker_columns = list(_RERANKER_COLUMNS)
             numeric_range_reranker = None

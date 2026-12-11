@@ -29,6 +29,7 @@ from uk_address_matcher.cleaning.pipelines import (
     _register_inverted_index_table,
 )
 from uk_address_matcher.cleaning.steps.inverted_index import (
+    BASE_POSTING_CAP,
     DEFAULT_INDEXING_STRATEGIES,
     DEFAULT_INVERTED_INDEX_LOOKUP_STRATEGIES,
     MESSY_INVERTED_INDEX_LOOKUP_STRATEGIES,
@@ -40,8 +41,13 @@ from uk_address_matcher.cleaning.steps.inverted_index import (
     _derive_district_singleton_trigrams,
     _derive_keys_for_strategy,
     _lookup_keys_in_inverted_index,
+    _messy_lookup_strategies,
 )
-from uk_address_matcher.cleaning.steps.minhash import _build_word_minhash
+from uk_address_matcher.cleaning.steps.minhash import (
+    _WORD_MINHASH_CONFIG,
+    _build_word_minhash,
+    _WordMinHashConfig,
+)
 from uk_address_matcher.cleaning.steps.roadlike_places import (
     _prepare_roadlike_place_input,
     derive_top_1_road_keys,
@@ -64,6 +70,7 @@ from uk_address_matcher.logging.progress import (
     _ProgressBar,
     resolve_progress_mode,
 )
+from uk_address_matcher.run_modes import _RunProfile
 from uk_address_matcher.sql_pipeline.helpers import (
     _drop_table_and_registered_aliases,
     _uid,
@@ -730,6 +737,7 @@ def _derive_postcode_features(
                     total_chunks=total_batches,
                 )
         if singleton_trigram_index is not None:
+            # Medium runs still need district fallbacks for global postings over 20.
             updated_inverted_index = _materialise_relation(
                 con,
                 con.sql(f"""
@@ -745,6 +753,7 @@ def _derive_postcode_features(
                     ANTI JOIN (
                         SELECT key FROM existing_index
                         WHERE index_strategy = 'trigram'
+                          AND len(unique_ids) <= {BASE_POSTING_CAP}
                     ) AS global_trigrams
                         ON singleton.phrase = global_trigrams.key
                 """),
@@ -1144,6 +1153,7 @@ def _derive_word_minhash(
     *,
     num_of_chunks: int,
     native_storage: bool = False,
+    config: _WordMinHashConfig = _WORD_MINHASH_CONFIG,
 ) -> AbstractContextManager[tuple[DuckDBPyRelation, DuckDBPyRelation, dict[str, object]]]:
     aliases = cleaned_addresses.count("*").fetchall()[0][0]
     return _build_word_minhash(
@@ -1152,6 +1162,7 @@ def _derive_word_minhash(
         aliases=aliases,
         chunk_size=_calculate_chunk_size(aliases, num_of_chunks),
         native_storage=native_storage,
+        config=config,
     )
 
 
@@ -1702,6 +1713,7 @@ def prepare_data_for_matching(
     *,
     dataset_role: Literal["messy", "canonical"] | None = None,
     _district_endings: DuckDBPyRelation | None = None,
+    _profile: _RunProfile | None = None,
     _precleaned_addresses: bool = False,
     _drop_columns: Collection[str] = (),
     _owned_chunks: dict[str, int] | None = None,
@@ -1808,7 +1820,9 @@ def prepare_data_for_matching(
         else "clean_full_address"
     )
 
-    if derive_distinguishing_wrt_adjacent_records:
+    if derive_distinguishing_wrt_adjacent_records and (
+        _profile is None or _profile.adjacent_distinguishing
+    ):
         try:
             logger.debug("Deriving adjacent-record distinguishing tokens")
             distinguishing_table_name = f"__ukam_distinguishing_tokens_{uid}"
@@ -1835,7 +1849,11 @@ def prepare_data_for_matching(
         lookup_strategies = _inverted_index_strategies
         if lookup_strategies is None:
             lookup_strategies = (
-                MESSY_INVERTED_INDEX_LOOKUP_STRATEGIES
+                (
+                    _messy_lookup_strategies(_profile)
+                    if _profile is not None
+                    else MESSY_INVERTED_INDEX_LOOKUP_STRATEGIES
+                )
                 if dataset_role == "messy"
                 else DEFAULT_INVERTED_INDEX_LOOKUP_STRATEGIES
             )
@@ -1850,7 +1868,7 @@ def prepare_data_for_matching(
             if inv_idx_table_name is not None
             else list(QUEUE_INVERTED_INDEX_SELF)
         )
-        if dataset_role == "messy":
+        if dataset_role == "messy" and (_profile is None or _profile.postcode_features):
             additional_stages.append(
                 _annotate_locality_endings(
                     district_endings_sql=(
