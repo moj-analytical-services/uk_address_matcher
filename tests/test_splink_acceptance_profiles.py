@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 from inspect import Parameter, signature
+from pathlib import Path
 
 import duckdb
 import pytest
 
-from uk_address_matcher import AddressMatcher, SplinkStage
+from dev_scripts.model_training.export_learned_acceptance import export_features
+from uk_address_matcher import AddressMatcher, SplinkStage, prepare_canonical_folder
 from uk_address_matcher.labelling.manifest import _splink_configuration
 from uk_address_matcher.post_linkage.distinguishing_features.runner_up_acceptance import (
     _accept_shortlist,
@@ -428,3 +430,38 @@ def test_learned_profiles_preserve_physical_winners_across_execution_modes() -> 
         )
         assert strict_shortlist == shortlist
         assert all(row[2] is None for row in strict)
+
+
+def test_training_export_keeps_unmatched_residuals_in_case_denominator(
+    tmp_path: Path,
+) -> None:
+    canonical_path = tmp_path / "canonical"
+    cohort_path = tmp_path / "cohort.parquet"
+    feature_path = tmp_path / "features.parquet"
+    case_path = tmp_path / "cases.parquet"
+    with duckdb.connect() as con:
+        canonical = con.sql("""
+            SELECT * FROM (VALUES
+                ('1', 'FLAT 2B SILVERWOD COTTAGE PINE LANE', 'AB1 2CD'),
+                ('2', 'FLAT 2D SILVER WOOD COTTAGE PINE LANE', 'AB1 2CD'),
+                ('3', '17 ROSE ROAD', 'AB1 1AA')
+            ) AS rows(unique_id, address_concat, postcode)
+        """)
+        prepare_canonical_folder(canonical, output_folder=canonical_path, con=con)
+        con.sql("""
+            SELECT * FROM (VALUES
+                ('exact', 'A', '3', '17 ROSE ROAD', 'AB1 1AA'),
+                ('fuzzy', 'B', '1', 'FLAT 2B SILVER WOOD COTTAGE PINE LANE', 'AB1 2CD'),
+                ('unknown', 'C', '4', '44 ZEBRA ZONE', 'ZZ9 9ZZ')
+            ) AS rows(id, src, expected, address_concat, postcode)
+        """).write_parquet(str(cohort_path))
+
+        export_features(canonical_path, cohort_path, feature_path, cases_output=case_path)
+
+        features = con.read_parquet(str(feature_path))
+        assert features.project("id, src, target").fetchall() == [("fuzzy", "B", 1)]
+        assert len(features.columns) == 153
+        assert "expected" not in features.columns
+        assert con.read_parquet(str(case_path)).order("id").project(
+            "id, expected, emitted"
+        ).fetchall() == [("fuzzy", "1", "1"), ("unknown", "4", None)]
