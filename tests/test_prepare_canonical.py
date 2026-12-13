@@ -327,7 +327,7 @@ def test_prepared_local_keys_span_cleaning_and_output_chunks(con, tmp_path):
     canonical = con.sql("""
         SELECT * FROM (VALUES
             ('001', 'MEADOW COTTAGE 54 TEST ROAD', 'ZZ1 1ZZ'),
-            ('002', 'MEADOW HOUSE 56 TEST ROAD', 'ZZ1 1ZZ'),
+            ('002', 'MEADOW COTTAGE 56 TEST ROAD', 'ZZ1 1ZZ'),
             ('003', 'ORCHARD HOUSE 58 TEST ROAD', 'ZZ1 1ZZ'),
             ('004', 'PINE LODGE 60 TEST ROAD', 'ZZ1 1ZZ')
         ) addresses(unique_id, address_concat, postcode)
@@ -346,10 +346,13 @@ def test_prepared_local_keys_span_cleaning_and_output_chunks(con, tmp_path):
         .select("local_key_index")
         .fetchall()[0][0]
     )
-    meadow = next(
-        key for key in index if key["kind"] == "word" and key["key"] == "MEADOW"
-    )
-    assert (meadow["df_uprns"], meadow["n_uprns"]) == (2, 4)
+    assert {
+        (key["pos"], key["kind"], key["key"], key["df_uprns"], key["n_uprns"])
+        for key in index
+    } >= {
+        (1, "word", "MEADOW", 2, 4),
+        (1, "phrase", "MEADOW COTTAGE", 2, 4),
+    }
     manifest = json.loads((tmp_path / "ukam_manifest.json").read_text())
     assert "derive_local_keys" not in manifest["preparation_options"]
 
@@ -1128,34 +1131,6 @@ def test_prepared_canonical_schema_matches_debug_option(
     manifest = json.loads((tmp_path / "ukam_manifest.json").read_text())
     loaded_relation = load_prepared_canonical_data(tmp_path, con=con).addresses
     loaded_columns = set(loaded_relation.columns)
-    expected_token_views = (
-        canonical_relation.select(
-            """
-        unique_id,
-        list_transform(
-            distinguishing_token_parts,
-            lambda part: part.token
-        ) AS distinguishing_adj_start_tokens,
-        list_transform(
-            list_filter(distinguishing_token_parts, lambda part: part.is_lexical),
-            lambda part: part.token
-        ) AS distinguishing_lexical_tokens
-        """
-        )
-        .order("unique_id")
-        .fetchall()
-    )
-    actual_token_views = (
-        loaded_relation.select(
-            """
-        unique_id,
-        distinguishing_adj_start_tokens,
-        distinguishing_lexical_tokens
-        """
-        )
-        .order("unique_id")
-        .fetchall()
-    )
     expected_numeric_token_views = (
         canonical_relation.select(
             """
@@ -1182,7 +1157,6 @@ def test_prepared_canonical_schema_matches_debug_option(
     )
 
     assert "very_unusual_tokens_arr" not in columns
-    assert actual_token_views == expected_token_views
     assert actual_numeric_token_views == expected_numeric_token_views
     assert {"numeric_token_2", "numeric_token_3"}.isdisjoint(columns)
     assert {
@@ -1195,8 +1169,14 @@ def test_prepared_canonical_schema_matches_debug_option(
         "distinguishing_adj_start_tokens",
         "distinguishing_lexical_tokens",
     }.isdisjoint(columns) is (not add_debug_features)
-    assert "common_adj_start_tokens" in columns
-    assert "distinguishing_token_parts" in columns
+    compact_columns = {"ukam_distinguishing_prefix_length", "ukam_local_key_parts"}
+    assert compact_columns <= columns
+    assert compact_columns.isdisjoint(loaded_columns)
+    assert {
+        "common_adj_start_tokens",
+        "distinguishing_token_parts",
+        "local_key_index",
+    }.isdisjoint(columns)
     debug_columns = {
         "original_address_concat",
         "numeric_role_keys",
@@ -1210,6 +1190,7 @@ def test_prepared_canonical_schema_matches_debug_option(
         "common_adj_start_tokens",
         "distinguishing_adj_start_tokens",
         "distinguishing_lexical_tokens",
+        "local_key_index",
     }.issubset(loaded_columns)
     assert "clean_full_address_tokens" in columns
     assert "clean_full_address" not in columns
@@ -2066,7 +2047,8 @@ def test_prepare_persists_distinguishing_tokens_with_array_types(
         SELECT * FROM (VALUES
             ('C1', 'FLAT A 1 HIGH STREET CAMDEN LONDON', 'N1 1AA'),
             ('C2', '1 HIGH STREET CAMDEN LONDON', 'N1 1AA'),
-            ('C3', '9 SOLO ROAD YORK', 'Y1 1AA')
+            ('C3', '9 SOLO ROAD YORK', 'Y1 1AA'),
+            ('C4', 'BEECH FARM 1 HIGH STREET CAMDEN LONDON', 'N1 1AA')
         ) AS t(unique_id, address_concat, postcode)
         """
     )
@@ -2082,21 +2064,24 @@ def test_prepare_persists_distinguishing_tokens_with_array_types(
     loaded = load_prepared_canonical_data(tmp_path, con=con).addresses
     column_types = dict(zip(loaded.columns, map(str, loaded.types)))
     actual = {
-        unique_id: distinguishing
-        for unique_id, distinguishing in loaded.project(
+        unique_id: (prefix, lexical, suffix)
+        for unique_id, prefix, lexical, suffix in loaded.project(
             """
             unique_id,
-            distinguishing_adj_start_tokens
+            distinguishing_adj_start_tokens,
+            distinguishing_lexical_tokens,
+            common_adj_start_tokens
             """
         ).fetchall()
     }
 
     assert column_types["distinguishing_adj_start_tokens"] == "VARCHAR[]"
-    assert "common_adj_start_tokens" in loaded.columns
+    shared_suffix = ["1", "HIGH", "STREET", "CAMDEN", "LONDON"]
     assert actual == {
-        "C1": ["FLAT", "A"],
-        "C2": [],
-        "C3": [],
+        "C1": (["FLAT", "A"], [], shared_suffix),
+        "C2": ([], [], shared_suffix),
+        "C3": ([], [], ["9", "SOLO", "ROAD", "YORK"]),
+        "C4": (["BEECH", "FARM"], ["BEECH"], shared_suffix),
     }
 
 
