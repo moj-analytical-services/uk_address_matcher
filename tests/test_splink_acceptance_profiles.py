@@ -5,12 +5,14 @@ from inspect import Parameter, signature
 import duckdb
 import pytest
 
-from uk_address_matcher import SplinkStage
+from uk_address_matcher import AddressMatcher, SplinkStage
 from uk_address_matcher.labelling.manifest import _splink_configuration
 from uk_address_matcher.post_linkage.distinguishing_features.runner_up_acceptance import (
     _accept_shortlist,
     _acceptance_conditions,
     _acceptance_filter_sql,
+    _acceptance_sql,
+    _apply_learned_acceptance,
     _source_context,
 )
 
@@ -228,3 +230,201 @@ def test_premise_conflict_vetoes_winner_without_promoting_rival(
 def test_acceptance_profile_is_validated(profile: str) -> None:
     with pytest.raises(ValueError, match="acceptance_profile"):
         SplinkStage(acceptance_profile=profile)  # type: ignore[arg-type]
+
+
+def test_learned_acceptance_support_and_pair_integrity() -> None:
+    with duckdb.connect() as con:
+        best = con.sql("""
+            SELECT * FROM (VALUES
+                (1, 11, '100', 1, 14.0), (1, 12, '101', 2, 9.0),
+                (2, 21, '200', 1, 10.0),
+                (3, 31, '300', 1, 18.0), (3, 32, '301', 2, 10.0),
+                (4, 41, '400', 1, 18.0), (4, 42, '401', 2, 17.0)
+            ) AS rows(ukam_address_id_r, ukam_address_id_l, unique_id_l,
+                       candidate_rank, match_weight)
+        """)
+        rank_one = best.filter("candidate_rank = 1")
+        adjusted = best.project("""
+            ukam_address_id_r, ukam_address_id_l, match_weight - 1
+                AS match_weight_original,
+            1.0 AS token_reward, 0 AS token_absence_penalty,
+            0 AS bigram_reward, 0 AS bigram_absence_penalty, 0 AS missing_token_penalty,
+            0 AS positional_conflict_penalty, 0 AS promotion_delta,
+            0 AS learned_reranker_adjustment, 0 AS property_role_adjustment,
+            0 AS property_bonus, 0 AS property_penalty, 0 AS numeric_range_adjustment,
+            false AS alias_selected,
+            IF(ukam_address_id_r = 1, '2 THE STABLE', '17 ROSE ROAD')
+                AS clean_full_address_r,
+            CASE WHEN ukam_address_id_l = 11 THEN 'FLAT 2 THE STABLE'
+                WHEN ukam_address_id_l = 12 THEN 'FLAT 2'
+                WHEN ukam_address_id_l IN (32, 42) THEN '18 ROSE ROAD'
+                ELSE '17 ROSE ROAD' END AS clean_full_address_l,
+            IF(ukam_address_id_r = 2, NULL, 'AB1 2CD') AS postcode_r,
+            'AB1 2CD' AS postcode_l
+        """)
+        factors = """
+            distinguishing_ordered_signature distinguishing_lexical_tokens
+            address_structure_numeric_context address_without_numbers inferred_road
+            flat_identity sub_premise_identifier numeric_token_1 tf_adj_numeric_token_1
+            numeric_token_2 tf_adj_numeric_token_2 numeric_token_3 tf_adj_numeric_token_3
+            token_rel_freq_arr_hist postcode signature_evidence
+            commercial_same_role_numeric_contradiction joint_local_evidence
+            local_name_already_in_joint postcode_distinguishing_name name_agreement
+        """.split()
+        raw = best.project(
+            "ukam_address_id_r, ukam_address_id_l, "
+            + ", ".join(f"0.0::DOUBLE AS mw_{factor}" for factor in factors)
+        )
+        scores = con.sql(f"""
+            WITH cases AS (
+                SELECT ukam_address_id_r AS i, i AS id FROM ({rank_one.sql_query()})
+            ),
+            ukam_features AS ({_acceptance_sql("features")}),
+            ukam_scores AS ({_acceptance_sql("model")})
+            SELECT support FROM ukam_scores ORDER BY id
+        """).fetchall()
+        assert [score for (score,) in scores[:2]] == pytest.approx(
+            [0.8012908304529857, 0.9681154242011207], abs=1e-12, rel=0
+        )
+        assert all(score >= 0.90 for (score,) in scores[2:])
+
+        shortlist = con.sql("""
+            SELECT best.*, adjusted.clean_full_address_l, adjusted.postcode_l,
+                adjusted.clean_full_address_r AS address_concat_r,
+                best.match_weight - lead(best.match_weight) OVER (
+                    PARTITION BY ukam_address_id_r ORDER BY candidate_rank
+                ) AS distinguishability
+            FROM best JOIN adjusted USING (ukam_address_id_r, ukam_address_id_l)
+        """)
+        source = adjusted.project("""
+            ukam_address_id_r AS ukam_address_id, postcode_r AS postcode,
+            clean_full_address_r AS clean_full_address, false AS is_numericless
+        """).distinct()
+        accepted = _accept_shortlist(
+            con,
+            shortlist,
+            source,
+            _acceptance_conditions("balanced", -20, 1.5),
+            third_contender_floor=-20,
+        )
+        legacy_precision = _accept_shortlist(
+            con, shortlist, source, _acceptance_conditions("precision", -20, 0.1)
+        )
+        assert legacy_precision.project("ukam_address_id_l").fetchall() == [(21,)]
+        for profile, expected in (
+            ("balanced", [(11,), (21,), (31,)]),
+            ("precision", [(21,), (31,)]),
+        ):
+            assert (
+                _apply_learned_acceptance(con, accepted, best, adjusted, raw, profile)
+                .order("ukam_address_id_r")
+                .project("ukam_address_id_l")
+                .fetchall()
+                == expected
+            )
+
+        for bad_raw in (
+            raw.filter("ukam_address_id_l <> 12"),
+            raw.union(raw.filter("ukam_address_id_l = 12")),
+        ):
+            with pytest.raises(duckdb.Error, match="exactly one adjusted and raw row"):
+                _apply_learned_acceptance(
+                    con, accepted, best, adjusted, bad_raw, "balanced"
+                ).fetchall()
+
+
+def test_learned_decision_uses_inclusive_unrounded_thresholds() -> None:
+    with duckdb.connect() as con:
+        assert con.sql(f"""
+            WITH fixtures(id, emitted, weight, support) AS (
+                VALUES (1, 'a', -3.0, 0.30), (2, 'b', -3.000001, 1.0),
+                    (3, 'c', 8.0, 0.90), (4, 'd', 7.999999, 1.0),
+                    (5, 'e', 8.0, 0.899999), (6, 'f', 8.0, 0.299999),
+                    (7, NULL, 8.0, 1.0), (8, 'g', 8.0, NULL)
+            ),
+            cases AS (SELECT id, emitted, weight FROM fixtures),
+            ukam_scores AS (SELECT id, support FROM fixtures WHERE support IS NOT NULL),
+            proposals AS ({_acceptance_sql("decide")})
+            SELECT balanced_uprn, precision_uprn, status FROM proposals ORDER BY id
+        """).fetchall() == [
+            ("a", None, "scored"),
+            (None, None, "below reporting floor"),
+            ("c", "c", "scored"),
+            ("d", None, "scored"),
+            ("e", None, "scored"),
+            (None, None, "scored"),
+            (None, None, "no balanced decision"),
+            (None, None, "missing or invalid score"),
+        ]
+
+
+def test_learned_profiles_preserve_physical_winners_across_execution_modes() -> None:
+    with duckdb.connect() as con:
+        canonical = con.sql("""
+            SELECT * FROM (VALUES
+                ('1', 'FLAT 2B SILVERWOD COTTAGE PINE LANE', 'AB1 2CD'),
+                ('1', 'FLAT 2B SILVER WOOD COTTAGE PINE LANE', 'AB1 2CD'),
+                ('2', 'FLAT 2D SILVER WOOD COTTAGE PINE LANE', 'AB1 2CD'),
+                ('3', '17 ROSE ROAD', 'AB1 1AA')
+            ) AS addresses(unique_id, address_concat, postcode)
+        """)
+        messy = con.sql("""
+            SELECT * FROM (VALUES
+                ('repeated', 'FLAT 2B SILVER WOOD COTTAGE PINE LANE', 'AB1 2CD'),
+                ('repeated', '17 ROSE ROAD', NULL),
+                ('wrong-postcode', '17 ROSE ROAD', 'AB1 1AB')
+            ) AS addresses(unique_id, address_concat, postcode)
+        """)
+
+        def run(stage: SplinkStage, chunks: int = 1):
+            with AddressMatcher(
+                canonical,
+                messy,
+                con=con,
+                stages=[stage],
+                matching_num_chunks=chunks,
+                show_progress="off",
+            ).match() as result:
+                matches = result.matches(all_columns=True)
+                assert "support" not in matches.columns
+                rows = (
+                    matches.order("address_id, original_address_concat")
+                    .project("""
+                    address_id, original_address_concat, canonical_address_id,
+                    canonical_ukam_address_id, match_weight, distinguishability
+                """)
+                    .fetchall()
+                )
+                shortlist = (
+                    con.table(stage.best_matches_table)
+                    .order("unique_id_r, candidate_rank")
+                    .project(
+                        "unique_id_r, address_concat_r, unique_id_l, ukam_address_id_l,"
+                        " candidate_rank, match_weight, distinguishability"
+                    )
+                    .order("unique_id_r, address_concat_r, candidate_rank")
+                    .fetchall()
+                    if stage.best_matches_table
+                    else None
+                )
+                return rows, shortlist
+
+        balanced, shortlist = run(SplinkStage())
+        assert len(balanced) == 3
+        assert balanced[1][2] == "1"
+        assert run(SplinkStage(retain_intermediate_calculation_columns=True)) == (
+            balanced,
+            shortlist,
+        )
+        assert run(SplinkStage(), chunks=2)[0] == balanced
+        precision, precision_shortlist = run(SplinkStage(acceptance_profile="precision"))
+        assert precision_shortlist == shortlist
+        assert any(row[2] is not None for row in precision)
+        assert [row for row in precision if row[2] is not None] == [
+            row for row in balanced if row in precision and row[2] is not None
+        ]
+        strict, strict_shortlist = run(
+            SplinkStage(minimum_match_weight=100, minimum_distinguishability=100)
+        )
+        assert strict_shortlist == shortlist
+        assert all(row[2] is None for row in strict)

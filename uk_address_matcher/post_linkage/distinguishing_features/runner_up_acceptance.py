@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from functools import lru_cache
+from importlib.resources import files
+from typing import TYPE_CHECKING, Literal
 
 from uk_address_matcher.cleaning.pipelines import _classify_numericless
 from uk_address_matcher.post_linkage.distinguishing_features.premise_guard import (
@@ -122,4 +124,47 @@ def _accept_shortlist(
         FROM ordinary_winners AS winner
         LEFT JOIN premise_conflicts AS conflict USING (ukam_address_id_r)
         WHERE conflict.ukam_address_id_r IS NULL
+    """)
+
+
+@lru_cache(maxsize=None)
+def _acceptance_sql(name: str) -> str:
+    return (
+        files("uk_address_matcher.data")
+        .joinpath("learned_acceptance", f"{name}.sql")
+        .read_text(encoding="utf-8")
+        .strip()
+        .removesuffix(";")
+    )
+
+
+def _apply_learned_acceptance(
+    con: duckdb.DuckDBPyConnection,
+    accepted: duckdb.DuckDBPyRelation,
+    best: duckdb.DuckDBPyRelation,
+    adjusted: duckdb.DuckDBPyRelation,
+    raw: duckdb.DuckDBPyRelation,
+    profile: Literal["balanced", "precision"],
+) -> duckdb.DuckDBPyRelation:
+    return con.sql(f"""
+        WITH accepted AS MATERIALIZED ({accepted.sql_query()}),
+        cases AS (
+            SELECT ukam_address_id_r AS id, ukam_address_id_r AS i,
+                unique_id_l AS emitted, match_weight AS weight
+            FROM accepted
+        ),
+        best AS ({best.sql_query()}),
+        adjusted AS ({adjusted.sql_query()}),
+        raw AS ({raw.sql_query()}),
+        ukam_features AS MATERIALIZED ({_acceptance_sql("features")}),
+        ukam_scores AS MATERIALIZED ({_acceptance_sql("model")}),
+        proposals AS ({_acceptance_sql("decide")})
+        SELECT accepted.*
+        FROM accepted
+        JOIN proposals ON proposals.id = accepted.ukam_address_id_r
+        WHERE CASE
+            WHEN proposals.status = 'missing or invalid score'
+            THEN error('Missing model evidence for eligible reports')
+            ELSE proposals.{profile}_uprn IS NOT NULL
+        END
     """)
