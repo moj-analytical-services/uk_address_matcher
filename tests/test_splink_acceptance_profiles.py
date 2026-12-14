@@ -24,6 +24,7 @@ def test_public_api_is_focused_and_keyword_only() -> None:
         "minimum_distinguishability",
         "custom_splink_settings",
         "retain_intermediate_calculation_columns",
+        "rerank_candidates",
     ]
     assert all(
         parameter.kind is Parameter.KEYWORD_ONLY for parameter in parameters.values()
@@ -35,12 +36,14 @@ def test_labelling_manifest_uses_new_acceptance_names() -> None:
         acceptance_profile="balanced",
         minimum_match_weight=10,
         minimum_distinguishability=1,
+        rerank_candidates=False,
     )
     configuration = _splink_configuration(type("Result", (), {"_splink_stage": stage})())
 
     assert configuration["acceptance_profile"] == "balanced"
     assert configuration["minimum_match_weight"] == 10
     assert configuration["minimum_distinguishability"] == 1
+    assert configuration["rerank_candidates"] is False
     assert "numericless_acceptance" not in configuration
     assert "final_match_weight_threshold" not in configuration
     assert "final_distinguishability_threshold" not in configuration
