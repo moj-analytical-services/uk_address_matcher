@@ -131,7 +131,8 @@ def _accept_shortlist(
 def _acceptance_sql(name: str) -> str:
     return (
         files("uk_address_matcher.data")
-        .joinpath("learned_acceptance", f"{name}.sql")
+        .joinpath("learned_acceptance")
+        .joinpath(f"{name}.sql")
         .read_text(encoding="utf-8")
         .strip()
         .removesuffix(";")
