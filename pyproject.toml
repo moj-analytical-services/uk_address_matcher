@@ -86,9 +86,14 @@ include-package-data = true
 python_files = "test_*.py"
 testpaths = ["tests"]
 pythonpath = [".", "src"]
+# Training tests import optional dependencies during collection.
+addopts = "--ignore=tests/model_training -m 'not labelling and not benchmarking and not model_training'"
 markers = [
     "e2e: exercise a complete application workflow",
     "slow: materially increase test runtime based on measured durations",
+    "labelling: exercise the labelling app or bundle tooling",
+    "benchmarking: exercise developer benchmark tooling rather than the matcher",
+    "model_training: exercise offline model export, fitting or artefact generation",
 ]
 
 # log level settings used when running pytest

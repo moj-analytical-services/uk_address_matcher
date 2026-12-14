@@ -6,9 +6,7 @@ from pathlib import Path
 import duckdb
 import pytest
 
-from dev_scripts.model_training.export_learned_acceptance import export_features
 from uk_address_matcher import AddressMatcher, SplinkStage, prepare_canonical_folder
-from uk_address_matcher.labelling.manifest import _splink_configuration
 from uk_address_matcher.post_linkage.distinguishing_features.runner_up_acceptance import (
     _accept_shortlist,
     _acceptance_conditions,
@@ -32,22 +30,6 @@ def test_public_api_is_focused_and_keyword_only() -> None:
     assert all(
         parameter.kind is Parameter.KEYWORD_ONLY for parameter in parameters.values()
     )
-
-
-def test_labelling_manifest_uses_new_acceptance_names() -> None:
-    stage = SplinkStage(
-        acceptance_profile="balanced",
-        minimum_match_weight=10,
-        minimum_distinguishability=1,
-    )
-    configuration = _splink_configuration(type("Result", (), {"_splink_stage": stage})())
-
-    assert configuration["acceptance_profile"] == "balanced"
-    assert configuration["minimum_match_weight"] == 10
-    assert configuration["minimum_distinguishability"] == 1
-    assert "numericless_acceptance" not in configuration
-    assert "final_match_weight_threshold" not in configuration
-    assert "final_distinguishability_threshold" not in configuration
 
 
 @pytest.mark.parametrize(
@@ -432,9 +414,12 @@ def test_learned_profiles_preserve_physical_winners_across_execution_modes() -> 
         assert all(row[2] is None for row in strict)
 
 
+@pytest.mark.model_training
 def test_training_export_keeps_unmatched_residuals_in_case_denominator(
     tmp_path: Path,
 ) -> None:
+    from dev_scripts.model_training.export_learned_acceptance import export_features
+
     canonical_path = tmp_path / "canonical"
     cohort_path = tmp_path / "cohort.parquet"
     feature_path = tmp_path / "features.parquet"

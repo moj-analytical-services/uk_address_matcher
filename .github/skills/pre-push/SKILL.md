@@ -19,7 +19,7 @@ description: "Required before pushing any branch or opening or updating a PR. Ve
    ```sh
    uv run --locked --group linting ruff check uk_address_matcher tests benchmarking
    uv run --locked --group linting ruff format --check uk_address_matcher tests benchmarking
-   RUN_LABELLING_BROWSER_TESTS=1 uv run --locked --group model-training --group security pytest
+   RUN_LABELLING_BROWSER_TESTS=1 uv run --locked --group model-training --group security pytest -o addopts=""
    ```
 
 4. Push only if all three commands pass. The full suite needs Node.js and

@@ -26,6 +26,8 @@ from uk_address_matcher import SplinkStage
 from uk_address_matcher.linking_model.splink_model import _get_production_model_settings
 from uk_address_matcher.post_linkage.match_result.result import MatchResult
 
+pytestmark = pytest.mark.benchmarking
+
 
 @dataclass(frozen=True)
 class DummyStage:
