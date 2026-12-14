@@ -26,6 +26,7 @@ def test_public_api_is_focused_and_keyword_only() -> None:
         "minimum_distinguishability",
         "custom_splink_settings",
         "retain_intermediate_calculation_columns",
+        "rerank_candidates",
     ]
     assert all(
         parameter.kind is Parameter.KEYWORD_ONLY for parameter in parameters.values()
