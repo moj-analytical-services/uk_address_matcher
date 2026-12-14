@@ -17,6 +17,8 @@ from benchmarking.insights.types import BenchmarkOutputOptions
 from benchmarking.runner import BenchmarkRunResult, resolve_dataset_selection
 from uk_address_matcher import ExactMatchStage, prepare_canonical_folder
 
+pytestmark = pytest.mark.benchmarking
+
 
 def test_runner_adapts_public_result_ids(tmp_path, monkeypatch):
     with duckdb.connect() as con:

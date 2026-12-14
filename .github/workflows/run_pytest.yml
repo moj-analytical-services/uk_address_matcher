@@ -54,13 +54,13 @@ jobs:
           enable-cache: false
 
       - name: Install dependencies
-        run: uv sync --all-extras --dev --group model-training --locked
+        run: uv sync --all-extras --dev --locked
 
       - name: Install project in editable mode
         run: uv pip install -e .
 
       - name: Run pytest
-        run: uv run pytest tests/ --ignore=tests/labelling -vv
+        run: uv run --locked pytest -vv
 
   run-pytest-follow-up:
     name: Python ${{ matrix.python-version }} / ${{ matrix.test-label }}
@@ -100,15 +100,19 @@ jobs:
           enable-cache: false
 
       - name: Install dependencies
-        run: uv sync --all-extras --dev --group model-training --locked
+        run: uv sync --all-extras --dev --locked
 
       - name: Install project in editable mode
         run: uv pip install -e .
 
       - name: Run pytest with project dependencies
         if: ${{ matrix.use-project-deps }}
-        run: uv run pytest tests/ --ignore=tests/labelling -m "not e2e and not slow" -vv
+        run: >-
+          uv run --locked pytest -vv
+          -m "not labelling and not benchmarking and not model_training and not e2e and not slow"
 
       - name: Run pytest with DuckDB override
         if: ${{ matrix.use-project-deps == false }}
-        run: uv run --with "duckdb==${{ matrix.duckdb-version }}" pytest tests/ --ignore=tests/labelling -m "not e2e and not slow" -vv
+        run: >-
+          uv run --locked --with "duckdb==${{ matrix.duckdb-version }}" pytest -vv
+          -m "not labelling and not benchmarking and not model_training and not e2e and not slow"

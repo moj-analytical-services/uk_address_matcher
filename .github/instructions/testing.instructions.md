@@ -10,8 +10,9 @@ applyTo:
 - Any behavioural change should include test updates/additions.
 - Prefer targeted tests near the changed component first, then broader regression checks as needed.
 - Use project commands:
-  - full suite: `uv run pytest`
+  - normal suite: `uv run pytest`
   - targeted: `uv run pytest tests/<relevant_file>.py`
+  - specialist suites: see [Contributing](../../CONTRIBUTING.md#contributing-code)
 - Keep tests deterministic and readable; use fixtures in `example_data/` where possible.
 - For SQL/pipeline changes, add assertions that catch lazy DuckDB/Splink failures.
 - For SQL/pipeline changes, run tests that exercise the touched stages directly.

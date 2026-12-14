@@ -9,10 +9,29 @@ import pytest
 
 from uk_address_matcher import AddressMatcher, ExactMatchStage, SplinkStage
 from uk_address_matcher.labelling import _export_labelling_bundle_beta
+from uk_address_matcher.labelling.manifest import _splink_configuration
 
 
 def _relation(con: duckdb.DuckDBPyConnection, records: list[dict[str, str]]):
     return con.from_arrow(pyarrow.Table.from_pylist(records))
+
+
+def test_labelling_manifest_uses_new_acceptance_names() -> None:
+    stage = SplinkStage(
+        acceptance_profile="balanced",
+        minimum_match_weight=10,
+        minimum_distinguishability=1,
+        rerank_candidates=False,
+    )
+    configuration = _splink_configuration(type("Result", (), {"_splink_stage": stage})())
+
+    assert configuration["acceptance_profile"] == "balanced"
+    assert configuration["minimum_match_weight"] == 10
+    assert configuration["minimum_distinguishability"] == 1
+    assert configuration["rerank_candidates"] is False
+    assert "numericless_acceptance" not in configuration
+    assert "final_match_weight_threshold" not in configuration
+    assert "final_distinguishability_threshold" not in configuration
 
 
 def test_exports_default_bundle_with_deterministic_candidates(
