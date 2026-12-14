@@ -376,6 +376,8 @@ def _run_hash(
     stage_rows: list[dict[str, Any]],
     precision_recall_curve_rows: list[dict[str, Any]] | None = None,
     input_rows_before_canonical_filter: int | None = None,
+    experiment_identity: dict[str, object] | None = None,
+    experiment_metrics: dict[str, dict[str, int]] | None = None,
 ) -> str:
     payload = {
         "dataset_key": dataset_key,
@@ -387,6 +389,9 @@ def _run_hash(
         payload["precision_recall_curve"] = precision_recall_curve_rows
     if input_rows_before_canonical_filter is not None:
         payload["input_rows_before_canonical_filter"] = input_rows_before_canonical_filter
+    if experiment_identity is not None:
+        payload["experiment_identity"] = experiment_identity
+        payload["experiment_metrics"] = experiment_metrics
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
@@ -772,6 +777,8 @@ def persist_benchmark_run(
     results_root: str = BENCHMARK_RESULTS_ROOT,
     enable_chart_exports: bool = True,
     input_rows_before_canonical_filter: int | None = None,
+    experiment_identity: dict[str, object] | None = None,
+    experiment_metrics: dict[str, dict[str, int]] | None = None,
 ) -> PersistedBenchmarkRun:
     root = Path(results_root)
     history_path = root / _HISTORY_FILE
@@ -804,11 +811,51 @@ def persist_benchmark_run(
         stage_rows=stage_hash_rows,
         precision_recall_curve_rows=precision_recall_curve_hash_rows,
         input_rows_before_canonical_filter=input_rows_before_canonical_filter,
+        experiment_identity=experiment_identity,
+        experiment_metrics=experiment_metrics,
     )
 
     history = _load_history(history_path)
     runs_by_hash: dict[str, Any] = history["runs_by_hash"]
     latest_by_group: dict[str, str] = history["latest_by_group"]
+
+    def resolve_baseline() -> tuple[dict[str, Any] | None, str | None]:
+        if experiment_identity is not None and comparison_baseline_run_id == "latest":
+            return None, "Experiment comparisons require an explicit baseline run ID."
+        baseline, warning = _resolve_requested_baseline_info(
+            runs_by_hash=runs_by_hash,
+            dataset_key=dataset_key,
+            comparison_baseline_run_id=comparison_baseline_run_id,
+            current_run_id=run_id,
+            current_run_hash=run_hash,
+        )
+        if baseline is not None and experiment_identity is not None:
+            path = _resolve_artifact_path(baseline["manifest_path"], results_root=root)
+            manifest = _read_json(path)
+            identity = manifest.get("experiment_identity", {})
+            metrics = manifest.get("experiment_metrics") or {}
+            if (
+                not identity
+                or any(
+                    identity.get(key) != experiment_identity.get(key)
+                    for key in (
+                        "postcodes",
+                        "canonical_snapshot",
+                        "canonical_filter",
+                        "raw_fingerprint",
+                        "model_sha256",
+                    )
+                )
+                or manifest.get("stage_fingerprint") != stage_fingerprint
+                or (
+                    "cohort" in metrics
+                    and experiment_metrics is not None
+                    and "cohort" in experiment_metrics
+                    and metrics["cohort"] != experiment_metrics["cohort"]
+                )
+            ):
+                return None, "Experiment baseline uses a different cohort or settings."
+        return baseline, warning
 
     existing = runs_by_hash.get(run_hash)
     if existing is not None:
@@ -825,13 +872,7 @@ def persist_benchmark_run(
             export_chart=enable_chart_exports,
         )
         comparison = None
-        baseline_info, comparison_warning = _resolve_requested_baseline_info(
-            runs_by_hash=runs_by_hash,
-            dataset_key=dataset_key,
-            comparison_baseline_run_id=comparison_baseline_run_id,
-            current_run_id=run_id,
-            current_run_hash=run_hash,
-        )
+        baseline_info, comparison_warning = resolve_baseline()
         if baseline_info is not None:
             comparison = _build_persisted_run_comparison(
                 results_root=root,
@@ -896,14 +937,8 @@ def persist_benchmark_run(
     )
     comparison = None
     comparison_warning: str | None = None
-    baseline_info, comparison_warning = _resolve_requested_baseline_info(
-        runs_by_hash=runs_by_hash,
-        dataset_key=dataset_key,
-        comparison_baseline_run_id=comparison_baseline_run_id,
-        current_run_id=run_id,
-        current_run_hash=run_hash,
-    )
-    if baseline_info is None and previous_dataset_runs:
+    baseline_info, comparison_warning = resolve_baseline()
+    if baseline_info is None and previous_dataset_runs and experiment_identity is None:
         baseline_info = previous_dataset_runs[-1]
 
     if baseline_info is not None:
@@ -981,6 +1016,9 @@ def persist_benchmark_run(
         },
         "comparison_warning": comparison_warning,
     }
+    if experiment_identity is not None:
+        manifest["experiment_identity"] = experiment_identity
+        manifest["experiment_metrics"] = experiment_metrics
     _atomic_write_json(manifest_path, manifest)
 
     runs_by_hash[run_hash] = {

@@ -8,6 +8,74 @@ Key scripts:
 - Path resolution lives in [config/sources.py](./config/sources.py)
 - Persisted outputs are written under [results](./results)
 
+## H32 blocking experiment
+
+The `medium` and `high` run modes share one hybrid retrieval policy
+(`ukam_hybrid_v1`). `prepare_canonical_folder(..., preparation_mode="medium")`
+(or `"high"`) writes the word MinHash files and the hybrid components into
+`ukam_hybrid/<version>/` and registers them in the manifest, which is
+published last. Folders prepared before this release fail in `medium` and
+`high` with the preparation command to rerun; `low` mode is unaffected.
+
+The private runner below adds the hybrid components to a **linked copy** of
+an existing local **national** snapshot and measures retrieval against the
+labelled datasets configured for the standard runner. The source snapshot is
+never written. Build from the full snapshot, even when the matching run
+applies a canonical eligibility filter.
+
+```shell
+# Only if the prepared snapshot lacks the v2 word files: create the linked copy
+# with freshly built word files first.
+uv run python -m benchmarking.hybrid_blocking --canonical <prepared-folder> \
+  --threads 8 --memory 16GB build-word <copy>
+
+# Add the hybrid components to a linked copy of the prepared folder at <copy>.
+# A fresh <copy> symlinks every prepared artefact; an existing <copy> is only
+# refreshed if its canonical artefacts are all links, and <copy> must be outside
+# --canonical. Valid components are reused, the copy's manifest is replaced
+# atomically and the previous version directory is kept until the next rebuild.
+uv run python -m benchmarking.hybrid_blocking --canonical <prepared-folder> \
+  --threads 8 --memory 16GB build <copy>
+
+# Builds default to 3 threads and 5GB. With --threads 8 --memory 16GB a
+# national build takes about 60-75 s on an Apple silicon laptop. Lower
+# --batch-size (default 2,000,000 aliases) if a small memory limit spills heavily.
+
+# Run S first, then W and H32 for each postcode condition. Use
+# --filtered separately to reproduce the standard benchmark's eligibility filter.
+uv run python -m benchmarking.hybrid_blocking --canonical <copy> run \
+  --dataset pooled_councils --mode S --postcodes removed
+uv run python -m benchmarking.hybrid_blocking --canonical <copy> run \
+  --dataset pooled_councils --mode H32 --postcodes removed --baseline <stock-run-id>
+```
+
+Omit `--canonical` to use `UKAM_OS_CANONICAL_PREPARED`. `S` is stock-only;
+`W` adds word MinHash; `H32` adds word MinHash and the hybrid, which is the
+released medium/high behaviour. Arms are selected through the private
+`SplinkStage._retrieval_routes` hook; normal matching follows the run mode. `--postcodes` takes
+`supplied` (untouched), `removed`, `malformed` (final inward letter dropped),
+`edited` (final inward letter advanced, still well formed) or `wrong` (a
+well-formed postcode from another record). Perturbations rewrite the postcode
+field and the postcode embedded in the address text deterministically.
+`--timing-only` replays end to end without pair measurement. `--threads`,
+`--memory`, and `--spill` are connection settings and precede the subcommand.
+
+The persisted run manifest records the cohort fingerprint, plus alias pairs,
+distinct query/property pairs and candidate hits for the cumulative `stock`,
+`word` and `final` phases, including eligible queries with zero pairs. The
+word and H32 addition counts are the differences between those phases. Compare
+only matching cohort fingerprints within each postcode condition and filter.
+Pass the instrumented run manifests to `uv run python -m benchmarking.hybrid_blocking
+report <output-folder> <manifest.json> ...` for a consolidated CSV and candidate
+recall frontier. The report rejects mismatched cohorts. Benchmark overlays
+require an explicit baseline run ID from the same postcode condition and filter.
+Add `--audit-w-misses` on a separate instrumented H32 run for the
+truth-key first-loss funnel. Its aggregate counts are persisted in the run
+manifest; the labels are never used for live retrieval.
+The benchmark pool is Hackney, Rhondda and Aberdeenshire. The experiment files
+and data are private; do not commit them. Linked-copy builds are local only;
+remote folders get the hybrid through `prepare_canonical_folder`.
+
 ## How `run_benchmarking.py` Works
 
 The script does four things:
