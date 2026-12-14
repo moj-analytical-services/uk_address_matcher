@@ -22,6 +22,10 @@ from uk_address_matcher.cleaning.chunking_strategies import (
     prepare_data_for_matching,
 )
 from uk_address_matcher.cleaning.materialisation import _parquet_preserves_type
+from uk_address_matcher.cleaning.steps.hybrid_blocking import (
+    _cache_priorities,
+    _derive_hybrid,
+)
 from uk_address_matcher.cleaning.steps.inverted_index import _physical_indexes
 from uk_address_matcher.cleaning.steps.minhash import _minhash_config, _WordMinHash
 from uk_address_matcher.cleaning.steps.roadlike_places import add_road_blocking_features
@@ -51,6 +55,7 @@ from uk_address_matcher.logging.progress import (
 )
 from uk_address_matcher.post_linkage.match_result import MatchResult
 from uk_address_matcher.prepare_canonical import (
+    _load_hybrid_sidecar,
     _load_word_minhash_sidecar,
     _read_preparation_options,
     load_prepared_canonical_data,
@@ -70,8 +75,6 @@ if TYPE_CHECKING:
     from uk_address_matcher.sql_pipeline.runner import DebugOptions
 
 logger = logging.getLogger("uk_address_matcher")
-
-_MINHASH_MATCHING_PROMOTED = False
 
 
 def _default_stages() -> list[MatchingStage]:
@@ -298,6 +301,19 @@ class AddressMatcher:
         self._district_endings = None
 
         profile = self._profile
+        splink_stages = [stage for stage in self.stages if isinstance(stage, SplinkStage)]
+        for stage in splink_stages:
+            stage._word_minhash = None
+            stage._hybrid_sidecar = None
+            routes = stage._retrieval_routes
+            if routes is not None:
+                if not routes <= {"word", "hybrid"}:
+                    raise ValueError(f"Unknown retrieval routes: {sorted(routes)!r}")
+                if routes and not stage._include_outside_postcode_block:
+                    raise ValueError(
+                        "MinHash retrieval requires outside-postcode blocking."
+                    )
+
         if isinstance(self._raw_canonical, (str, Path)):
             _validate_preparation_mode(
                 profile, _read_preparation_options(self._raw_canonical, self.con)
@@ -405,19 +421,46 @@ class AddressMatcher:
             )
             self._register_inverted_index(inverted_index)
 
-        splink_stages = [stage for stage in self.stages if isinstance(stage, SplinkStage)]
-        sidecar = None
-        if (
-            profile.minhash_bands
-            and (profile.minhash_matching or _MINHASH_MATCHING_PROMOTED)
-            and any(stage._include_outside_postcode_block for stage in splink_stages)
-        ):
-            config = _minhash_config(profile)
-            if isinstance(self._raw_canonical, (str, Path)):
-                sidecar = _load_word_minhash_sidecar(
+        self._attach_retrieval(splink_stages, minhash_workspace)
+
+    def _attach_retrieval(
+        self, splink_stages: list[SplinkStage], minhash_workspace: ExitStack | None
+    ) -> None:
+        """Attach word MinHash and hybrid retrieval to eligible Splink stages."""
+        profile = self._profile
+        for stage in splink_stages:
+            stage._local_keys_enabled = profile.postcode_features
+
+        def wants(stage: SplinkStage, route: str, default: bool) -> bool:
+            if not stage._include_outside_postcode_block:
+                return False
+            routes = stage._retrieval_routes
+            return default if routes is None else route in routes
+
+        word_default = bool(profile.minhash_bands) and profile.minhash_matching
+        word_stages = [
+            stage for stage in splink_stages if wants(stage, "word", word_default)
+        ]
+        hybrid_stages = [
+            stage
+            for stage in splink_stages
+            if wants(stage, "hybrid", profile.hybrid_retrieval)
+        ]
+        if not word_stages and not hybrid_stages:
+            return
+        config = _minhash_config(profile)
+        word = hybrid = None
+        if isinstance(self._raw_canonical, (str, Path)):
+            if word_stages:
+                word = _load_word_minhash_sidecar(
                     self._raw_canonical, self.con, config=config
                 )
-            elif profile.minhash_matching and minhash_workspace is not None:
+            if hybrid_stages:
+                hybrid = _load_hybrid_sidecar(self._raw_canonical, self.con)
+                if minhash_workspace is not None:
+                    hybrid = _cache_priorities(self.con, hybrid, minhash_workspace)
+        elif minhash_workspace is not None:
+            if word_stages:
                 words, postings, manifest = minhash_workspace.enter_context(
                     _derive_word_minhash(
                         self._canonical_clean,
@@ -428,14 +471,17 @@ class AddressMatcher:
                 )
                 bits = manifest["word_id_bits"]
                 assert isinstance(bits, int)
-                sidecar = _WordMinHash(words, postings, bits, config)
-            else:
-                raise ValueError("MinHash blocking requires a prepared canonical folder.")
-        for stage in splink_stages:
-            stage._local_keys_enabled = profile.postcode_features
-            stage._word_minhash = (
-                sidecar if stage._include_outside_postcode_block else None
-            )
+                word = _WordMinHash(words, postings, bits, config)
+            if hybrid_stages:
+                hybrid = minhash_workspace.enter_context(
+                    _derive_hybrid(self.con, self._canonical_clean)
+                )
+        else:
+            return
+        for stage in word_stages:
+            stage._word_minhash = word
+        for stage in hybrid_stages:
+            stage._hybrid_sidecar = hybrid
 
     def _resolve_messy_data(self, *, show_progress: ShowProgress | None = None) -> None:
         """Cleans messy data, reusing the canonical term frequencies and index."""
@@ -730,6 +776,7 @@ class AddressMatcher:
             for stage in self.stages:
                 if isinstance(stage, SplinkStage):
                     stage._word_minhash = None
+                    stage._hybrid_sidecar = None
             if not completed:
                 for stage in self.stages:
                     if isinstance(stage, SplinkStage):

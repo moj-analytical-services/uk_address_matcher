@@ -3,6 +3,10 @@ from typing import Literal
 
 RunMode = Literal["low", "medium", "high"]
 
+# Medium and high share one preparation, so they share one preparation tier.
+_PREPARATION_TIERS = {"low": 0, "medium": 1, "high": 1}
+_HYBRID_RETRIEVAL_POLICY = "ukam_hybrid_v1"
+
 
 @dataclass(frozen=True)
 class _RunProfile:
@@ -13,14 +17,20 @@ class _RunProfile:
     posting_cap: int
     minhash_bands: int
     minhash_candidates: int
-    minhash_matching: bool = False
-    feature_profile_version: int = 1
+    minhash_matching: bool = True
+    hybrid_retrieval: bool = True
+    # Prepared indexes keep the largest lookup cap; lookups apply the mode's cap.
+    index_posting_cap: int = 30
+    feature_profile_version: int = 2
 
     @property
-    def manifest(self) -> dict[str, str | int | bool]:
+    def manifest(self) -> dict[str, str | int | bool | None]:
         return {
             "preparation_mode": self.mode,
             "feature_profile_version": self.feature_profile_version,
+            "retrieval_policy": (
+                _HYBRID_RETRIEVAL_POLICY if self.hybrid_retrieval else None
+            ),
         }
 
 
@@ -43,16 +53,12 @@ _PROFILES = {
         skipped_ngrams=False,
         minhash_bands=0,
         minhash_candidates=0,
+        minhash_matching=False,
+        hybrid_retrieval=False,
+        index_posting_cap=_DEFAULTS.posting_cap,
     ),
     _DEFAULTS.mode: _DEFAULTS,
-    "high": replace(
-        _DEFAULTS,
-        mode="high",
-        posting_cap=30,
-        minhash_bands=6,
-        minhash_candidates=3,
-        minhash_matching=True,
-    ),
+    "high": replace(_DEFAULTS, mode="high", posting_cap=30),
 }
 
 
@@ -71,10 +77,9 @@ def _validate_preparation_mode(profile: _RunProfile, options: dict[str, object])
         prepared = options["preparation_mode"]
     else:
         prepared = _DEFAULTS.mode
-    allowed_modes = tuple(_PROFILES)
-    if prepared not in allowed_modes:
+    if prepared not in _PREPARATION_TIERS:
         raise ValueError(f"Unknown preparation mode {prepared!r}; rebuild the folder.")
-    if allowed_modes.index(profile.mode) > allowed_modes.index(prepared):
+    if _PREPARATION_TIERS[profile.mode] > _PREPARATION_TIERS[prepared]:
         raise ValueError(
             f"Cannot run in {profile.mode!r} mode with data prepared in {prepared!r} "
             f"mode. Re-run prepare_canonical_folder(preparation_mode={profile.mode!r}) "

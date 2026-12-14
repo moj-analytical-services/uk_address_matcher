@@ -1,0 +1,718 @@
+from __future__ import annotations
+
+import logging
+import os
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, replace
+from math import ceil
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from time import perf_counter
+from typing import TYPE_CHECKING
+
+from uk_address_matcher.analysis.sql_helpers import sql_literal
+from uk_address_matcher.cleaning.materialisation import (
+    _materialise_relation,
+    _parquet_preserves_type,
+)
+from uk_address_matcher.cleaning.steps.minhash import (
+    _WORD_MINHASH_CONFIG,
+    _hash_fingerprint,
+)
+from uk_address_matcher.sql_pipeline.helpers import (
+    _drop_table_and_registered_aliases,
+    _uid,
+)
+
+if TYPE_CHECKING:
+    from duckdb import DuckDBPyConnection, DuckDBPyRelation
+
+logger = logging.getLogger("uk_address_matcher")
+_TOKENS = "clean_full_address_tokens"
+_TEXT = f"array_to_string({_TOKENS}, '')"
+_CHANNELS = ("prefix", "bands")
+_COMPONENTS = ("dictionary", *_CHANNELS)
+_HYBRID_DIRNAME = "ukam_hybrid"
+_DICTIONARY_FILENAME = "dictionary.parquet"
+_BATCH_ENV = "UKAM_HYBRID_BUILD_BATCH_ALIASES"
+_SHARD_ENV = "UKAM_HYBRID_BUILD_SHARD_ALIASES"
+_SCRATCH_ENV = "UKAM_HYBRID_SCRATCH_DIR"
+
+
+@dataclass(frozen=True)
+class _HybridConfig:
+    gram_length: int = 4
+    prefix_length: int = 8
+    local_length: int = 32
+    df_sample_modulus: int = 16
+    df_sample_seed: int = 927
+    minimum_df: int = 10
+    maximum_df: int = 20_000
+    unseen_df: int = 10
+    exponent: float = 0.4
+    seed: int = 726
+    bands: int = 2
+    prefix_cap: int = 96
+    band_cap: int = 48
+    score_floor: float = 0.82
+    max_new_properties: int = 1
+
+    @property
+    def components(self) -> dict[str, dict[str, object]]:
+        """Describe each separately reusable stored component."""
+        dictionary = {
+            "format_version": 1,
+            "text": _TEXT,
+            "gram_length": self.gram_length,
+            "gram_key": "(hash(substr(t, j, gram_length)) & 4294967295)::UINTEGER",
+            "document_frequency": "distinct sampled properties * modulus",
+            "sample": f"hash(u, {self.df_sample_seed}) % {self.df_sample_modulus} = 0",
+            "sample_modulus": self.df_sample_modulus,
+            "minimum_df": self.minimum_df,
+            "maximum_df": self.maximum_df,
+            "value_type": "USMALLINT",
+        }
+        return {
+            "dictionary": dictionary,
+            "prefix": {
+                "format_version": 1,
+                "text": _TEXT,
+                "length": self.prefix_length,
+                "key": f"(hash(left(t, {self.prefix_length})) & 4294967295)::UINTEGER",
+                "cap": self.prefix_cap,
+                "oversized_postings": "discard",
+            },
+            "bands": {
+                "format_version": 1,
+                "dictionary": dictionary,
+                "span": self.local_length,
+                "gram_length": self.gram_length,
+                "races": 2 * self.bands,
+                "bands": self.bands,
+                "rows_per_band": 2,
+                "race_hash": f"hash(g, race::INTEGER, {self.seed})",
+                "priority": (
+                    "-ln(greatest(1e-15, race_hash / 18446744073709551616.0)) "
+                    f"* pow(v::INTEGER, {self.exponent})"
+                ),
+                "priority_type": "DOUBLE",
+                "missing_df": self.unseen_df,
+                "band_key": "(hash(band, left_g, right_g) & 4294967295)::UINTEGER",
+                "cap": self.band_cap,
+                "oversized_postings": "discard",
+            },
+        }
+
+    @property
+    def query_policy(self) -> dict[str, object]:
+        return {
+            "prefix_probes": "window,delete,swap,replace_letter,insert_letter",
+            "band_probes": "winner_winner,runner_up_winner,winner_runner_up",
+            "shortlist": "jaro_winkler + 0.06 equal digits - 0.09 different digits",
+            "score_floor": self.score_floor,
+            "max_new_properties": self.max_new_properties,
+            "expand_all_canonical_aliases": True,
+        }
+
+
+_HYBRID_CONFIG = _HybridConfig()
+
+
+@dataclass(frozen=True)
+class _HybridSidecar:
+    grams: DuckDBPyRelation
+    prefix: DuckDBPyRelation
+    bands: DuckDBPyRelation
+    config: _HybridConfig = _HYBRID_CONFIG
+    priorities: str | None = None
+
+    @property
+    def priorities_sql(self) -> str:
+        if self.priorities is not None:
+            return self.priorities
+        return f"({_priorities_sql(f'({self.grams.sql_query()})', self.config)})"
+
+
+def _h32(arguments: str) -> str:
+    return f"(hash({arguments}) & 4294967295)::UINTEGER"
+
+
+def _grams(text: str, config: _HybridConfig) -> str:
+    width = config.gram_length
+    return (
+        f"unnest(list_transform(range(1, len({text}) - {width - 2}), "
+        f"lambda j: {_h32(f'substr({text}, j, {width})')}))"
+    )
+
+
+def _race_hash(race: int, config: _HybridConfig) -> str:
+    return f"hash(g, {race}::INTEGER, {config.seed})"
+
+
+def _priority(race: int, df: str, config: _HybridConfig) -> str:
+    return (
+        f"-ln(greatest(1e-15, {_race_hash(race, config)} / 18446744073709551616.0)) "
+        f"* pow({df}, {config.exponent})"
+    )
+
+
+def _priorities_sql(grams: str, config: _HybridConfig) -> str:
+    races = ", ".join(
+        f"{_priority(i, 'v::INTEGER', config)} AS p{i}" for i in range(2 * config.bands)
+    )
+    return f"SELECT g, {races} FROM {grams}"
+
+
+def _cache_priorities(
+    con: DuckDBPyConnection, sidecar: _HybridSidecar, workspace: ExitStack
+) -> _HybridSidecar:
+    """Score each known gram once per dictionary and connection."""
+    name = f"__ukam_hybrid_priorities_{_uid()}"
+    workspace.callback(_drop_table_and_registered_aliases, con, name)
+    con.execute(
+        f"CREATE TEMP TABLE {name} AS "
+        + _priorities_sql(f"({sidecar.grams.sql_query()})", sidecar.config)
+    ).fetchall()
+    return replace(sidecar, priorities=name)
+
+
+def _hybrid_fingerprint(con: DuckDBPyConnection, config: _HybridConfig) -> list[str]:
+    gram = _h32(f"substr('10DOWNING', 1, {config.gram_length})")
+    band = _h32("0::INTEGER, g, 1234567890::UINTEGER")
+    sample = config.df_sample_seed
+    values = con.sql(f"""
+        SELECT g, {_race_hash(0, config)}, {band},
+            hash(1::BIGINT, {sample}), hash('1'::VARCHAR, {sample})
+        FROM (SELECT {gram} AS g)
+    """).fetchall()[0]
+    return [*(str(value) for value in values), _hash_fingerprint(con)]
+
+
+def _band_keys_sql(
+    source: str, priorities: str, *, query: bool, config: _HybridConfig = _HYBRID_CONFIG
+) -> str:
+    # The index side needs only each race winner; scalar arg_min halves build cost.
+    ranks = ", 2" if query else ""
+    race_count = 2 * config.bands
+    priced = ", ".join(
+        f"coalesce(p.p{i}, {_priority(i, f'{config.unseen_df}::INTEGER', config)}) "
+        f"AS p{i}"
+        for i in range(race_count)
+    )
+    races = ", ".join(f"arg_min(g, p{i}{ranks}) AS r{i}" for i in range(race_count))
+    probes = ", ".join(
+        f"({band}, r{2 * band}[{a}], r{2 * band + 1}[{b}])"
+        if query
+        else f"({band}, r{2 * band}, r{2 * band + 1})"
+        for band in range(config.bands)
+        for a, b in (((1, 1), (2, 1), (1, 2)) if query else ((1, 1),))
+    )
+    return f"""
+        WITH features AS (
+            SELECT id, {_grams(f"left(t, {config.local_length})", config)} AS g
+            FROM {source}
+        ), priced AS (
+            SELECT id, g, {priced} FROM features LEFT JOIN {priorities} p USING (g)
+        ), signatures AS (
+            SELECT id, {races} FROM priced GROUP BY id
+        )
+        SELECT DISTINCT id, {_h32("band, left_g, right_g")} AS k
+        FROM signatures, LATERAL (VALUES {probes}) AS p(band, left_g, right_g)
+        WHERE left_g IS NOT NULL AND right_g IS NOT NULL
+    """
+
+
+def _prefix_probes_sql(source: str, config: _HybridConfig) -> str:
+    width = config.prefix_length
+    return f"""
+        WITH variants AS (
+            SELECT id, substr(t, j, {width}) AS x
+            FROM {source}, range(1, len(t)-{width - 2}) s(j)
+            UNION ALL
+            SELECT id, t[:j-1] || t[j+1:{width + 1}]
+            FROM {source}, range(1, {width + 1}) s(j) WHERE len(t) >= {width + 1}
+            UNION ALL
+            SELECT id, t[:j-1] || t[j+1] || t[j] || t[j+2:{width}]
+            FROM {source}, range(1, {width}) s(j) WHERE len(t) >= {width}
+            UNION ALL
+            SELECT id, t[:j-1] || chr(c::INTEGER) || t[j+1:{width}]
+            FROM {source}, range(1, {width + 1}) s(j), range(65, 91) a(c)
+            WHERE len(t) >= {width} AND regexp_matches(t[j], '[A-Z]')
+            UNION ALL
+            SELECT id, t[:j-1] || chr(c::INTEGER) || t[j:{width - 1}]
+            FROM {source}, range(1, {width + 1}) s(j), range(65, 91) a(c)
+            WHERE len(t) >= {width - 1}
+        )
+        SELECT DISTINCT id, {_h32("x")} AS k FROM variants
+    """
+
+
+def _copy(
+    con: DuckDBPyConnection,
+    sql: str,
+    path: Path,
+    *,
+    options: str = "COMPRESSION_LEVEL 1",
+) -> int:
+    return con.execute(
+        f"COPY ({sql}) TO '{sql_literal(str(path))}' "
+        f"(FORMAT PARQUET, COMPRESSION ZSTD, {options})"
+    ).fetchall()[0][0]
+
+
+def _read(con: DuckDBPyConnection, paths: list[Path]) -> str:
+    relation = con.read_parquet([str(p) for p in paths], hive_partitioning=False)
+    return f"({relation.sql_query()})"
+
+
+def _positive_env(name: str) -> int | None:
+    value = os.environ.get(name)
+    if value is None:
+        return None
+    if not value.isdigit() or int(value) < 1:
+        raise ValueError(f"{name} must be a positive integer.")
+    return int(value)
+
+
+def _hybrid_build_sizes(
+    con: DuckDBPyConnection, batch_size: int | None, shard_size: int | None
+) -> tuple[int, int]:
+    """Choose pilot partition sizes from the caller's DuckDB resources."""
+    batch_size = batch_size or _positive_env(_BATCH_ENV)
+    shard_size = shard_size or _positive_env(_SHARD_ENV)
+    if batch_size is None:
+        # DuckDB formats an unlimited budget in PiB, beyond its byte parser's range.
+        threads, memory = con.sql("""
+            SELECT current_setting('threads')::BIGINT,
+                CASE WHEN NOT ends_with(current_setting('memory_limit'), ' PiB')
+                    THEN parse_formatted_bytes(current_setting('memory_limit'))
+                END
+        """).fetchall()[0]
+        memory = float("inf") if memory is None else memory
+        # Regional trials measured 90k-640k; 2M was the measured national optimum.
+        if memory < 1.8e9:
+            batch_size = 90_000
+        elif threads >= 8 and memory >= 12e9:
+            batch_size = 2_000_000
+        elif threads >= 6 and memory >= 2.7e9:
+            batch_size = 640_000
+        else:
+            batch_size = 400_000
+    if shard_size is None:
+        shard_size = max(1_200_000, batch_size * 12 // 5)
+    if batch_size < 1 or shard_size < 1:
+        raise ValueError("Hybrid batch and shard sizes must be positive.")
+    return batch_size, shard_size
+
+
+@contextmanager
+def _scratch_directory() -> Iterator[Path]:
+    with TemporaryDirectory(
+        prefix="ukam-hybrid-scratch-", dir=os.environ.get(_SCRATCH_ENV)
+    ) as scratch:
+        yield Path(scratch)
+
+
+def _build_hybrid_index(
+    con: DuckDBPyConnection,
+    canonical: DuckDBPyRelation,
+    output: Path,
+    scratch: Path,
+    *,
+    config: _HybridConfig = _HYBRID_CONFIG,
+    components: tuple[str, ...] = _COMPONENTS,
+    dictionary: Path | None = None,
+    batch_size: int | None = None,
+    shard_size: int | None = None,
+) -> dict[str, object]:
+    """Build the requested hybrid components into ``output``.
+
+    Bands reuse ``dictionary`` when the dictionary component is not rebuilt.
+    """
+    if unknown := set(components) - set(_COMPONENTS):
+        raise ValueError(f"Unknown hybrid components: {sorted(unknown)}")
+    if "bands" in components and "dictionary" not in components and dictionary is None:
+        raise ValueError("Hybrid bands need a dictionary to reuse or rebuild.")
+    source = canonical.project(f"ukam_address_id AS aid, unique_id AS u, {_TEXT} AS t")
+    aid_type, id_type, _ = source.types
+    if not _parquet_preserves_type(id_type) or aid_type.id not in {
+        "integer",
+        "bigint",
+        "uinteger",
+        "ubigint",
+    }:
+        raise ValueError(
+            "Hybrid retrieval requires a Parquet-compatible property ID and integer "
+            "alias IDs."
+        )
+    aliases, valid_ids, unique_aliases, properties = source.aggregate(
+        "count(*), count(try_cast(aid AS BIGINT)), count(DISTINCT aid), count(DISTINCT u)"
+    ).fetchall()[0]
+    if (
+        not aliases
+        or valid_ids != aliases
+        or unique_aliases != aliases
+        or source.filter("u IS NULL").limit(1).fetchall()
+    ):
+        raise ValueError(
+            "Hybrid retrieval requires non-null property IDs and unique, non-null "
+            "alias IDs."
+        )
+
+    batch_size, shard_size = _hybrid_build_sizes(con, batch_size, shard_size)
+    batches, shards = ceil(aliases / batch_size), ceil(aliases / shard_size)
+    started = perf_counter()
+    logger.info(
+        "Building hybrid %s: %s aliases, %s partitions, %s key shards",
+        "+".join(components),
+        aliases,
+        batches,
+        shards,
+    )
+    parts = scratch / "aliases"
+    _copy(
+        con,
+        f"SELECT u, t, hash(u) % {batches} AS bucket FROM ({source.sql_query()})",
+        parts,
+        options="COMPRESSION_LEVEL 1, PARTITION_BY (bucket)",
+    )
+    partitions = [sorted(p.glob("*.parquet")) for p in sorted(parts.glob("bucket=*"))]
+    logger.info("Hybrid aliases partitioned: %.1f s", perf_counter() - started)
+    report: dict[str, dict[str, object]] = {}
+    if "dictionary" in components:
+        dictionary = output / _DICTIONARY_FILENAME
+        sample = (
+            f"hash(u, {config.df_sample_seed}) % {config.df_sample_modulus} = 0 "
+            f"AND len(t) >= {config.gram_length}"
+        )
+        partial_dfs = []
+        for i, paths in enumerate(partitions):
+            path = scratch / f"df-{i}.parquet"
+            # Sampling before gram expansion keeps the DF pass proportional to 1/16.
+            _copy(
+                con,
+                f"""
+                SELECT g, count(DISTINCT u) AS df
+                FROM (SELECT u, {_grams("t", config)} AS g
+                      FROM {_read(con, paths)} WHERE {sample})
+                GROUP BY g
+                """,
+                path,
+            )
+            partial_dfs.append(path)
+        gram_count = _copy(
+            con,
+            f"""
+            SELECT g, least({config.maximum_df}, greatest({config.minimum_df},
+                sum(df) * {config.df_sample_modulus}))::USMALLINT AS v
+            FROM {_read(con, partial_dfs)} GROUP BY g ORDER BY g
+            """,
+            dictionary,
+            options="PARQUET_VERSION V2, COMPRESSION_LEVEL 9",
+        )
+        for path in partial_dfs:
+            path.unlink()
+        report["dictionary"] = {
+            "grams": gram_count,
+            "files": {dictionary.name: _file_entry(dictionary, gram_count)},
+        }
+        logger.info(
+            "Hybrid gram dictionary ready: %s entries, %.1f s",
+            gram_count,
+            perf_counter() - started,
+        )
+
+    channels = tuple(channel for channel in _CHANNELS if channel in components)
+    if channels:
+        with ExitStack() as workspace:
+            priorities = None
+            if "bands" in channels:
+                assert dictionary is not None
+                priorities = _cache_priorities(
+                    con,
+                    _HybridSidecar(
+                        con.read_parquet(str(dictionary)), source, source, config
+                    ),
+                    workspace,
+                ).priorities
+            report |= _build_postings(
+                con,
+                partitions,
+                output,
+                scratch,
+                config=config,
+                channels=channels,
+                priorities=priorities,
+                shards=shards,
+                started=started,
+            )
+    for paths in partitions:
+        for path in paths:
+            path.unlink(missing_ok=True)
+    return {
+        "aliases": aliases,
+        "properties": properties,
+        "property_type": str(id_type),
+        "components": report,
+        "build": {
+            "batch_size": batch_size,
+            "shard_size": shard_size,
+            "partitions": batches,
+            "shards": shards,
+            "seconds": round(perf_counter() - started, 3),
+        },
+    }
+
+
+def _file_entry(path: Path, rows: int) -> dict[str, int]:
+    return {"rows": rows, "size_bytes": path.stat().st_size}
+
+
+def _build_postings(
+    con: DuckDBPyConnection,
+    partitions: list[list[Path]],
+    output: Path,
+    scratch: Path,
+    *,
+    config: _HybridConfig,
+    channels: tuple[str, ...],
+    priorities: str | None,
+    shards: int,
+    started: float,
+) -> dict[str, dict[str, object]]:
+    caps = {"prefix": config.prefix_cap, "bands": config.band_cap}
+    # Keeping cap + 1 distinct IDs per batch preserves the global oversize test.
+    cap_probe = "CASE channel " + " ".join(
+        f"WHEN '{channel}' THEN {caps[channel] + 1}" for channel in channels
+    )
+    cap_probe += " END"
+    prefix_key = _h32(f"left(t, {config.prefix_length})")
+    memberships = []
+    for i, paths in enumerate(partitions):
+        parts = []
+        if "prefix" in channels:
+            parts.append(
+                f"SELECT 'prefix' AS channel, {prefix_key} AS k, u FROM aliases "
+                f"WHERE len(t) >= {config.prefix_length}"
+            )
+        if "bands" in channels:
+            assert priorities is not None
+            band_keys = _band_keys_sql("aliases", priorities, query=False, config=config)
+            parts.append(
+                f"SELECT 'bands' AS channel, k, u FROM ({band_keys}) "
+                "JOIN aliases USING (id)"
+            )
+        path = scratch / f"members-{i}.parquet"
+        _copy(
+            con,
+            f"""
+            WITH aliases AS MATERIALIZED (
+                SELECT row_number() OVER () AS id, u, t FROM {_read(con, paths)}
+            ), memberships AS ({" UNION ALL ".join(parts)})
+            SELECT channel, k, min(DISTINCT u, {cap_probe}) AS ids, k % {shards} AS bucket
+            FROM memberships GROUP BY channel, k ORDER BY bucket
+            """,
+            path,
+            options="COMPRESSION_LEVEL 1, ROW_GROUP_SIZE 8192",
+        )
+        memberships.append(path)
+    logger.info(
+        "Hybrid memberships staged; capping %s key shards, %.1f s",
+        shards,
+        perf_counter() - started,
+    )
+
+    retained = []
+    source_members = _read(con, memberships)
+    oversized = dict.fromkeys(channels, 0)
+    expected = dict.fromkeys(channels, (0, 0))
+    for shard in range(shards):
+        path = scratch / f"retained-{shard}.parquet"
+        capped = con.sql(f"""
+            SELECT channel, k, min(DISTINCT u, {cap_probe}) AS ids
+            FROM {source_members}, unnest(ids) AS p(u)
+            WHERE bucket = {shard} GROUP BY channel, k
+        """)
+        name = f"__ukam_hybrid_cap_{_uid()}"
+        try:
+            capped = _materialise_relation(con, capped, name, temporary=True)
+            for channel, dropped, keys, members in capped.aggregate(
+                f"channel, count(*) FILTER (WHERE len(ids) = {cap_probe}), "
+                f"count(*) FILTER (WHERE len(ids) < {cap_probe}), "
+                f"coalesce(sum(len(ids)) FILTER (WHERE len(ids) < {cap_probe}), 0)",
+                "channel",
+            ).fetchall():
+                oversized[channel] += dropped
+                old_keys, old_members = expected[channel]
+                expected[channel] = (old_keys + keys, old_members + members)
+            _copy(
+                con,
+                f"""
+                SELECT channel, k, ids, hash(ids) % {shards} AS bucket
+                FROM {name} WHERE len(ids) < {cap_probe} ORDER BY bucket
+                """,
+                path,
+                options="COMPRESSION_LEVEL 1, ROW_GROUP_SIZE 8192",
+            )
+        finally:
+            _drop_table_and_registered_aliases(con, name)
+        retained.append(path)
+    for path in memberships:
+        path.unlink()
+
+    logger.info("Hybrid caps applied: %.1f s", perf_counter() - started)
+    unpacked = _read(con, retained)
+    report: dict[str, dict[str, object]] = {}
+    for channel in channels:
+        files: dict[str, dict[str, int]] = {}
+        keys = members = 0
+        for shard in range(shards):
+            postings = f"""
+                SELECT k, ids FROM {unpacked}
+                WHERE channel = '{channel}' AND bucket = {shard}
+            """
+            filename = f"{channel}-{shard:05}.parquet"
+            rows = _copy(
+                con,
+                f"""
+                SELECT ids, list(k ORDER BY k) AS ks FROM ({postings})
+                GROUP BY ids ORDER BY ks[1]
+                """,
+                output / filename,
+                options="PARQUET_VERSION V1, COMPRESSION_LEVEL 3",
+            )
+            files[filename] = _file_entry(output / filename, rows)
+            packed = _read(con, [output / filename])
+            shard_keys, shard_members = con.sql(f"""
+                SELECT coalesce(sum(len(ks)), 0), coalesce(sum(len(ks)*len(ids)), 0)
+                FROM {packed}
+            """).fetchall()[0]
+            keys, members = keys + shard_keys, members + shard_members
+            if (
+                shard in {0, shards // 2, shards - 1}
+                and con.sql(f"""
+                WITH a AS ({postings}), b AS (SELECT unnest(ks) AS k, ids FROM {packed})
+                SELECT 1 FROM ((FROM a EXCEPT ALL FROM b) UNION ALL
+                               (FROM b EXCEPT ALL FROM a)) LIMIT 1
+            """).fetchall()
+            ):
+                raise RuntimeError(
+                    f"Hybrid packing changed {channel} postings in shard {shard}."
+                )
+        if (keys, members) != expected[channel]:
+            raise RuntimeError("Hybrid packing changed retained key or member counts.")
+        report[channel] = {
+            "keys": keys,
+            "memberships": members,
+            "oversized_keys": oversized[channel],
+            "files": files,
+        }
+    for path in retained:
+        path.unlink()
+    logger.info("Hybrid postings packed and checked: %.1f s", perf_counter() - started)
+    return report
+
+
+@contextmanager
+def _derive_hybrid(
+    con: DuckDBPyConnection, canonical: DuckDBPyRelation
+) -> Iterator[_HybridSidecar]:
+    """Build a temporary hybrid index for in-memory canonical input."""
+    with ExitStack() as workspace:
+        output = workspace.enter_context(_scratch_directory())
+        scratch = output / "scratch"
+        scratch.mkdir()
+        _build_hybrid_index(con, canonical, output, scratch)
+        sidecar = _HybridSidecar(
+            con.read_parquet(str(output / _DICTIONARY_FILENAME)),
+            con.read_parquet(str(output / "prefix-*.parquet")),
+            con.read_parquet(str(output / "bands-*.parquet")),
+        )
+        yield _cache_priorities(con, sidecar, workspace)
+
+
+def _shortlist_sql(hits: str, queries: str, aliases: str, config: _HybridConfig) -> str:
+    return f"""
+        WITH comparisons AS (
+            SELECT q, u, s.t AS x, a.t AS y,
+                regexp_extract(x, '[0-9]+') AS an, regexp_extract(y, '[0-9]+') AS bn
+            FROM {hits} JOIN {queries} s ON q = s.id JOIN {aliases} a USING (u)
+            WHERE y IS NOT NULL AND y <> ''
+        ), scores AS (
+            SELECT q, u, max(jaro_winkler_similarity(x, y) +
+                CASE WHEN an = '' OR bn = '' THEN 0
+                     WHEN an = bn THEN 0.06 ELSE -0.09 END) AS score
+            FROM comparisons GROUP BY q, u
+        )
+        SELECT q, u, score FROM scores WHERE score >= {config.score_floor}
+        QUALIFY row_number() OVER (PARTITION BY q ORDER BY score DESC, u)
+            <= {config.max_new_properties}
+    """
+
+
+def _hybrid_new_blocked_pairs(
+    con: DuckDBPyConnection,
+    source: DuckDBPyRelation,
+    canonical: DuckDBPyRelation,
+    known_pairs: DuckDBPyRelation,
+    sidecar: _HybridSidecar,
+    *,
+    workspace: ExitStack,
+) -> DuckDBPyRelation:
+    uid = _uid()
+    config = sidecar.config
+
+    def materialise(purpose: str, sql: str) -> str:
+        name = f"__ukam_hybrid_{purpose}_{uid}"
+        workspace.callback(_drop_table_and_registered_aliases, con, name)
+        _materialise_relation(con, con.sql(sql), name, temporary=True)
+        return name
+
+    queries = materialise(
+        "queries",
+        f"""
+        SELECT id, t, row_number() OVER () AS rn
+        FROM ({source.project(f"ukam_address_id AS id, {_TEXT} AS t").sql_query()})
+        WHERE t IS NOT NULL AND t <> ''
+    """,
+    )
+    projected = canonical.project(f"ukam_address_id AS aid, unique_id AS u, {_TEXT} AS t")
+    canonical_sql = f"({projected.sql_query()})"
+    hits = materialise("hits", f"SELECT 0::BIGINT AS q, u FROM {canonical_sql} LIMIT 0")
+    size = con.table(queries).count("*").fetchall()[0][0]
+    for channel in _CHANNELS:
+        batch_size = 8_000 if channel == "prefix" else 16_000
+        index = sidecar.prefix if channel == "prefix" else sidecar.bands
+        for start in range(0, size, batch_size):
+            batch = f"(FROM {queries} WHERE rn > {start} AND rn <= {start + batch_size})"
+            probes = (
+                _prefix_probes_sql(batch, config)
+                if channel == "prefix"
+                else _band_keys_sql(
+                    batch, sidecar.priorities_sql, query=True, config=config
+                )
+            )
+            con.execute(f"""
+                INSERT INTO {hits}
+                WITH keys AS (SELECT unnest(ks) AS k, ids FROM ({index.sql_query()}))
+                SELECT DISTINCT id AS q, unnest(ids) AS u
+                FROM keys JOIN ({probes}) USING (k)
+            """).fetchall()
+    novel = materialise(
+        "novel",
+        f"""
+        WITH known AS (
+            SELECT DISTINCT try_cast(split_part(join_key_r, '-__-', 2) AS BIGINT) AS q, u
+            FROM ({known_pairs.sql_query()}) b JOIN {canonical_sql} c
+                ON c.aid = try_cast(split_part(join_key_l, '-__-', 2) AS BIGINT)
+        )
+        SELECT DISTINCT q, u FROM {hits} ANTI JOIN known USING (q, u)
+    """,
+    )
+    aliases = materialise("eligible", f"FROM {canonical_sql} SEMI JOIN {novel} USING (u)")
+    return con.sql(f"""
+        SELECT '{_WORD_MINHASH_CONFIG.splink_match_key}'::VARCHAR AS match_key,
+            'c_-__-' || aid::VARCHAR AS join_key_l, 'm_-__-' || q::VARCHAR AS join_key_r
+        FROM ({_shortlist_sql(novel, queries, aliases, config)}) JOIN {aliases} USING (u)
+    """)

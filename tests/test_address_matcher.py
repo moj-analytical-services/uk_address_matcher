@@ -901,8 +901,8 @@ def test_v1_2_0_prepared_canonical_matches(con):
         .select("unique_id, original_address_concat AS address_concat, postcode")
     )
 
-    with pytest.warns(UserWarning, match="v1.2.0"):
-        result = AddressMatcher(
+    def matcher(run_mode: str) -> AddressMatcher:
+        return AddressMatcher(
             canonical_addresses=prepared_folder,
             addresses_to_match=messy_data,
             con=con,
@@ -914,7 +914,17 @@ def test_v1_2_0_prepared_canonical_matches(con):
                     retain_intermediate_calculation_columns=True,
                 ),
             ],
-        ).match()
+            run_mode=run_mode,
+        )
+
+    # Folders predating retrieval sidecars must be re-prepared for medium and high.
+    with (
+        pytest.warns(UserWarning, match="v1.2.0"),
+        pytest.raises(ValueError, match="prepare_canonical_folder"),
+    ):
+        matcher("medium").match()
+    with pytest.warns(UserWarning, match="v1.2.0"):
+        result = matcher("low").match()
 
     assert (result.matches().count("*").limit(1).fetchall())[0] == (1,)
     assert (

@@ -5,6 +5,7 @@ import logging
 import shutil
 import tempfile
 from contextlib import ExitStack, nullcontext
+from itertools import product
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -106,6 +107,11 @@ def mock_remote_minhash(monkeypatch):
             (words, postings, {"representation": "R07+R15"})
         ),
     )
+    hybrid = MagicMock(return_value=({"policy_id": "ukam_hybrid_v1"}, []))
+    monkeypatch.setattr(
+        "uk_address_matcher.prepare_canonical._write_hybrid_components", hybrid
+    )
+    return hybrid
 
 
 @pytest.fixture
@@ -655,11 +661,11 @@ def test_prepared_district_singletons_use_district_scoped_lookup(con, tmp_path):
             'AMBER MEADOW COTTAGE' AS address_concat,
             CASE WHEN property_id <= 2 THEN 'ZZ1 1ZZ'
                 ELSE 'ZZ' || property_id::VARCHAR || ' 1ZZ' END AS postcode
-        FROM range(1, 22) properties(property_id)
+        FROM range(1, 32) properties(property_id)
         UNION ALL
         SELECT lpad((property_id + 100)::VARCHAR, 3, '0'),
             'TOO MANY LOCAL COTTAGE', 'YY' || property_id::VARCHAR || ' 1YY'
-        FROM range(1, 22) properties(property_id)
+        FROM range(1, 32) properties(property_id)
     """)
     prepare_canonical_folder(
         source,
@@ -677,7 +683,7 @@ def test_prepared_district_singletons_use_district_scoped_lookup(con, tmp_path):
                 [f"{property_id:03d}"],
                 "unique_postcode_district_trigram",
             )
-            for property_id in range(3, 22)
+            for property_id in range(3, 32)
         ]
         + [
             (
@@ -685,13 +691,13 @@ def test_prepared_district_singletons_use_district_scoped_lookup(con, tmp_path):
                 [f"{property_id + 100:03d}"],
                 "unique_postcode_district_trigram",
             )
-            for property_id in range(1, 22)
+            for property_id in range(1, 32)
             for phrase in ("MANY LOCAL COTTAGE", "TOO MANY LOCAL")
         ]
     )
     manifest = json.loads((tmp_path / "ukam_manifest.json").read_text())
     assert "derive_district_singleton_trigrams" not in manifest["preparation_options"]
-    assert manifest["row_counts"]["unique_postcode_district_trigram"] == 61
+    assert manifest["row_counts"]["unique_postcode_district_trigram"] == 91
     portfolio = manifest["inverted_index_portfolio"]
     assert all(index["keys_sql_expr"] for index in portfolio["physical_indexes"])
     assert portfolio["posting_unit"] == "distinct_canonical_ids"
@@ -700,8 +706,8 @@ def test_prepared_district_singletons_use_district_scoped_lookup(con, tmp_path):
         {key: index[key] for key in ("name", "maximum_posting_size")}
         for index in portfolio["physical_indexes"]
     ] == [
-        {"name": "bigram", "maximum_posting_size": 20},
-        {"name": "trigram", "maximum_posting_size": 20},
+        {"name": "bigram", "maximum_posting_size": 30},
+        {"name": "trigram", "maximum_posting_size": 30},
         {"name": "unique_postcode_district_trigram", "maximum_posting_size": 1},
     ]
     messy = con.sql("""
@@ -712,7 +718,7 @@ def test_prepared_district_singletons_use_district_scoped_lookup(con, tmp_path):
         UNION ALL
         SELECT 'too_many', 'TOO MANY LOCAL COTTAGE', 'YY1 9YY'
         UNION ALL
-        SELECT 'too_many_other', 'TOO MANY LOCAL COTTAGE', 'YY22 9YY'
+        SELECT 'too_many_other', 'TOO MANY LOCAL COTTAGE', 'YY32 9YY'
     """)
     prepared = prepare_data_for_matching(
         messy,
@@ -1212,7 +1218,8 @@ def test_prepared_canonical_schema_matches_debug_option(
     assert manifest["preparation_options"] == {
         "add_debug_features": add_debug_features,
         "preparation_mode": "medium",
-        "feature_profile_version": 1,
+        "feature_profile_version": 2,
+        "retrieval_policy": "ukam_hybrid_v1",
     }
 
     for canonical_path in canonical_paths:
@@ -1698,13 +1705,16 @@ def test_prepare_remote_csv_input_writes_remote_output(
     assert json.loads(manifest_parameters[0][4]) == {
         "add_debug_features": add_debug_features,
         "preparation_mode": "medium",
-        "feature_profile_version": 1,
+        "feature_profile_version": 2,
+        "retrieval_policy": "ukam_hybrid_v1",
     }
     assert (
         json.loads(manifest_parameters[0][7])["index_file"]
         == "ukam_minhash_index.parquet"
     )
     assert json.loads(manifest_parameters[0][3])["minhash_index"] == 5
+    assert mock_remote_minhash.call_args.args[2] == "s3://bucket/output/prepared"
+    assert json.loads(manifest_parameters[0][8]) == {"policy_id": "ukam_hybrid_v1"}
 
 
 @pytest.mark.parametrize("add_debug_features", [False, True])
@@ -1825,7 +1835,8 @@ def test_prepare_remote_output_writes_chunked_paths(
     assert json.loads(manifest_parameters[0][4]) == {
         "add_debug_features": add_debug_features,
         "preparation_mode": "medium",
-        "feature_profile_version": 1,
+        "feature_profile_version": 2,
+        "retrieval_policy": "ukam_hybrid_v1",
     }
 
 
@@ -2502,28 +2513,27 @@ def test_minhash_batches_keep_stock_pairs_and_cap_novel_uprns(
 
 
 @pytest.mark.parametrize(
-    ("promoted", "outside_postcode", "expected_pairs"),
+    ("outside_postcode", "missing", "expected_pairs"),
     [
-        (False, True, []),
-        (True, False, []),
-        (True, True, [("A", "Q", "99")]),
+        (False, None, []),
+        (True, None, [("A", "Q", "99")]),
+        (True, "ukam_minhash_index.parquet", None),
+        (True, "ukam_hybrid", None),
     ],
-    ids=["release-gate-closed", "strict-postcode", "promoted"],
+    ids=["strict-postcode", "retrieval", "missing-word", "missing-hybrid"],
 )
 def test_minhash_prepared_folder_matching(
-    con, tmp_path, monkeypatch, promoted, outside_postcode, expected_pairs
+    con, tmp_path, monkeypatch, outside_postcode, missing, expected_pairs
 ):
-    if promoted:
-        monkeypatch.setattr(
-            "uk_address_matcher.address_matcher._MINHASH_MATCHING_PROMOTED", True
-        )
     canonical = con.sql("""
         SELECT 'A' AS unique_id, 'CHURCH' AS address_concat,
             'SW1A 1AA' AS postcode
     """)
     prepare_canonical_folder(canonical, tmp_path, con=con, show_progress="off")
-    if not expected_pairs:
-        (tmp_path / "ukam_minhash_index.parquet").unlink()
+    if missing == "ukam_hybrid":
+        shutil.rmtree(tmp_path / missing)
+    elif missing is not None:
+        (tmp_path / missing).unlink()
     source = con.sql("""
         SELECT 'Q' AS unique_id, 'CHURHC' AS address_concat,
             NULL::VARCHAR AS postcode
@@ -2539,6 +2549,10 @@ def test_minhash_prepared_folder_matching(
         stages=[stage],
         show_progress="off",
     )
+    if expected_pairs is None:
+        with pytest.raises(ValueError, match="prepare_canonical_folder"):
+            matcher.match()
+        return
     with matcher.match() as result:
         assert result.matches().count("*").fetchall()[0][0] == 1
         assert (
@@ -2564,8 +2578,8 @@ def test_minhash_rejects_old_sidecar(con, prepared_folder):
     ("preparation_mode", "allowed_modes", "bands"),
     [
         ("low", {"low"}, 0),
-        ("medium", {"low", "medium"}, 4),
-        ("high", {"low", "medium", "high"}, 6),
+        ("medium", {"low", "medium", "high"}, 4),
+        ("high", {"low", "medium", "high"}, 4),
     ],
 )
 def test_run_modes_prepare_and_match(
@@ -2622,11 +2636,11 @@ def test_run_modes_prepare_and_match(
             continue
         with matcher.match():
             pairs = con.table(stage.predictions_table).project("match_key").fetchall()
-            assert pairs == ([("99",)] if mode == "high" else [])
+            assert pairs == ([] if mode == "low" else [("99",)])
     assert json.loads(manifest_path.read_text()) == manifest
 
 
-def test_high_mode_indexes_larger_postings(con, tmp_path):
+def test_medium_and_high_share_index_with_lookup_caps(con, tmp_path):
     canonical = con.sql("""
         SELECT i::VARCHAR AS unique_id, i || ' DEMO ORCHARD ROAD' AS address_concat,
             'SW' || i || ' 1AA' AS postcode
@@ -2639,16 +2653,15 @@ def test_high_mode_indexes_larger_postings(con, tmp_path):
         )
         index = load_prepared_canonical_data(folder, con).inverted_index
         observed = index.filter("key = 'DEMO ORCHARD ROAD'").project("len(unique_ids)")
-        assert observed.fetchall() == ([(25,)] if mode == "high" else [])
+        assert observed.fetchall() == [(25,)]
 
     source = con.sql("""
         SELECT 'Q' AS unique_id, 'DEMO ORCHARD ROAD' AS address_concat,
             'SW1 1AA' AS postcode
     """)
-    folder = tmp_path / "high"
-    for mode in ("low", "medium", "high"):
+    for mode, folder in product(("low", "medium", "high"), ("medium", "high")):
         matcher = AddressMatcher(
-            canonical_addresses=folder,
+            canonical_addresses=tmp_path / folder,
             addresses_to_match=source,
             con=con,
             stages=[ExactMatchStage()],

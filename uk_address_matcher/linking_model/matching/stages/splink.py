@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, ClassVar, Literal
@@ -8,6 +9,9 @@ from uk_address_matcher.cleaning.local_keys import (
     _ensure_local_key_evidence,
     _local_key_workspace,
     add_local_key_features,
+)
+from uk_address_matcher.cleaning.steps.hybrid_blocking import (
+    _hybrid_new_blocked_pairs,
 )
 from uk_address_matcher.cleaning.steps.minhash import (
     _word_minhash_new_blocked_pairs,
@@ -48,8 +52,20 @@ if TYPE_CHECKING:
     import duckdb
     from splink import Linker, SettingsCreator
 
+    from uk_address_matcher.cleaning.steps.hybrid_blocking import _HybridSidecar
     from uk_address_matcher.sql_pipeline.runner import DebugOptions
 
+
+_RetrievalRoute = Literal["word", "hybrid"]
+_BlockingObserver = Callable[
+    [
+        str,
+        "duckdb.DuckDBPyRelation",
+        "duckdb.DuckDBPyRelation",
+        "duckdb.DuckDBPyRelation",
+    ],
+    None,
+]
 
 _RERANKER_COLUMNS = (
     "common_end_tokens_hist",
@@ -164,6 +180,17 @@ class SplinkStage(MatchingStage):
         default=None, init=False, repr=False, compare=False
     )
     _local_keys_enabled: bool = field(default=True, init=False, repr=False, compare=False)
+    # Private benchmark hook: None follows the run mode, otherwise only these
+    # retrieval routes are attached.
+    _retrieval_routes: frozenset[_RetrievalRoute] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _hybrid_sidecar: _HybridSidecar | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _blocking_observer: _BlockingObserver | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     # Populated after find_matches runs — used by MatchResult for inspection
     linker: Linker | None = field(default=None, init=False, repr=False)
@@ -251,19 +278,67 @@ class SplinkStage(MatchingStage):
 
             blocked_pairs = linker.inference.compute_blocked_pairs_for_predict_chunk()
             owned_frames.append(blocked_pairs)
-            if self._word_minhash is not None:
-                combined_name = _materialise_minhash_blocked_pairs(
-                    con,
+
+            def register_pairs(name: str) -> None:
+                nonlocal blocked_pairs
+                blocked_pairs = linker.table_management.register_table(name, name)
+                owned_frames.append(blocked_pairs)
+
+            def append_pairs(extra_pairs: duckdb.DuckDBPyRelation, purpose: str) -> None:
+                # Each retriever excludes already-blocked properties before expansion.
+                combined = con.sql(
+                    f"SELECT * FROM {blocked_pairs.physical_name} UNION ALL "
+                    f"SELECT * FROM ({extra_pairs.sql_query()})"
+                )
+                combined_name = _materialise_splink_table(con, combined, purpose)
+                workspace.callback(_drop_table_and_registered_aliases, con, combined_name)
+                register_pairs(combined_name)
+
+            observer = self._blocking_observer
+            if observer is not None:
+                observer(
+                    "stock",
+                    blocked_pairs.as_duckdbpyrelation(),
                     df_unmatched,
                     df_canonical,
+                )
+            if self._word_minhash is not None:
+                register_pairs(
+                    _materialise_minhash_blocked_pairs(
+                        con,
+                        df_unmatched,
+                        df_canonical,
+                        blocked_pairs.as_duckdbpyrelation(),
+                        self._word_minhash,
+                        workspace,
+                    )
+                )
+                if observer is not None:
+                    observer(
+                        "word",
+                        blocked_pairs.as_duckdbpyrelation(),
+                        df_unmatched,
+                        df_canonical,
+                    )
+            if self._hybrid_sidecar is not None:
+                append_pairs(
+                    _hybrid_new_blocked_pairs(
+                        con,
+                        df_unmatched,
+                        df_canonical,
+                        blocked_pairs.as_duckdbpyrelation(),
+                        self._hybrid_sidecar,
+                        workspace=workspace,
+                    ),
+                    "hybrid_blocked",
+                )
+            if observer is not None:
+                observer(
+                    "final",
                     blocked_pairs.as_duckdbpyrelation(),
-                    self._word_minhash,
-                    workspace,
+                    df_unmatched,
+                    df_canonical,
                 )
-                blocked_pairs = linker.table_management.register_table(
-                    combined_name, combined_name
-                )
-                owned_frames.append(blocked_pairs)
             linker.table_management.register_blocked_pairs_for_predict(blocked_pairs)
             df_predict = linker.inference.predict(
                 threshold_match_weight=self._predict_threshold_match_weight

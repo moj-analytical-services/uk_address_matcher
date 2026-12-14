@@ -694,7 +694,12 @@ def test_splink_stage_preserves_postcode_only_custom_blocking(duck_con):
     )
 
     with AddressMatcher(
-        canonical, messy, con=duck_con, stages=[stage], show_progress="off"
+        canonical,
+        messy,
+        con=duck_con,
+        stages=[stage],
+        run_mode="low",
+        show_progress="off",
     ).match() as result:
         assert result._splink_predictions().select("unique_id_l").fetchall() == [
             ("same-postcode",)
