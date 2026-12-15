@@ -6,11 +6,10 @@ argument-hint: "Hypothesis, change, baseline run ID, datasets, stages, threshold
 
 # Benchmark experiments
 
-## Sources
-
-- Runner, settings and dataset configuration: [benchmarking/README.md](../../../benchmarking/README.md).
-- Persisted run artefacts and which to read first: [artefacts.md](artefacts.md).
-- Report and audit structure: [report.md](report.md).
+Use the [benchmark runner guide](../../../benchmarking/README.md) for settings
+and [finding persisted evidence](../../../benchmarking/README.md#comparison-model).
+Open [report.md](report.md) only to write up results, audit records or prepare
+evidence for a contributor.
 
 ## Workflow
 
@@ -18,8 +17,10 @@ argument-hint: "Hypothesis, change, baseline run ID, datasets, stages, threshold
    stages and primary operating point (default MW 10). Ask for anything material
    that is missing.
 2. Answer from persisted artefacts under
-   `benchmarking/results/<dataset>/<date>/<run_id>/` when they already cover the
-   question. Rerun only for a concrete evidence gap.
+   `benchmarking/results/<dataset>/<date>/<run_id>/`. Start with `manifest.json`
+   for settings and paths; use the comparison JSON for exact deltas and
+   `stage_diagnostics.json` for stage metrics and timing. Rerun only for a
+   concrete evidence gap.
 3. Prepare a new canonical folder with `prepare_canonical_folder` only when
    canonical-side features changed, and point `UKAM_OS_CANONICAL_PREPARED` at it.
 4. Make the smallest experiment-specific change. For `run_benchmarking.py`, edit

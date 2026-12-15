@@ -11,6 +11,8 @@ applyTo:
   Do not execute SQL outside the pipeline framework.
 - Keep SQL DuckDB-compatible with descriptive CTE names and explicit projections;
   avoid `SELECT *` unless every column is genuinely needed.
+- Before adding SQL logic, look for an equivalent expression, macro, helper or
+  stage. Reuse it if the semantics match, including null handling and row counts.
 - Preserve columns used downstream, or update the dependent stages in the same
   change. Missing-column errors usually mean a stage dropped an output; check
   `EXCLUDE` clauses and projections.

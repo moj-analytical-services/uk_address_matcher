@@ -12,6 +12,8 @@ judgement:
 - Add type hints where practical; avoid `Any`.
 - Prefer plain functions; use classes only for genuine state or interfaces.
 - Reuse existing utilities before adding helpers, abstractions or configuration.
+- Keep standalone constants for values with a clear domain or interface reason.
+  Prefer an existing dataclass, or one small dataclass, for related settings.
 - Keep docstrings and comments short and only where they add information. No
   decorative section-divider comments.
 

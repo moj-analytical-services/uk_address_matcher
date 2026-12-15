@@ -12,15 +12,17 @@ Set `BASE` to the PR base branch, normally `origin/HEAD`.
 
 ## 1. Deterministic checks
 
-Run all of these. They are the source of truth; do not restate them as findings.
+Run all of these in Bash with `pipefail` enabled. They are the source of truth;
+do not restate them as findings.
 
-```sh
+```bash
+set -o pipefail
 uv run --locked --group linting ruff check uk_address_matcher tests benchmarking
 uv run --locked --group linting ruff format --check uk_address_matcher tests benchmarking
 RUN_LABELLING_BROWSER_TESTS=1 uv run --locked --group model-training --group security pytest -o addopts=""
 git diff --check "$BASE"...HEAD
-git diff --name-only --diff-filter=d "$BASE"...HEAD | xargs uv run --locked --group security python dev_scripts/check_secrets.py
-! git diff --name-only "$BASE"...HEAD | grep -x 'benchmarking/.config.json'
+git diff --name-only -z --diff-filter=d "$BASE"...HEAD | xargs -0 -r uv run --locked --group security python dev_scripts/check_secrets.py --
+git diff --exit-code --name-only "$BASE"...HEAD -- benchmarking/.config.json
 git log --no-merges --format=%s "$BASE"..HEAD | awk 'length > 72 || !/^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([^)]+\))?!?: / {print; bad = 1} END {exit bad}'
 ```
 
@@ -44,6 +46,13 @@ Only flag what a deterministic check cannot catch.
 | AIL007 | warning | changes behaviour without a test that would fail without the change, or adds trivial, duplicated, coverage-only or heavily mocked tests |
 | AIL008 | warning | adds helpers, abstractions, configuration, dependencies or speculative handling the change does not need |
 | AIL009 | warning | adds documentation that is verbose, out of scope or not in British English |
+| AIL010 | error | duplicates existing behaviour, including equivalent SQL expressions, macros, helpers or stages; cite the existing implementation to reuse |
+| AIL011 | warning | adds a standalone constant without a clear domain or interface reason, or scatters related settings that belong in a dataclass |
+| AIL012 | error | includes documentation the author has not requested or explicitly approved for this push |
+
+For AIL012, name the unapproved documentation and ask the author which of it
+they want included before recommending or attempting a push. A general request
+to push does not approve additional documentation. If they decline, leave it out.
 
 Report each finding in linter format, then a summary line:
 

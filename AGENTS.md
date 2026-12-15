@@ -1,6 +1,5 @@
 # Agent instructions
 
-The canonical agent instructions for this repository are in
-[.github/copilot-instructions.md](.github/copilot-instructions.md), with
-path-specific rules in [.github/instructions/](.github/instructions/) and
-workflows in [.github/skills/](.github/skills/). Read them before making changes.
+Start with [.github/copilot-instructions.md](.github/copilot-instructions.md).
+Read only the [instructions](.github/instructions/) that apply to the files
+you are changing and the [skills](.github/skills/) for the workflow at hand.
