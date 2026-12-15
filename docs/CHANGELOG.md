@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `medium` uses word MinHash and character-band MinHash to send extra candidate properties to Splink. `high` also probes the character prefix index. Both modes use an inverted index capped at 30 postings; `medium` applies a cap of 20 at lookup.
 - `prepare_canonical_folder` writes only the retrieval components needed by its preparation mode: about 356 MB in `medium` and 511 MB in `high` on the national snapshot, including word MinHash. Use `preparation_mode="high"` to build a folder for `high` matching. That folder also works in `medium`, which ignores its prefix index. Folders missing the required sidecars must be rebuilt. `low` mode is unchanged.
+- Character blocking now prepares address text only for eligible aliases, extracts digits once per address, and uses the existing shortlist threshold to cut off weak Jaro-Winkler comparisons earlier. This does not require rebuilding sidecars.
 
 ## [1.1.2] - 2026-04-29
 

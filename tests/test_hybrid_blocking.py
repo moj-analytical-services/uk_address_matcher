@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import json
 from contextlib import ExitStack
+from dataclasses import replace
 from pathlib import Path
 
 import duckdb
@@ -27,6 +28,7 @@ from uk_address_matcher.cleaning.steps.hybrid_blocking import (
     _hybrid_new_blocked_pairs,
     _HybridSidecar,
     _prefix_probes_sql,
+    _shortlist_sql,
 )
 from uk_address_matcher.prepare_canonical import (
     _add_hybrid_components,
@@ -198,6 +200,37 @@ def test_build_samples_df_caps_postings_and_is_partition_invariant(con, tmp_path
     )
     assert report["components"]["prefix"]["oversized_keys"] == 1
     assert report["components"]["bands"]["oversized_keys"] >= 1
+
+
+def test_shortlist_cutoff_preserves_numeric_adjustments(con):
+    query = "10DOWNINGSTREET"
+    same_number = "10DOWINGROAD"
+    different_number = "11DOWNINGSTR"
+    (raw_score,) = con.execute(
+        "SELECT jaro_winkler_similarity(?, ?)", [query, same_number]
+    ).fetchone()
+    config = replace(_HYBRID_CONFIG, score_floor=raw_score + 0.06)
+    con.execute(
+        "CREATE TEMP TABLE queries AS SELECT 1 AS id, ? AS t, '10' AS digits",
+        [query],
+    )
+    con.execute(
+        """CREATE TEMP TABLE aliases AS
+        FROM (VALUES (101, ?, '10'), (102, ?, '11')) v(u, t, digits)
+        """,
+        [same_number, different_number],
+    )
+    assert con.sql(
+        _shortlist_sql("(SELECT 1 AS q, 101 AS u)", "queries", "aliases", config)
+    ).fetchall() == [(1, 101, config.score_floor)]
+    assert (
+        con.sql(
+            _shortlist_sql(
+                "(SELECT 1 AS q, 102 AS u)", "queries", "aliases", _HYBRID_CONFIG
+            )
+        ).fetchall()
+        == []
+    )
 
 
 def test_lookup_shortlist_and_audit(con, tmp_path):

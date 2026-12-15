@@ -644,15 +644,20 @@ def _derive_hybrid(
 def _shortlist_sql(hits: str, queries: str, aliases: str, config: _HybridConfig) -> str:
     return f"""
         WITH comparisons AS (
-            SELECT q, u, s.t AS x, a.t AS y,
-                regexp_extract(x, '[0-9]+') AS an, regexp_extract(y, '[0-9]+') AS bn
+            SELECT q, u, s.t AS x, a.t AS y, s.digits AS an, a.digits AS bn
             FROM {hits} JOIN {queries} s ON q = s.id JOIN {aliases} a USING (u)
             WHERE y IS NOT NULL AND y <> ''
+        ), adjustments AS (
+            SELECT q, u, x, y,
+                CASE WHEN an = '' OR bn = '' THEN 0.0
+                     WHEN an = bn THEN 0.06 ELSE -0.09 END::DOUBLE AS adjustment
+            FROM comparisons
         ), scores AS (
-            SELECT q, u, max(jaro_winkler_similarity(x, y) +
-                CASE WHEN an = '' OR bn = '' THEN 0
-                     WHEN an = bn THEN 0.06 ELSE -0.09 END) AS score
-            FROM comparisons GROUP BY q, u
+            -- Leave room for rounding at the inclusive adjusted-score threshold.
+            SELECT q, u, max(jaro_winkler_similarity(
+                x, y, {config.score_floor} - adjustment - 1e-12
+            ) + adjustment) AS score
+            FROM adjustments GROUP BY q, u
         )
         SELECT q, u, score FROM scores WHERE score >= {config.score_floor}
         QUALIFY row_number() OVER (PARTITION BY q ORDER BY score DESC, u)
@@ -681,12 +686,12 @@ def _hybrid_new_blocked_pairs(
     queries = materialise(
         "queries",
         f"""
-        SELECT id, t, row_number() OVER () AS rn
+        SELECT id, t, regexp_extract(t, '[0-9]+') AS digits, row_number() OVER () AS rn
         FROM ({source.project(f"ukam_address_id AS id, {_TEXT} AS t").sql_query()})
         WHERE t IS NOT NULL AND t <> ''
     """,
     )
-    projected = canonical.project(f"ukam_address_id AS aid, unique_id AS u, {_TEXT} AS t")
+    projected = canonical.project(f"ukam_address_id AS aid, unique_id AS u, {_TOKENS}")
     canonical_sql = f"({projected.sql_query()})"
     hits = materialise("hits", f"SELECT 0::BIGINT AS q, u FROM {canonical_sql} LIMIT 0")
     size = con.table(queries).count("*").fetchall()[0][0]
@@ -720,7 +725,16 @@ def _hybrid_new_blocked_pairs(
         SELECT DISTINCT q, u FROM {hits} ANTI JOIN known USING (q, u)
     """,
     )
-    aliases = materialise("eligible", f"FROM {canonical_sql} SEMI JOIN {novel} USING (u)")
+    aliases = materialise(
+        "eligible",
+        f"""
+        WITH eligible AS MATERIALIZED (
+            FROM {canonical_sql} SEMI JOIN {novel} USING (u)
+        )
+        SELECT aid, u, {_TEXT} AS t, regexp_extract(t, '[0-9]+') AS digits
+        FROM eligible
+        """,
+    )
     return con.sql(f"""
         SELECT '{_WORD_MINHASH_CONFIG.splink_match_key}'::VARCHAR AS match_key,
             'c_-__-' || aid::VARCHAR AS join_key_l, 'm_-__-' || q::VARCHAR AS join_key_r

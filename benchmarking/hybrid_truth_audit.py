@@ -29,11 +29,12 @@ def _truth_audit(
     sidecar: _HybridSidecar,
 ) -> duckdb.DuckDBPyRelation:
     queries = source.project(
-        f"ukam_address_id::BIGINT AS id, ukam_label::VARCHAR AS label, {_TEXT} AS t"
+        f"ukam_address_id::BIGINT AS id, ukam_label::VARCHAR AS label, {_TEXT} AS t, "
+        "regexp_extract(t, '[0-9]+') AS digits"
     )
     active_aliases = active.project(
         "ukam_address_id AS aid, unique_id AS u, unique_id::VARCHAR AS label, "
-        f"{_TEXT} AS t"
+        f"{_TEXT} AS t, regexp_extract(t, '[0-9]+') AS digits"
     )
     national_aliases = national.project(
         "ukam_address_id AS id, unique_id AS u, unique_id::VARCHAR AS label, "
