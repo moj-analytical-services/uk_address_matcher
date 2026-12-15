@@ -835,34 +835,37 @@ def clean_data_pre_term_frequencies(
     )
 
     try:
-        raw_input = con.sql(f"""
-            SELECT
-                *,
-                CAST(abs(hash(address_concat)) % {total_chunks} AS INTEGER)
-                    AS {chunk_index_column}
-            FROM {input_name}
-        """)
-        _materialise_relation(
-            con,
-            raw_input,
-            chunked_input_name,
-            _storage=_storage,
-            partition_by=chunk_index_column,
-        )
+        if total_chunks == 1:
+            chunk_offsets = [0]
+        else:
+            raw_input = con.sql(f"""
+                SELECT
+                    *,
+                    CAST(abs(hash(address_concat)) % {total_chunks} AS INTEGER)
+                        AS {chunk_index_column}
+                FROM {input_name}
+            """)
+            _materialise_relation(
+                con,
+                raw_input,
+                chunked_input_name,
+                _storage=_storage,
+                partition_by=chunk_index_column,
+            )
 
-        chunk_row_counts = dict(
-            con.execute(f"""
-            SELECT {chunk_index_column}, COUNT(*) AS row_count
-            FROM {chunked_input_name}
-            GROUP BY {chunk_index_column}
-            ORDER BY {chunk_index_column}
-        """).fetchall()
-        )
-        chunk_offsets = []
-        current_offset = 0
-        for chunk_index in range(total_chunks):
-            chunk_offsets.append(current_offset)
-            current_offset += chunk_row_counts.get(chunk_index, 0)
+            chunk_row_counts = dict(
+                con.execute(f"""
+                SELECT {chunk_index_column}, COUNT(*) AS row_count
+                FROM {chunked_input_name}
+                GROUP BY {chunk_index_column}
+                ORDER BY {chunk_index_column}
+            """).fetchall()
+            )
+            chunk_offsets = []
+            current_offset = 0
+            for chunk_index in range(total_chunks):
+                chunk_offsets.append(current_offset)
+                current_offset += chunk_row_counts.get(chunk_index, 0)
 
         source_columns = tuple(
             column for column in address_table.columns if column != "ukam_address_id"
@@ -870,13 +873,20 @@ def clean_data_pre_term_frequencies(
         source_projection = ", ".join(f'"{column}"' for column in source_columns)
 
         for chunk_index in range(total_chunks):
+            source_sql = (
+                f"FROM {input_name}"
+                if total_chunks == 1
+                else (
+                    f"FROM {chunked_input_name} "
+                    f"WHERE {chunk_index_column} = {chunk_index}"
+                )
+            )
             chunk_query = con.sql(f"""
             SELECT
                 CAST({chunk_offsets[chunk_index]} + ROW_NUMBER() OVER () AS INTEGER)
                     AS ukam_address_id,
                 {source_projection}
-            FROM {chunked_input_name}
-            WHERE {chunk_index_column} = {chunk_index}
+            {source_sql}
             """)
             chunk_table = f"__ukam_chunk_input_{uid}_{chunk_index}"
             chunk = _materialise_relation(
@@ -932,7 +942,8 @@ def clean_data_pre_term_frequencies(
     finally:
         progress.close()
         _drop_tables_with_prefix(con, f"__ukam_chunk_input_{uid}_", _storage)
-        _drop_materialised_relation(con, chunked_input_name, _storage)
+        if total_chunks > 1:
+            _drop_materialised_relation(con, chunked_input_name, _storage)
         _drop_table_and_registered_aliases(con, input_name)
 
     chunked_table = f"__ukam_chunked_addresses_{uid}"
