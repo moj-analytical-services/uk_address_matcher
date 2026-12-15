@@ -159,7 +159,9 @@ lint.select = [
     # isort (sort imports)
     "I001",
     # flake8-print
-    "T20"
+    "T20",
+    # Quoted annotations are unnecessary with postponed evaluation
+    "UP037",
 ]
 lint.fixable = ["ALL"]
 lint.unfixable = []
