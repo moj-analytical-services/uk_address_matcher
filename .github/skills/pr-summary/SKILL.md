@@ -10,10 +10,8 @@ Produce a concise, copy-ready Markdown PR summary in British English, without
 em dashes. Use the feature or commit range supplied in chat; otherwise use the
 current feature commits. Do not include unrelated worktree changes.
 
-Follow [repository workflow](../../instructions/repo-workflow.instructions.md),
-[benchmark evidence](../../instructions/benchmark-experiments.instructions.md)
-and [data safety](../../instructions/data-handling.instructions.md). Reuse the
-[benchmark skill](../benchmark-experiment/SKILL.md) and existing reports
+Follow the [benchmark skill](../benchmark-experiment/SKILL.md) for evidence
+and reuse its persisted artefacts and existing reports
 in `docs/experiments/` before running new experiments.
 
 ## Required sections

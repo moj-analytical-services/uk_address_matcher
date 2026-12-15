@@ -11,9 +11,7 @@ Run this workflow locally from the release branch. Do not publish, push, deploy
 cloud infrastructure or expose private inputs, paths, addresses, predictions,
 credentials or machine identifiers.
 
-Follow the [repository instructions](../../instructions/repo-workflow.instructions.md),
-[benchmark workflow](../benchmark-experiment/SKILL.md),
-[data safety rules](../../instructions/data-handling.instructions.md), and
+Follow the [benchmark workflow](../benchmark-experiment/SKILL.md) and
 [ADR 0005](../../../docs/adr/0005-local-pre-release-validation.md).
 
 ## 1. Ask For The Three Release Inputs

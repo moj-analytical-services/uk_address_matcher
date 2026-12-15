@@ -86,8 +86,8 @@ uv run --group model-training pytest -o addopts="" -m model_training
 ```
 
 Set `RUN_LABELLING_BROWSER_TESTS=1` with Chromium installed to include the labelling
-browser tests. To run everything together, follow the
-[pre-push gate](.github/skills/pre-push/SKILL.md).
+browser tests. To run everything together, use the deterministic checks in the
+[AI lint skill](.github/skills/ai-lint/SKILL.md).
 
 Use `e2e` for complete application workflows and `slow` for expensive tests
 identified with `pytest --durations=25`. The normal suite includes both; the
