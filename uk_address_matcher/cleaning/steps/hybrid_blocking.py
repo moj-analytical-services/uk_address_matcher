@@ -33,6 +33,7 @@ _TOKENS = "clean_full_address_tokens"
 _TEXT = f"array_to_string({_TOKENS}, '')"
 _CHANNELS = ("prefix", "bands")
 _COMPONENTS = ("dictionary", *_CHANNELS)
+_BANDS_COMPONENTS = ("dictionary", "bands")
 _HYBRID_DIRNAME = "ukam_hybrid"
 _DICTIONARY_FILENAME = "dictionary.parquet"
 _BATCH_ENV = "UKAM_HYBRID_BUILD_BATCH_ALIASES"
@@ -122,7 +123,7 @@ _HYBRID_CONFIG = _HybridConfig()
 @dataclass(frozen=True)
 class _HybridSidecar:
     grams: DuckDBPyRelation
-    prefix: DuckDBPyRelation
+    prefix: DuckDBPyRelation | None
     bands: DuckDBPyRelation
     config: _HybridConfig = _HYBRID_CONFIG
     priorities: str | None = None
@@ -616,17 +617,25 @@ def _build_postings(
 
 @contextmanager
 def _derive_hybrid(
-    con: DuckDBPyConnection, canonical: DuckDBPyRelation
+    con: DuckDBPyConnection, canonical: DuckDBPyRelation, *, include_prefix: bool
 ) -> Iterator[_HybridSidecar]:
     """Build a temporary hybrid index for in-memory canonical input."""
     with ExitStack() as workspace:
         output = workspace.enter_context(_scratch_directory())
         scratch = output / "scratch"
         scratch.mkdir()
-        _build_hybrid_index(con, canonical, output, scratch)
+        _build_hybrid_index(
+            con,
+            canonical,
+            output,
+            scratch,
+            components=_COMPONENTS if include_prefix else _BANDS_COMPONENTS,
+        )
         sidecar = _HybridSidecar(
             con.read_parquet(str(output / _DICTIONARY_FILENAME)),
-            con.read_parquet(str(output / "prefix-*.parquet")),
+            con.read_parquet(str(output / "prefix-*.parquet"))
+            if include_prefix
+            else None,
             con.read_parquet(str(output / "bands-*.parquet")),
         )
         yield _cache_priorities(con, sidecar, workspace)
@@ -681,9 +690,10 @@ def _hybrid_new_blocked_pairs(
     canonical_sql = f"({projected.sql_query()})"
     hits = materialise("hits", f"SELECT 0::BIGINT AS q, u FROM {canonical_sql} LIMIT 0")
     size = con.table(queries).count("*").fetchall()[0][0]
-    for channel in _CHANNELS:
+    for channel, index in (("prefix", sidecar.prefix), ("bands", sidecar.bands)):
+        if index is None:
+            continue
         batch_size = 8_000 if channel == "prefix" else 16_000
-        index = sidecar.prefix if channel == "prefix" else sidecar.bands
         for start in range(0, size, batch_size):
             batch = f"(FROM {queries} WHERE rn > {start} AND rn <= {start + batch_size})"
             probes = (

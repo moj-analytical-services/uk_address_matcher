@@ -9,9 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- `medium` and `high` run modes now share one hybrid retrieval policy (`ukam_hybrid_v1`): word MinHash plus character prefix and character-band MinHash routes, which can each add a bounded number of extra candidate properties to Splink. This mainly recovers matches when postcodes are missing or wrong. Both modes use one inverted index capped at 30 postings, and `medium` applies a cap of 20 at lookup.
-- `prepare_canonical_folder(..., preparation_mode="medium")` (or `"high"`) now writes the hybrid components under `ukam_hybrid/<version>/` and records them in the manifest, which is published last. This adds about 390 MB to a national folder.
-- Folders prepared by earlier versions now raise an error in `medium` and `high` that names the `prepare_canonical_folder(..., overwrite=True)` command to rerun. `low` mode is unchanged.
+- `medium` uses word MinHash and character-band MinHash to send extra candidate properties to Splink. `high` also probes the character prefix index. Both modes use an inverted index capped at 30 postings; `medium` applies a cap of 20 at lookup.
+- `prepare_canonical_folder` writes only the retrieval components needed by its preparation mode: about 356 MB in `medium` and 511 MB in `high` on the national snapshot, including word MinHash. Use `preparation_mode="high"` to build a folder for `high` matching. That folder also works in `medium`, which ignores its prefix index. Folders missing the required sidecars must be rebuilt. `low` mode is unchanged.
 
 ## [1.1.2] - 2026-04-29
 

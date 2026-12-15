@@ -25,6 +25,7 @@ from uk_address_matcher.cleaning.rehydration.token_views import (
     _ensure_sub_premise_views,
 )
 from uk_address_matcher.cleaning.steps.hybrid_blocking import (
+    _BANDS_COMPONENTS,
     _COMPONENTS as _HYBRID_COMPONENTS,
     _DICTIONARY_FILENAME,
     _HYBRID_CONFIG,
@@ -740,7 +741,8 @@ def prepare_canonical_folder(
         output_folder: Folder to write prepared artefacts to.
         con: DuckDB connection.
         preparation_mode: Feature and retrieval profile used to build the folder.
-            Defaults to ``"medium"``.
+            Defaults to ``"medium"``, which builds word and character-band
+            MinHash. ``"high"`` also builds the character prefix index.
         cleaning_num_chunks: Number of processing chunks for cleaning and term
             frequency derivation, also used to batch postcode-local keys and road
             parsing. Postcode batches retain whole districts and road fallback
@@ -1139,11 +1141,12 @@ def _prepare_canonical_folder(
         artefact_paths.append(roadlike_places_path)
     hybrid = None
     if profile.hybrid_retrieval:
-        logger.info("Building canonical hybrid prefix and character MinHash index")
+        logger.info("Building canonical character retrieval indexes (%s)", profile.mode)
         hybrid, hybrid_paths = _write_hybrid_components(
             con,
             [str(path) for path in canonical_paths],
             output_folder_uri if output_is_remote else output_folder_path,
+            include_prefix=profile.hybrid_prefix,
         )
         artefact_paths.extend(hybrid_paths)
 
@@ -1643,6 +1646,7 @@ def _write_hybrid_components(
     canonical: duckdb.DuckDBPyRelation | list[str],
     folder: str | Path,
     *,
+    include_prefix: bool = True,
     existing: dict | None = None,
     batch_size: int | None = None,
     shard_size: int | None = None,
@@ -1655,10 +1659,13 @@ def _write_hybrid_components(
     if isinstance(canonical, list):
         canonical = con.read_parquet(canonical)
     property_type = str(canonical.select("unique_id").types[0])
+    required = _HYBRID_COMPONENTS if include_prefix else _BANDS_COMPONENTS
     reusable = set()
     if existing is not None and not remote:
-        reusable = _reusable_hybrid_components(con, existing, property_type)
-    missing = tuple(name for name in _HYBRID_COMPONENTS if name not in reusable)
+        reusable = _reusable_hybrid_components(con, existing, property_type).intersection(
+            required
+        )
+    missing = tuple(name for name in required if name not in reusable)
     directory = (
         f"{_HYBRID_DIRNAME}/{datetime.now(timezone.utc):%Y%m%dT%H%M%S}-{uuid4().hex[:8]}"
     )
@@ -1811,36 +1818,47 @@ def _add_hybrid_components(
     return block
 
 
-def _missing_hybrid(folder: str | Path, detail: str) -> ValueError:
+def _missing_hybrid(
+    folder: str | Path, detail: str, *, include_prefix: bool
+) -> ValueError:
+    mode = "high" if include_prefix else "medium"
     return ValueError(
-        f"Hybrid retrieval for run modes 'medium' and 'high' needs prepared hybrid "
-        f"components in '{folder}', but they are {detail}. Re-run "
-        "prepare_canonical_folder(..., preparation_mode='medium', overwrite=True), "
+        f"Character retrieval needs prepared components in '{folder}', but they are "
+        f"{detail}. Re-run prepare_canonical_folder(..., preparation_mode='{mode}', "
+        "overwrite=True), "
         "or use run_mode='low'."
     )
 
 
 def _load_hybrid_sidecar(
-    folder: str | Path, con: duckdb.DuckDBPyConnection
+    folder: str | Path, con: duckdb.DuckDBPyConnection, *, include_prefix: bool = True
 ) -> _HybridSidecar:
     """Load and validate the hybrid components recorded in a prepared manifest."""
     try:
         manifest = _read_manifest(folder, con)
     except (OSError, DuckDBError, ValueError) as exc:
-        raise _missing_hybrid(folder, "unreadable") from exc
+        raise _missing_hybrid(
+            folder, "unreadable", include_prefix=include_prefix
+        ) from exc
     block = manifest.get("hybrid")
     if not isinstance(block, dict):
-        raise _missing_hybrid(folder, "missing")
+        raise _missing_hybrid(folder, "missing", include_prefix=include_prefix)
     property_type = block.get("property_type")
     identity = _hybrid_identity(con, str(property_type))
     if any(block.get(key) != value for key, value in identity.items()):
-        raise _missing_hybrid(folder, "incompatible with this UKAM or DuckDB version")
+        raise _missing_hybrid(
+            folder,
+            "incompatible with this UKAM or DuckDB version",
+            include_prefix=include_prefix,
+        )
+    required = _HYBRID_COMPONENTS if include_prefix else _BANDS_COMPONENTS
     stale = sorted(
-        set(_HYBRID_COMPONENTS)
-        - _reusable_hybrid_components(con, block, str(property_type))
+        set(required) - _reusable_hybrid_components(con, block, str(property_type))
     )
     if stale:
-        raise _missing_hybrid(folder, f"missing or stale: {', '.join(stale)}")
+        raise _missing_hybrid(
+            folder, f"missing or stale: {', '.join(stale)}", include_prefix=include_prefix
+        )
     row_counts = manifest.get("row_counts", {})
     files_meta = manifest.get("files", {})
     snapshot = block.get("snapshot_sha256", {})
@@ -1849,14 +1867,18 @@ def _load_hybrid_sidecar(
         for name, sha in snapshot.items()
         if sha is not None
     ):
-        raise _missing_hybrid(folder, "built for a different canonical snapshot")
+        raise _missing_hybrid(
+            folder,
+            "built for a different canonical snapshot",
+            include_prefix=include_prefix,
+        )
     expected_types = {
         "dictionary": ["UINTEGER", "USMALLINT"],
         "prefix": [f"{property_type}[]", "UINTEGER[]"],
     }
     relations = {}
     try:
-        for component in _HYBRID_COMPONENTS:
+        for component in required:
             stored = block["components"][component]["files"]
             paths = _hybrid_paths(folder, block, component)
             if not paths:
@@ -1877,7 +1899,9 @@ def _load_hybrid_sidecar(
                     raise ValueError(f"{name} schema or row count mismatch")
             relations[component] = con.read_parquet(paths)
     except (OSError, DuckDBError, KeyError, TypeError, ValueError) as exc:
-        raise _missing_hybrid(folder, f"invalid ({exc})") from exc
+        raise _missing_hybrid(
+            folder, f"invalid ({exc})", include_prefix=include_prefix
+        ) from exc
     return _HybridSidecar(
-        relations["dictionary"], relations["prefix"], relations["bands"]
+        relations["dictionary"], relations.get("prefix"), relations["bands"]
     )

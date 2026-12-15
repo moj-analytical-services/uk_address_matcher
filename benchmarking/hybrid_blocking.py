@@ -47,13 +47,15 @@ if TYPE_CHECKING:
 
     from uk_address_matcher.linking_model.matching.stages.splink import _RetrievalRoute
 
-_BlockingMode = Literal["S", "W", "H32"]
-# Stock blocking, plus word MinHash, plus word MinHash and the released hybrid.
+_BlockingMode = Literal["S", "W", "H32", "medium", "high"]
+# Stock blocking, plus word MinHash, plus word MinHash and the full hybrid, all
+# at the medium lookup cap. The run-mode arms follow production unmodified.
 _ARM_ROUTES: dict[str, frozenset[_RetrievalRoute]] = {
     "S": frozenset(),
     "W": frozenset({"word"}),
     "H32": frozenset({"word", "hybrid"}),
 }
+_RUN_MODE_ARMS = ("medium", "high")
 
 
 def _remove_postcodes(source: duckdb.DuckDBPyRelation) -> duckdb.DuckDBPyRelation:
@@ -234,7 +236,7 @@ class _BlockingExperiment:
     ) -> None:
         self.con = con
         # None follows the run mode, as production matching does.
-        stage._retrieval_routes = None if self.mode is None else _ARM_ROUTES[self.mode]
+        stage._retrieval_routes = _ARM_ROUTES.get(self.mode)
         if self.measure_pairs:
             stage._blocking_observer = self.observe
         if self.audit_national is not None:
@@ -391,10 +393,12 @@ def _index_bytes(folder: Path, mode: _BlockingMode) -> int:
         word = sum((folder / name).stat().st_size for name in _MINHASH_FILES)
         if mode == "W":
             return word
+        # Medium never reads the prefix index, so it is excluded from its storage.
         return word + sum(
             meta["size_bytes"]
             for name, meta in files.items()
             if name.startswith(f"{_HYBRID_DIRNAME}/")
+            and not (mode == "medium" and Path(name).name.startswith("prefix-"))
         )
     except (OSError, KeyError) as exc:
         raise ValueError(
@@ -413,7 +417,7 @@ def _report(manifests: list[Path], output: Path) -> None:
         cohort = metrics["cohort"]
         dataset, condition = run["dataset_key"], identity["postcodes"]
         mode = identity["mode"]
-        profile = identity.get("hybrid_policy") if mode == "H32" else None
+        profile = identity.get("hybrid_policy") if mode not in {"S", "W"} else None
         group = (dataset, condition, identity["canonical_filter"])
         signature = (
             identity["canonical_snapshot"],
@@ -548,7 +552,7 @@ def main() -> None:
     commands.add_parser("build-word").add_argument("output", type=Path)
     run = commands.add_parser("run")
     run.add_argument("--dataset", required=True)
-    run.add_argument("--mode", required=True, choices=list(_ARM_ROUTES))
+    run.add_argument("--mode", required=True, choices=[*_ARM_ROUTES, *_RUN_MODE_ARMS])
     run.add_argument("--postcodes", required=True, choices=_POSTCODE_CONDITIONS)
     run.add_argument("--filtered", action="store_true")
     run.add_argument("--baseline")
@@ -565,7 +569,7 @@ def main() -> None:
         _report(args.manifests, args.output)
         return
     if args.command == "run":
-        if args.audit_w_misses and (args.mode in {"S", "W"} or args.timing_only):
+        if args.audit_w_misses and (args.mode != "H32" or args.timing_only):
             parser.error("--audit-w-misses requires an instrumented H32 run")
     if args.canonical is None:
         args.canonical = Path(get_env_setting("UKAM_OS_CANONICAL_PREPARED"))
@@ -600,11 +604,13 @@ def main() -> None:
                 / "uk_address_matcher/data/splink_model.json"
             )
             hybrid = _manifest(args.canonical).get("hybrid") or {}
+            run_mode = args.mode if args.mode in _RUN_MODE_ARMS else "medium"
             experiment = _BlockingExperiment(
                 args.mode,
                 args.postcodes,
                 {
                     "mode": args.mode,
+                    "run_mode": run_mode,
                     "postcodes": args.postcodes,
                     "canonical_snapshot": _canonical_snapshot(args.canonical),
                     "canonical_filter": canonical_filter,
@@ -641,6 +647,7 @@ def main() -> None:
                 comparison_baseline_run_id=args.baseline,
                 matching_num_chunks=args.matching_chunks,
                 filter_out_missing_uprns=True,
+                run_mode=run_mode,
                 _blocking_experiment=experiment,
             )
             print(result.persisted_run)

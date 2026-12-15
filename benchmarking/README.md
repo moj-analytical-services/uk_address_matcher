@@ -10,12 +10,15 @@ Key scripts:
 
 ## H32 blocking experiment
 
-The `medium` and `high` run modes share one hybrid retrieval policy
-(`ukam_hybrid_v1`). `prepare_canonical_folder(..., preparation_mode="medium")`
-(or `"high"`) writes the word MinHash files and the hybrid components into
-`ukam_hybrid/<version>/` and registers them in the manifest, which is
-published last. Folders prepared before this release fail in `medium` and
-`high` with the preparation command to rerun; `low` mode is unaffected.
+Both `medium` and `high` use the `ukam_hybrid_v1` retrieval policy. `medium`
+uses word MinHash plus the character bands; `high` also uses the character
+prefix index. `prepare_canonical_folder(..., preparation_mode="medium")`
+writes the word MinHash files, the gram dictionary and the bands into
+`ukam_hybrid/<version>/`; `preparation_mode="high"` also writes the prefix
+index. The manifest is published last. A `high` folder also runs in
+`medium`; a `medium` folder cannot run in `high`. Folders prepared before
+this release fail in `medium` and `high` with the preparation command to
+rerun; `low` mode is unaffected.
 
 The private runner below adds the hybrid components to a **linked copy** of
 an existing local **national** snapshot and measures retrieval against the
@@ -50,9 +53,11 @@ uv run python -m benchmarking.hybrid_blocking --canonical <copy> run \
 ```
 
 Omit `--canonical` to use `UKAM_OS_CANONICAL_PREPARED`. `S` is stock-only;
-`W` adds word MinHash; `H32` adds word MinHash and the hybrid, which is the
-released medium/high behaviour. Arms are selected through the private
-`SplinkStage._retrieval_routes` hook; normal matching follows the run mode. `--postcodes` takes
+`W` adds word MinHash; `H32` adds word MinHash and both character retrieval
+channels, regardless of the default `medium` mode's bands-only character
+retrieval. Use the full linked copy built above for `H32`. Arms are selected
+through the private `SplinkStage._retrieval_routes` hook; normal matching
+follows the run mode. `--postcodes` takes
 `supplied` (untouched), `removed`, `malformed` (final inward letter dropped),
 `edited` (final inward letter advanced, still well formed) or `wrong` (a
 well-formed postcode from another record). Perturbations rewrite the postcode

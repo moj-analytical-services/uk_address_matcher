@@ -51,6 +51,8 @@ def _truth_audit(
                 f"WHERE len(t) >= {config.prefix_length}"
             )
             postings = sidecar.prefix
+            if postings is None:
+                raise ValueError("The H32 truth audit requires the prefix index.")
         else:
             probes_sql = _band_keys_sql("misses", weights, query=True, config=config)
             truth_sql = _band_keys_sql(

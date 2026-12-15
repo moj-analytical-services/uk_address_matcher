@@ -12,11 +12,13 @@ from benchmarking.hybrid_blocking import (
     _apply_postcode_condition,
     _BlockingExperiment,
     _build_hybrid_snapshot,
+    _index_bytes,
     _remove_postcodes,
     _report,
 )
 from benchmarking.hybrid_truth_audit import _truth_audit
 from uk_address_matcher import AddressMatcher, SplinkStage, prepare_canonical_folder
+from uk_address_matcher.cleaning.steps import hybrid_blocking
 from uk_address_matcher.cleaning.steps.hybrid_blocking import (
     _HYBRID_CONFIG,
     _band_keys_sql,
@@ -295,7 +297,12 @@ _SOURCE = """
 def prepared(con, tmp_path):
     folder = tmp_path / "prepared"
     prepare_canonical_folder(
-        con.sql(_CANONICAL), folder, con=con, output_chunk_count=2, show_progress="off"
+        con.sql(_CANONICAL),
+        folder,
+        con=con,
+        output_chunk_count=2,
+        preparation_mode="high",
+        show_progress="off",
     )
     return folder
 
@@ -317,7 +324,9 @@ def _run(con, folder, stage, *, run_mode="medium", chunks=1):
 
 
 @pytest.mark.parametrize("preparation_mode", ["medium", "high"])
-def test_shared_hybrid_recovers_a_pair_through_splink(con, tmp_path, preparation_mode):
+def test_mode_specific_hybrid_recovers_a_pair_through_splink(
+    con, tmp_path, preparation_mode, monkeypatch
+):
     folder = tmp_path / preparation_mode
     prepare_canonical_folder(
         con.sql(_CANONICAL),
@@ -328,17 +337,37 @@ def test_shared_hybrid_recovers_a_pair_through_splink(con, tmp_path, preparation
     )
     block = _manifest(folder)["hybrid"]
     assert block["policy_id"] == "ukam_hybrid_v1"
-    assert block["components"]["bands"]["policy"]["cap"] == 48
+    expected = {"dictionary", "bands"}
+    if preparation_mode == "high":
+        expected.add("prefix")
+    assert set(block["components"]) == expected
+    assert bool(list((folder / block["directory"]).glob("prefix-*.parquet"))) == (
+        preparation_mode == "high"
+    )
     assert all(
         (folder / name).is_file()
         for name in _manifest(folder)["files"]
         if name.startswith("ukam_hybrid/")
     )
-    for run_mode in ("medium", "high"):
+    prefix_calls = []
+
+    def record_prefix_probes(*args):
+        prefix_calls.append(True)
+        return _prefix_probes_sql(*args)
+
+    monkeypatch.setattr(hybrid_blocking, "_prefix_probes_sql", record_prefix_probes)
+    runs = [("medium", "medium"), ("high", "high")]
+    if preparation_mode == "high":
+        runs.append(("medium", "H32"))
+    for run_mode, arm in runs:
+        prefix_calls.clear()
         stage = SplinkStage(retain_intermediate_calculation_columns=True)
         stage._predict_threshold_match_weight = -100
-        # Mode None follows the shared release profile rather than a forced arm.
-        experiment = _BlockingExperiment(None, "supplied", {})
+        if preparation_mode == "medium" and run_mode == "high":
+            with pytest.raises(ValueError, match="preparation_mode='high'"):
+                _run(con, folder, stage, run_mode=run_mode)
+            continue
+        experiment = _BlockingExperiment(arm, "supplied", {})
         experiment.attach(con, stage)
         with _run(con, folder, stage, run_mode=run_mode) as result:
             assert result.matches().count("*").fetchall() == [(2,)]
@@ -347,7 +376,18 @@ def test_shared_hybrid_recovers_a_pair_through_splink(con, tmp_path, preparation
             assert con.table(stage.predictions_table).filter(
                 "unique_id_l = 'A' AND unique_id_r = 'Q' AND match_key = '99'"
             ).count("*").fetchall() == [(1,)]
+        assert bool(prefix_calls) == (run_mode == "high" or arm == "H32")
         assert stage._hybrid_sidecar is stage._word_minhash is None
+    if preparation_mode == "high":
+        prefix_bytes = sum(
+            path.stat().st_size
+            for path in (folder / block["directory"]).glob("prefix-*.parquet")
+        )
+        assert prefix_bytes > 0
+        assert _index_bytes(folder, "high") - _index_bytes(folder, "medium") == (
+            prefix_bytes
+        )
+        assert _index_bytes(folder, "high") == _index_bytes(folder, "H32")
 
 
 def test_low_and_restricted_paths_skip_hybrid(con, prepared, tmp_path, monkeypatch):
@@ -392,7 +432,7 @@ def test_hybrid_loader_rejects_missing_or_incompatible_components(con, prepared)
     bands = sorted(directory.glob("bands-*.parquet"))[0]
     moved = bands.with_suffix(".saved")
     bands.rename(moved)
-    with pytest.raises(ValueError, match="preparation_mode='medium', overwrite=True"):
+    with pytest.raises(ValueError, match="preparation_mode='high', overwrite=True"):
         _load_hybrid_sidecar(prepared, con)
     moved.rename(bands)
     fingerprint = [*block["hash_fingerprint"][:-1], "stale"]
@@ -540,7 +580,9 @@ def test_remote_manifest_round_trip(con, tmp_path, monkeypatch):
     monkeypatch.setattr(prepare_canonical, "is_remote_folder_reference", is_remote)
     monkeypatch.setattr(prepare_canonical, "join_remote_path", join)
     local = tmp_path / "local"
-    prepare_canonical_folder(con.sql(_CANONICAL), local, con=con, show_progress="off")
+    prepare_canonical_folder(
+        con.sql(_CANONICAL), local, con=con, preparation_mode="high", show_progress="off"
+    )
     block, paths = prepare_canonical._write_hybrid_components(
         con, prepare_canonical.load_prepared_canonical_data(local, con).addresses, remote
     )

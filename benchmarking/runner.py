@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     import duckdb
 
     from benchmarking.hybrid_blocking import _BlockingExperiment
+    from uk_address_matcher.run_modes import RunMode
 
 
 @dataclass(frozen=True)
@@ -103,6 +104,7 @@ def run_single_dataset(
     comparison_baseline_run_id: str | None = None,
     matching_num_chunks: int = 1,
     filter_out_missing_uprns: bool = False,
+    run_mode: RunMode = "medium",
     _blocking_experiment: _BlockingExperiment | None = None,
 ) -> BenchmarkRunResult:
     dataset = get_dataset_definition(dataset_key)
@@ -194,6 +196,7 @@ def run_single_dataset(
             canonical_address_filter=canonical_address_filter,
             cleaning_num_chunks=cleaning_num_chunks,
             matching_num_chunks=matching_num_chunks,
+            run_mode=run_mode,
         )
         match_result = matcher.match()
         matches = match_result.matches(all_columns=True).project(

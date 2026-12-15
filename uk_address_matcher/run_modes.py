@@ -3,8 +3,7 @@ from typing import Literal
 
 RunMode = Literal["low", "medium", "high"]
 
-# Medium and high share one preparation, so they share one preparation tier.
-_PREPARATION_TIERS = {"low": 0, "medium": 1, "high": 1}
+_PREPARATION_TIERS = {"low": 0, "medium": 1, "high": 2}
 _HYBRID_RETRIEVAL_POLICY = "ukam_hybrid_v1"
 
 
@@ -19,6 +18,7 @@ class _RunProfile:
     minhash_candidates: int
     minhash_matching: bool = True
     hybrid_retrieval: bool = True
+    hybrid_prefix: bool = False
     # Prepared indexes keep the largest lookup cap; lookups apply the mode's cap.
     index_posting_cap: int = 30
     feature_profile_version: int = 2
@@ -58,7 +58,7 @@ _PROFILES = {
         index_posting_cap=_DEFAULTS.posting_cap,
     ),
     _DEFAULTS.mode: _DEFAULTS,
-    "high": replace(_DEFAULTS, mode="high", posting_cap=30),
+    "high": replace(_DEFAULTS, mode="high", posting_cap=30, hybrid_prefix=True),
 }
 
 

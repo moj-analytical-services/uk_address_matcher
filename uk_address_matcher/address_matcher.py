@@ -6,6 +6,7 @@ import time
 from collections.abc import Callable
 from contextlib import ExitStack
 from copy import copy
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -131,6 +132,8 @@ class AddressMatcher:
             progress output.
         debug_options: Optional `DebugOptions` to control debug output and logging.
         run_mode: Select ``"low"``, ``"medium"`` (default), or ``"high"``.
+            Medium uses word and character-band MinHash. High also probes
+            the character prefix index.
             Prepared data can be used at its own mode or a cheaper mode.
 
     Examples:
@@ -448,6 +451,10 @@ class AddressMatcher:
         ]
         if not word_stages and not hybrid_stages:
             return
+        # The private benchmark override explicitly requests the full hybrid.
+        include_prefix = profile.hybrid_prefix or any(
+            stage._retrieval_routes is not None for stage in hybrid_stages
+        )
         config = _minhash_config(profile)
         word = hybrid = None
         if isinstance(self._raw_canonical, (str, Path)):
@@ -456,7 +463,9 @@ class AddressMatcher:
                     self._raw_canonical, self.con, config=config
                 )
             if hybrid_stages:
-                hybrid = _load_hybrid_sidecar(self._raw_canonical, self.con)
+                hybrid = _load_hybrid_sidecar(
+                    self._raw_canonical, self.con, include_prefix=include_prefix
+                )
                 if minhash_workspace is not None:
                     hybrid = _cache_priorities(self.con, hybrid, minhash_workspace)
         elif minhash_workspace is not None:
@@ -474,14 +483,23 @@ class AddressMatcher:
                 word = _WordMinHash(words, postings, bits, config)
             if hybrid_stages:
                 hybrid = minhash_workspace.enter_context(
-                    _derive_hybrid(self.con, self._canonical_clean)
+                    _derive_hybrid(
+                        self.con, self._canonical_clean, include_prefix=include_prefix
+                    )
                 )
         else:
             return
         for stage in word_stages:
             stage._word_minhash = word
         for stage in hybrid_stages:
-            stage._hybrid_sidecar = hybrid
+            stage._hybrid_sidecar = (
+                replace(hybrid, prefix=None)
+                if hybrid is not None
+                and hybrid.prefix is not None
+                and not profile.hybrid_prefix
+                and stage._retrieval_routes is None
+                else hybrid
+            )
 
     def _resolve_messy_data(self, *, show_progress: ShowProgress | None = None) -> None:
         """Cleans messy data, reusing the canonical term frequencies and index."""

@@ -2578,7 +2578,7 @@ def test_minhash_rejects_old_sidecar(con, prepared_folder):
     ("preparation_mode", "allowed_modes", "bands"),
     [
         ("low", {"low"}, 0),
-        ("medium", {"low", "medium", "high"}, 4),
+        ("medium", {"low", "medium"}, 4),
         ("high", {"low", "medium", "high"}, 4),
     ],
 )
@@ -2660,6 +2660,8 @@ def test_medium_and_high_share_index_with_lookup_caps(con, tmp_path):
             'SW1 1AA' AS postcode
     """)
     for mode, folder in product(("low", "medium", "high"), ("medium", "high")):
+        if mode == "high" and folder == "medium":
+            continue
         matcher = AddressMatcher(
             canonical_addresses=tmp_path / folder,
             addresses_to_match=source,
