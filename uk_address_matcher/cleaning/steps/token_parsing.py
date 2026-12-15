@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from uk_address_matcher.cleaning.address_vocabulary import (
+    _ADDRESS_VOCABULARY,
+    _FLOOR_TOKEN_ALIASES_SQL,
+)
 from uk_address_matcher.cleaning.steps.regexes import (
     construct_nested_call,
     remove_multiple_spaces,
@@ -36,6 +40,56 @@ def _scope_uncertainty_pattern(*patterns: str) -> str:
         r"\b(?:EXCLUDE|EXCLUDING|EXCLUDED|EXCEPT|EXCEPTING|EXCEPTED|NOT\s+INCLUDING)\b"
     )
     return "|".join((*patterns, exclusions))
+
+
+def _guarded_premise_name_sql(address: str) -> str:
+    vocab = _ADDRESS_VOCABULARY
+    roads = vocab.alternation("road_suffixes")
+    roles = vocab.alternation(["premise_roles", "residential_sub_premises"])
+    generic = vocab.alternation(
+        ["generic_premise_words", "weak_site_words", "directions"]
+    )
+    farm_roles = vocab.alternation("farm_secondary_roles")
+    relations = vocab.alternation("relation_markers")
+    # DuckDB 1.5 cannot bind a sibling SELECT alias inside this correlated lambda.
+    return rf"""(
+        SELECT CASE WHEN pos BETWEEN 2 AND 5
+            AND NOT list_has_any(list_transform(tokens[:pos-1], lambda word:
+                regexp_full_match(word, '{roads}|[0-9]+')), [true])
+            AND NOT regexp_matches(
+                array_to_string(tokens[:pos], ' '), '\b({relations})\b')
+            AND len(list_filter(tokens[:pos-1], lambda word:
+                NOT regexp_full_match(word, '{generic}'))) > 0
+            AND NOT coalesce(regexp_full_match(tokens[pos+1], '{roads}'), false)
+        THEN struct_pack(
+            name := array_to_string(tokens[:pos-1], ''),
+            role := CASE WHEN tokens[pos] = 'FARM'
+                AND regexp_full_match(tokens[pos+1], '({farm_roles})S?')
+                THEN 'FARM ' || rtrim(tokens[pos+1], 'S') ELSE tokens[pos] END,
+            context := list_distinct(list_filter(tokens[pos+1:pos+9], lambda word:
+                len(word) >= 4
+                AND NOT regexp_full_match(word, '{generic}|{roads}|{roles}|[0-9]+')))
+        ) END
+        FROM (
+            SELECT
+                tokens,
+                list_position(list_transform(tokens[:5], lambda word:
+                    regexp_full_match(word, 'FARM|LODGE|{farm_roles}|{roles}')),
+                    true) AS pos
+            FROM (
+                SELECT regexp_extract_all(
+                    upper(coalesce({address}, '')), '[A-Z0-9]+'
+                ) AS tokens
+            ) AS address_tokens
+        ) AS premise_tokens
+    )"""
+
+
+@pipeline_stage(name="mark_numericless")
+def _mark_numericless(*, replace_existing: bool = False) -> str:
+    flag = "COALESCE(LEN(numeric_tokens) = 0, FALSE) AS is_numericless"
+    projection = f"* REPLACE ({flag})" if replace_existing else f"*, {flag}"
+    return f"SELECT {projection} FROM {{input}}"
 
 
 @pipeline_stage(name="derive_local_key_tokens")
@@ -106,7 +160,7 @@ def _derive_local_key_tokens(*, numericless_only: bool = True):
 
 
 _DISTINGUISHING_MARKER_VALUES = (
-    "ANNEXE",
+    _ADDRESS_VOCABULARY.annexe_forms[0],
     "WORKSHOP",
     "DEPOT",
     "FARM",
@@ -423,10 +477,9 @@ def _parse_out_sub_premise():
     scottish_flat = rf"{explicit_flat_pattern}\s+(\d+)\s*/\s*(\d+)\b"
     address_for_parsing = _address_for_parsing("input.clean_full_address")
     flat_number_delimiter_pattern = rf"{explicit_flat_pattern}\s*[,;]\s*\d"
-    business_descriptors = "'UNIT', 'SUITE', 'OFFICE', 'WORKSHOP', 'WAREHOUSE', 'STUDIO'"
-    descriptors = (
-        "F?FLAT|APARTMENT|MAISONETTE|PENTHOUSE|UNIT|SUITE|OFFICE|"
-        "WORKSHOP|WAREHOUSE|STUDIO"
+    business_descriptors = _ADDRESS_VOCABULARY.sql_values("business_sub_premises")
+    descriptors = "F?FLAT|" + _ADDRESS_VOCABULARY.alternation(
+        ["residential_sub_premises", "business_sub_premises"]
     )
     identifier = r"[A-Z]?\d{1,5}[A-Z]?(?:\s*/\s*\d{1,5})?|[A-Z]"
     prefix_words = "|".join(
@@ -436,12 +489,9 @@ def _parse_out_sub_premise():
             "ATTIC",
             "MEZZANINE",
             "FLOORS?",
-            "FRONT",
-            "REAR",
-            "LEFT",
-            "RIGHT",
-            "CENTRE",
-            "CENTER",
+            *_ADDRESS_VOCABULARY.words(
+                ["depth_positions", "lateral_positions", "centre_forms"]
+            ),
             "AND",
         ]
     )
@@ -620,7 +670,7 @@ def _parse_out_sub_premise():
         __identifier AS sub_premise_explicit_identifier,
         list_distinct(regexp_extract_all(
             regexp_extract(clean_full_address, '^[^0-9]*', 0),
-            'BASEMENT|GROUND|FIRST|SECOND|THIRD|FOURTH|FIFTH', 0
+            '{_ADDRESS_VOCABULARY.alternation("floor_prefixes")}', 0
         )) AS flat_floor_prefixes
     FROM {{identifier}} i
     """
@@ -790,6 +840,9 @@ def _parse_out_sub_premise_location():
     tokens_for_parsing = _address_for_parsing(
         "array_to_string(i.clean_full_address_tokens, ' ')"
     )
+    occupancy_types = _ADDRESS_VOCABULARY.sql_values(
+        ["flat_forms", "residential_sub_premises", "business_sub_premises"]
+    )
     prefix_sql = f"""
     SELECT
         i.* EXCLUDE (__tokens_for_parsing),
@@ -803,9 +856,7 @@ def _parse_out_sub_premise_location():
                         __tokens_for_parsing[idx], '[0-9]+[A-Z]?(-[0-9]+[A-Z]?)?'
                     ) AND NOT (
                         idx = 2 AND __tokens_for_parsing[1] IN (
-                            'FLAT', 'FFLAT', 'MAISONETTE', 'APARTMENT', 'PENTHOUSE',
-                            'UNIT', 'UNITS', 'SUITE', 'OFFICE', 'WORKSHOP',
-                            'WAREHOUSE', 'STUDIO'
+                            {occupancy_types}, 'UNITS'
                         )
                     )
                 )) - 1,
@@ -821,7 +872,7 @@ def _parse_out_sub_premise_location():
     ) i
     """
 
-    final_sql = r"""
+    final_sql = rf"""
     SELECT
         * EXCLUDE (
             sub_premise_location_prefix_tokens
@@ -840,8 +891,8 @@ def _parse_out_sub_premise_location():
                 THEN 'RIGHT'
             WHEN list_contains(sub_premise_location_prefix_tokens, 'LEFT')
                 THEN 'LEFT'
-            WHEN list_contains(sub_premise_location_prefix_tokens, 'CENTRE')
-                OR list_contains(sub_premise_location_prefix_tokens, 'CENTER')
+            WHEN list_has_any(sub_premise_location_prefix_tokens,
+                              [{_ADDRESS_VOCABULARY.sql_values("centre_forms")}])
                 OR regexp_matches(
                     array_to_string(sub_premise_location_prefix_tokens, ' '),
                     '\b((FLOORS?|F?FLAT|MAISONETTE) MIDDLE|MIDDLE (F?FLAT|MAISONETTE))\b'
@@ -853,7 +904,7 @@ def _parse_out_sub_premise_location():
                 THEN 'REAR'
             ELSE NULL
         END AS sub_premise_location
-    FROM {with_prefix}
+    FROM {{with_prefix}}
     """
 
     return [CTEStep("with_prefix", prefix_sql), CTEStep("final", final_sql)]
@@ -1189,17 +1240,6 @@ def _floor_key_set_sql(floor_names: list[str]) -> str:
     """
 
 
-GENERALISED_TOKEN_ALIASES_CASE_STATEMENT = """
-    CASE
-        WHEN token in ('FIRST', 'SECOND', 'THIRD', 'TOP') THEN ['UPPERFLOOR', 'LEVEL']
-        WHEN token in ('GARDEN', 'GROUND') THEN ['GROUNDFLOOR', 'LEVEL']
-        WHEN token in ('BASEMENT') THEN ['LEVEL']
-        ELSE [TOKEN]
-    END
-
-"""
-
-
 @pipeline_stage(
     name="generalised_token_aliases",
     description=(
@@ -1236,7 +1276,7 @@ def _generalised_token_aliases():
         *,
         flatten(
             list_transform(distinguishing_adj_start_tokens, lambda token:
-               {GENERALISED_TOKEN_ALIASES_CASE_STATEMENT}
+               {_FLOOR_TOKEN_ALIASES_SQL}
             )
         ) AS distinguishing_adj_token_aliases
     FROM {{input}}

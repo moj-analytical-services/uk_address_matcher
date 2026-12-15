@@ -78,24 +78,21 @@ def run_labels_accuracy() -> int:
         canonical_clean_rel = prepare_data_for_matching(canonical_rel, con=con)
 
         settings = get_settings_for_training()
+        splink_stage = SplinkStage(
+            minimum_match_weight=-10,
+            minimum_distinguishability=None,
+            retain_intermediate_calculation_columns=False,
+            custom_splink_settings=settings,
+        )
+        splink_stage._improve_threshold_match_weight = -10
+        splink_stage._improve_top_n_matches = 3
         match_candidates_rel = _run_matching(
             con=con,
             df_messy_clean=messy_clean_rel,
             df_canonical_clean=canonical_clean_rel,
             stages=[
                 ExactMatchStage(),
-                SplinkStage(
-                    predict_threshold_match_weight=-20,
-                    improve_threshold_match_weight=-10,
-                    improve_top_n_matches=3,
-                    improve_use_bigrams=True,
-                    final_match_weight_threshold=-10,
-                    final_distinguishability_threshold=None,
-                    include_full_postcode_block=False,
-                    include_outside_postcode_block=True,
-                    retain_intermediate_calculation_columns=False,
-                    settings=settings,
-                ),
+                splink_stage,
             ],
         )
 
