@@ -15,6 +15,7 @@ from uk_address_matcher.cleaning.materialisation import (
     _CanonicalIntermediates,
     _input_has_collation,
     _parquet_preserves_type,
+    _row_id_projection,
 )
 from uk_address_matcher.cleaning.pipelines import (
     QUEUE_FOR_TF_DERIVATION,
@@ -61,6 +62,7 @@ from uk_address_matcher.logging.progress import (
 )
 from uk_address_matcher.sql_pipeline.helpers import (
     _drop_table_and_registered_aliases,
+    _quote_identifier,
     _uid,
 )
 from uk_address_matcher.sql_pipeline.runner import create_sql_pipeline
@@ -95,6 +97,7 @@ def _materialise_relation(
     temporary: bool = False,
     partition_by: str | None = None,
     order_by: str | None = None,
+    row_id_column: tuple[str, int] | None = None,
 ) -> DuckDBPyRelation:
     if not append:
         _drop_materialised_relation(con, table_name, _storage)
@@ -105,7 +108,16 @@ def _materialise_relation(
             append=append,
             partition_by=partition_by,
             order_by=order_by,
+            row_id_column=row_id_column,
         )
+    if row_id_column is not None:
+        row_id_name, row_id_offset = row_id_column
+        row_id_expr = (
+            f"CAST({row_id_offset} + ROW_NUMBER() OVER () AS INTEGER) "
+            f"AS {_quote_identifier(row_id_name)}"
+        )
+        projection = _row_id_projection(relation.columns, row_id_expr)
+        relation = con.sql(f"SELECT {projection} FROM ({relation.sql_query()})")
     if append:
         relation.insert_into(table_name)
     else:
@@ -836,6 +848,7 @@ def clean_data_pre_term_frequencies(
 
     try:
         if total_chunks == 1:
+            chunk_row_counts = {0: total_rows}
             chunk_offsets = [0]
         else:
             raw_input = con.sql(f"""
@@ -871,31 +884,38 @@ def clean_data_pre_term_frequencies(
             column for column in address_table.columns if column != "ukam_address_id"
         )
         source_projection = ", ".join(f'"{column}"' for column in source_columns)
+        use_file_row_id = _storage is not None and all(
+            column.lower() != "file_row_number" for column in source_columns
+        )
 
         for chunk_index in range(total_chunks):
             source_sql = (
-                f"FROM {input_name}"
+                f"SELECT {source_projection} FROM {input_name}"
                 if total_chunks == 1
                 else (
-                    f"FROM {chunked_input_name} "
+                    f"SELECT {source_projection} FROM {chunked_input_name} "
                     f"WHERE {chunk_index_column} = {chunk_index}"
                 )
             )
-            chunk_query = con.sql(f"""
-            SELECT
-                CAST({chunk_offsets[chunk_index]} + ROW_NUMBER() OVER () AS INTEGER)
-                    AS ukam_address_id,
-                {source_projection}
-            {source_sql}
-            """)
             chunk_table = f"__ukam_chunk_input_{uid}_{chunk_index}"
-            chunk = _materialise_relation(
-                con,
-                chunk_query,
-                chunk_table,
-                _storage=_storage,
-            )
-            chunk_row_count = chunk.count("*").fetchall()[0][0]
+            if use_file_row_id:
+                chunk = con.sql(source_sql)
+                chunk_row_count = chunk_row_counts.get(chunk_index, 0)
+            else:
+                chunk_query = con.sql(f"""
+                SELECT
+                    CAST({chunk_offsets[chunk_index]} + ROW_NUMBER() OVER () AS INTEGER)
+                        AS ukam_address_id,
+                    *
+                FROM ({source_sql}) AS chunk_source
+                """)
+                chunk = _materialise_relation(
+                    con,
+                    chunk_query,
+                    chunk_table,
+                    _storage=_storage,
+                )
+                chunk_row_count = chunk.count("*").fetchall()[0][0]
 
             # Apply debug options only on the first iteration.
             processed_chunk = _clean_data_pre_term_frequencies(
@@ -913,7 +933,17 @@ def clean_data_pre_term_frequencies(
                     )
                 )
             chunk_name = f"{cleaned_chunk_prefix}{chunk_index}"
-            _materialise_relation(con, processed_chunk, chunk_name, _storage=_storage)
+            _materialise_relation(
+                con,
+                processed_chunk,
+                chunk_name,
+                _storage=_storage,
+                row_id_column=(
+                    ("ukam_address_id", chunk_offsets[chunk_index])
+                    if use_file_row_id
+                    else None
+                ),
+            )
             if _owned_chunks is not None:
                 # Explicitly transfer owned tables and inclusive ID bounds to
                 # finishing; arbitrary caller-owned relations are never enrolled.
@@ -935,7 +965,8 @@ def clean_data_pre_term_frequencies(
                 total_chunks=total_chunks,
             )
 
-            _drop_materialised_relation(con, chunk_table, _storage)
+            if not use_file_row_id:
+                _drop_materialised_relation(con, chunk_table, _storage)
     except BaseException:
         _drop_tables_with_prefix(con, cleaned_chunk_prefix, _storage)
         raise

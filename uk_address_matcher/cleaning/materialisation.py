@@ -93,6 +93,13 @@ def _input_has_collation(con: DuckDBPyConnection, source: DuckDBPyRelation) -> b
         _drop_table_and_registered_aliases(con, name)
 
 
+def _row_id_projection(columns: list[str], row_id_expr: str) -> str:
+    quoted = [_quote_identifier(column) for column in columns]
+    if columns and columns[0] == "unique_id":
+        return ", ".join([quoted[0], row_id_expr, *quoted[1:]])
+    return ", ".join([row_id_expr, *quoted])
+
+
 class _CanonicalIntermediates:
     """Own folder-preparation intermediates through export and manifest creation."""
 
@@ -138,14 +145,41 @@ class _CanonicalIntermediates:
         append: bool = False,
         partition_by: str | None = None,
         order_by: str | None = None,
+        row_id_column: tuple[str, int] | None = None,
     ) -> DuckDBPyRelation:
+        if row_id_column is not None:
+            if append or partition_by is not None:
+                raise ValueError(
+                    "row_id_column is only supported for single non-partitioned writes"
+                )
+            row_id_name, _ = row_id_column
+            if any(col.lower() == row_id_name.lower() for col in relation.columns):
+                raise ValueError(
+                    f"row_id_column {row_id_name!r} already exists in relation"
+                )
+            if any(col.lower() == "file_row_number" for col in relation.columns):
+                raise ValueError(
+                    "row_id_column cannot be used when relation has a "
+                    "'file_row_number' column"
+                )
         if not all(_parquet_preserves_type(kind) for kind in relation.types):
             if name in self._files:
                 raise TypeError("Cannot append incompatible types to Parquet storage")
+            target_relation = relation
+            if row_id_column is not None:
+                row_id_name, row_id_offset = row_id_column
+                row_id_expr = (
+                    f"CAST({row_id_offset} + ROW_NUMBER() OVER () AS INTEGER) "
+                    f"AS {_quote_identifier(row_id_name)}"
+                )
+                projection = _row_id_projection(relation.columns, row_id_expr)
+                target_relation = self.con.sql(
+                    f"SELECT {projection} FROM ({relation.sql_query()})"
+                )
             if append:
-                relation.insert_into(name)
+                target_relation.insert_into(name)
             else:
-                relation.create(name)
+                target_relation.create(name)
                 self._native.add(name)
             return _relation_from_registered_alias(self.con, name)
         if append and name not in self._files:
@@ -192,9 +226,24 @@ class _CanonicalIntermediates:
                         "Intermediate Parquet schema did not round-trip exactly"
                     )
             files = [*previous, *paths]
-            stored = self.con.read_parquet(
-                [str(path) for path in files], hive_partitioning=False
-            ).project(", ".join(map(_quote_identifier, relation.columns)))
+            if row_id_column is not None:
+                if len(files) != 1:
+                    raise ValueError("row_id_column requires a single Parquet file")
+                row_id_name, row_id_offset = row_id_column
+                row_id_expr = (
+                    f"CAST({row_id_offset} + file_row_number + 1 AS INTEGER) "
+                    f"AS {_quote_identifier(row_id_name)}"
+                )
+                projection = _row_id_projection(relation.columns, row_id_expr)
+                stored = self.con.read_parquet(
+                    [str(path) for path in files],
+                    hive_partitioning=False,
+                    file_row_number=True,
+                ).project(projection)
+            else:
+                stored = self.con.read_parquet(
+                    [str(path) for path in files], hive_partitioning=False
+                ).project(", ".join(map(_quote_identifier, relation.columns)))
             self.con.execute(
                 f"CREATE {'OR REPLACE ' if append else ''}TEMPORARY VIEW "
                 f"{_quote_identifier(name)} AS {stored.sql_query()}"
