@@ -15,7 +15,6 @@ from uk_address_matcher.cleaning.materialisation import (
     _CanonicalIntermediates,
     _input_has_collation,
     _parquet_preserves_type,
-    _row_id_projection,
 )
 from uk_address_matcher.cleaning.pipelines import (
     QUEUE_FOR_TF_DERIVATION,
@@ -62,7 +61,6 @@ from uk_address_matcher.logging.progress import (
 )
 from uk_address_matcher.sql_pipeline.helpers import (
     _drop_table_and_registered_aliases,
-    _quote_identifier,
     _uid,
 )
 from uk_address_matcher.sql_pipeline.runner import create_sql_pipeline
@@ -111,13 +109,7 @@ def _materialise_relation(
             row_id_column=row_id_column,
         )
     if row_id_column is not None:
-        row_id_name, row_id_offset = row_id_column
-        row_id_expr = (
-            f"CAST({row_id_offset} + ROW_NUMBER() OVER () AS INTEGER) "
-            f"AS {_quote_identifier(row_id_name)}"
-        )
-        projection = _row_id_projection(relation.columns, row_id_expr)
-        relation = con.sql(f"SELECT {projection} FROM ({relation.sql_query()})")
+        raise ValueError("row_id_column requires Parquet intermediate storage")
     if append:
         relation.insert_into(table_name)
     else:

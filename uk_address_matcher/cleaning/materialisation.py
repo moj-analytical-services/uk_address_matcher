@@ -95,9 +95,12 @@ def _input_has_collation(con: DuckDBPyConnection, source: DuckDBPyRelation) -> b
 
 def _row_id_projection(columns: list[str], row_id_expr: str) -> str:
     quoted = [_quote_identifier(column) for column in columns]
+    insert_at = 0
     if columns and columns[0] == "unique_id":
-        return ", ".join([quoted[0], row_id_expr, *quoted[1:]])
-    return ", ".join([row_id_expr, *quoted])
+        insert_at = (
+            2 if len(columns) > 1 and columns[1] == "original_address_concat" else 1
+        )
+    return ", ".join([*quoted[:insert_at], row_id_expr, *quoted[insert_at:]])
 
 
 class _CanonicalIntermediates:

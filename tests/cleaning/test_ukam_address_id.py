@@ -3,6 +3,7 @@ from unittest.mock import patch
 import pytest
 
 import uk_address_matcher.cleaning.chunking_strategies as chunking_strategies
+from uk_address_matcher import prepare_canonical_folder
 from uk_address_matcher.cleaning.chunking_strategies import (
     clean_data_pre_term_frequencies,
 )
@@ -350,23 +351,37 @@ def test_single_chunk_skips_hash_partition_materialisation(duck_con):
     ]
 
 
-@pytest.mark.parametrize("num_chunks", [1, 4])
+@pytest.mark.parametrize(
+    ("num_chunks", "identical_addresses"),
+    [(1, False), (4, False), (4, True)],
+)
 def test_parquet_storage_derives_ukam_address_id_without_chunk_staging(
-    duck_con, num_chunks
+    duck_con, num_chunks, identical_addresses
 ):
+    address_expr = (
+        "'10 DOWNING STREET LONDON'"
+        if identical_addresses
+        else (
+            "CASE WHEN i < 10 THEN '10 DOWNING STREET LONDON' "
+            "ELSE CONCAT(CAST(i AS VARCHAR), ' HIGH STREET LONDON') END"
+        )
+    )
     duck_con.execute(
-        """
+        f"""
         CREATE OR REPLACE TABLE test_data AS
         SELECT
             CAST(i AS VARCHAR) AS unique_id,
-            CASE
-                WHEN i < 10 THEN '10 DOWNING STREET LONDON'
-                ELSE CONCAT(CAST(i AS VARCHAR), ' HIGH STREET LONDON')
-            END AS address_concat,
+            {address_expr} AS address_concat,
             'SW1A 2AA' AS postcode
         FROM range(32) AS addresses(i)
         """
     ).fetchall()
+
+    legacy = clean_data_pre_term_frequencies(
+        duck_con.table("test_data"),
+        con=duck_con,
+        num_of_chunks=num_chunks,
+    )
 
     materialised_tables: list[str] = []
     original_materialise = chunking_strategies._materialise_relation
@@ -392,7 +407,12 @@ def test_parquet_storage_derives_ukam_address_id_without_chunk_staging(
         assert not any(
             name.startswith("__ukam_chunk_input_") for name in materialised_tables
         )
-        assert cleaned.columns[:2] == ["unique_id", "ukam_address_id"]
+        assert cleaned.columns == legacy.columns
+        assert cleaned.columns[:3] == [
+            "unique_id",
+            "original_address_concat",
+            "ukam_address_id",
+        ]
         assert (
             duck_con.execute(
                 f"DESCRIBE SELECT ukam_address_id FROM ({cleaned.sql_query()})"
@@ -402,6 +422,38 @@ def test_parquet_storage_derives_ukam_address_id_without_chunk_staging(
         ids = [row[0] for row in cleaned.select("ukam_address_id").fetchall()]
         assert ids == list(range(1, 33))
         assert max(owned_chunks.values()) == 32
+
+
+@pytest.mark.parametrize(
+    ("add_debug_features", "expected_prefix"),
+    [
+        (False, ["unique_id", "ukam_address_id"]),
+        (True, ["unique_id", "original_address_concat", "ukam_address_id"]),
+    ],
+)
+def test_prepare_canonical_folder_preserves_address_id_column_order(
+    duck_con, tmp_path, add_debug_features, expected_prefix
+):
+    duck_con.execute(
+        """
+        CREATE OR REPLACE TABLE test_data AS
+        SELECT * FROM (VALUES
+            ('1', '10 DOWNING STREET LONDON', 'SW1A 2AA'),
+            ('2', '11 DOWNING STREET LONDON', 'SW1A 2AA')
+        ) AS t(unique_id, address_concat, postcode)
+        """
+    ).fetchall()
+
+    out_dir = tmp_path / f"canonical_{add_debug_features}"
+    prepare_canonical_folder(
+        duck_con.table("test_data"),
+        out_dir,
+        con=duck_con,
+        cleaning_num_chunks=1,
+        add_debug_features=add_debug_features,
+    )
+    rel = duck_con.read_parquet(str(out_dir / "ukam_canonical_addresses.parquet"))
+    assert rel.columns[: len(expected_prefix)] == expected_prefix
 
 
 def test_existing_file_row_number_column_falls_back_to_chunk_staging(duck_con):
@@ -485,3 +537,11 @@ def test_canonical_intermediate_row_id_column_parquet_native_and_guards(duck_con
                 "reserved_col",
                 row_id_column=("ukam_address_id", 0),
             )
+
+    with pytest.raises(ValueError, match="requires Parquet intermediate storage"):
+        chunking_strategies._materialise_relation(
+            duck_con,
+            duck_con.sql("SELECT 1 AS v"),
+            "no_storage_with_id",
+            row_id_column=("ukam_address_id", 0),
+        )
