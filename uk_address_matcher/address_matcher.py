@@ -24,11 +24,18 @@ from uk_address_matcher.cleaning.chunking_strategies import (
 )
 from uk_address_matcher.cleaning.materialisation import _parquet_preserves_type
 from uk_address_matcher.cleaning.steps.hybrid_blocking import (
+    _HYBRID_CONFIG,
     _cache_priorities,
     _derive_hybrid,
+    _profile_hybrid_config,
 )
 from uk_address_matcher.cleaning.steps.inverted_index import _physical_indexes
-from uk_address_matcher.cleaning.steps.minhash import _minhash_config, _WordMinHash
+from uk_address_matcher.cleaning.steps.minhash import (
+    _WORD_MINHASH_CONFIG,
+    _cache_word_priorities,
+    _minhash_config,
+    _WordMinHash,
+)
 from uk_address_matcher.cleaning.steps.roadlike_places import add_road_blocking_features
 from uk_address_matcher.helpers.canonical_inputs import (
     _normalise_address_dict,
@@ -132,8 +139,9 @@ class AddressMatcher:
             progress output.
         debug_options: Optional `DebugOptions` to control debug output and logging.
         run_mode: Select ``"low"``, ``"medium"`` (default), or ``"high"``.
-            Medium uses word and character-band MinHash. High also probes
-            the character prefix index.
+            Medium uses character-band MinHash plus a capped prefix index
+            probed with window, deletion and swap edits. High adds word
+            MinHash and the full prefix index with letter edits.
             Prepared data can be used at its own mode or a cheaper mode.
 
     Examples:
@@ -452,10 +460,12 @@ class AddressMatcher:
         if not word_stages and not hybrid_stages:
             return
         # The private benchmark override explicitly requests the full hybrid.
-        include_prefix = profile.hybrid_prefix or any(
-            stage._retrieval_routes is not None for stage in hybrid_stages
+        override = any(stage._retrieval_routes is not None for stage in hybrid_stages)
+        include_prefix = profile.hybrid_prefix or override
+        hybrid_config = _HYBRID_CONFIG if override else _profile_hybrid_config(profile)
+        config = (
+            _minhash_config(profile) if profile.minhash_bands else _WORD_MINHASH_CONFIG
         )
-        config = _minhash_config(profile)
         word = hybrid = None
         if isinstance(self._raw_canonical, (str, Path)):
             if word_stages:
@@ -464,7 +474,10 @@ class AddressMatcher:
                 )
             if hybrid_stages:
                 hybrid = _load_hybrid_sidecar(
-                    self._raw_canonical, self.con, include_prefix=include_prefix
+                    self._raw_canonical,
+                    self.con,
+                    include_prefix=include_prefix,
+                    config=hybrid_config,
                 )
                 if minhash_workspace is not None:
                     hybrid = _cache_priorities(self.con, hybrid, minhash_workspace)
@@ -484,11 +497,16 @@ class AddressMatcher:
             if hybrid_stages:
                 hybrid = minhash_workspace.enter_context(
                     _derive_hybrid(
-                        self.con, self._canonical_clean, include_prefix=include_prefix
+                        self.con,
+                        self._canonical_clean,
+                        include_prefix=include_prefix,
+                        config=hybrid_config,
                     )
                 )
         else:
             return
+        if word is not None and minhash_workspace is not None:
+            word = _cache_word_priorities(self.con, word, minhash_workspace)
         for stage in word_stages:
             stage._word_minhash = word
         for stage in hybrid_stages:

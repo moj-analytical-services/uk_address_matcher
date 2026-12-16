@@ -22,6 +22,7 @@ from uk_address_matcher import AddressMatcher, SplinkStage, prepare_canonical_fo
 from uk_address_matcher.cleaning.steps import hybrid_blocking
 from uk_address_matcher.cleaning.steps.hybrid_blocking import (
     _HYBRID_CONFIG,
+    _PREFIX_EDITS,
     _band_keys_sql,
     _build_hybrid_index,
     _cache_priorities,
@@ -144,6 +145,11 @@ def test_prefix_probes_cover_single_edits_at_edge_lengths(con):
     hits = probes.filter(f"k = {canonical_key}").project("id").order("id").fetchall()
     # Length 3 has no probe and two substitutions are beyond the probe set.
     assert hits == [(2,), (3,), (4,), (5,), (6,), (7,), (8,), (9,)]
+    lite = replace(_HYBRID_CONFIG, prefix_edits=("window", "delete", "swap"))
+    probes = con.sql(_prefix_probes_sql(f"({queries.sql_query()})", lite))
+    hits = probes.filter(f"k = {canonical_key}").project("id").order("id").fetchall()
+    # Without letter edits, substitutions and missing characters are not probed.
+    assert hits == [(3,), (4,), (6,), (7,), (8,)]
 
 
 def test_build_samples_df_caps_postings_and_is_partition_invariant(con, tmp_path):
@@ -252,14 +258,14 @@ def test_lookup_shortlist_and_audit(con, tmp_path):
     """)
     sidecar, _ = _build(con, canonical, tmp_path)
 
-    def pairs(active):
+    def pairs(active, index=sidecar):
         with ExitStack() as workspace:
             result = _hybrid_new_blocked_pairs(
                 con,
                 source,
                 active,
                 known,
-                sidecar,
+                index,
                 workspace=workspace,
             )
             assert result.columns == ["match_key", "join_key_l", "join_key_r"]
@@ -296,6 +302,9 @@ def test_lookup_shortlist_and_audit(con, tmp_path):
         ("99", "c_-__-14", "m_-__-3"),
         ("99", "c_-__-13", "m_-__-4"),
     ]
+    # Lookup caps discard whole postings lists, so zero caps silence both channels.
+    capped = replace(sidecar.config, prefix_lookup_cap=0, band_lookup_cap=0)
+    assert pairs(canonical, replace(sidecar, config=capped)) == []
     assert not con.sql(
         "FROM duckdb_tables() WHERE starts_with(table_name, '__ukam_hybrid_')"
     ).fetchall()
@@ -370,13 +379,9 @@ def test_mode_specific_hybrid_recovers_a_pair_through_splink(
     )
     block = _manifest(folder)["hybrid"]
     assert block["policy_id"] == "ukam_hybrid_v1"
-    expected = {"dictionary", "bands"}
-    if preparation_mode == "high":
-        expected.add("prefix")
-    assert set(block["components"]) == expected
-    assert bool(list((folder / block["directory"]).glob("prefix-*.parquet"))) == (
-        preparation_mode == "high"
-    )
+    assert set(block["components"]) == {"dictionary", "bands", "prefix"}
+    prefix_cap = block["components"]["prefix"]["policy"]["cap"]
+    assert prefix_cap == (96 if preparation_mode == "high" else 24)
     assert all(
         (folder / name).is_file()
         for name in _manifest(folder)["files"]
@@ -384,9 +389,9 @@ def test_mode_specific_hybrid_recovers_a_pair_through_splink(
     )
     prefix_calls = []
 
-    def record_prefix_probes(*args):
-        prefix_calls.append(True)
-        return _prefix_probes_sql(*args)
+    def record_prefix_probes(source, config):
+        prefix_calls.append(config.prefix_edits)
+        return _prefix_probes_sql(source, config)
 
     monkeypatch.setattr(hybrid_blocking, "_prefix_probes_sql", record_prefix_probes)
     runs = [("medium", "medium"), ("high", "high")]
@@ -404,22 +409,16 @@ def test_mode_specific_hybrid_recovers_a_pair_through_splink(
         experiment.attach(con, stage)
         with _run(con, folder, stage, run_mode=run_mode) as result:
             assert result.matches().count("*").fetchall() == [(2,)]
-            assert experiment.metrics["word"]["true_hits"] == 1
+            assert experiment.metrics["stock"]["true_hits"] == 1
             assert experiment.metrics["final"]["true_hits"] == 2
             assert con.table(stage.predictions_table).filter(
                 "unique_id_l = 'A' AND unique_id_r = 'Q' AND match_key = '99'"
             ).count("*").fetchall() == [(1,)]
-        assert bool(prefix_calls) == (run_mode == "high" or arm == "H32")
+        lean = run_mode == "medium" and arm != "H32"
+        assert set(prefix_calls) == {_PREFIX_EDITS[:3] if lean else _PREFIX_EDITS}
         assert stage._hybrid_sidecar is stage._word_minhash is None
     if preparation_mode == "high":
-        prefix_bytes = sum(
-            path.stat().st_size
-            for path in (folder / block["directory"]).glob("prefix-*.parquet")
-        )
-        assert prefix_bytes > 0
-        assert _index_bytes(folder, "high") - _index_bytes(folder, "medium") == (
-            prefix_bytes
-        )
+        assert _index_bytes(folder, "high") > _index_bytes(folder, "medium")
         assert _index_bytes(folder, "high") == _index_bytes(folder, "H32")
 
 

@@ -166,6 +166,7 @@ def prepared_folder(tmp_path_factory):
             con.from_arrow(pyarrow.Table.from_pylist(CANONICAL_RECORDS)),
             output_folder=folder,
             con=con,
+            preparation_mode="high",
         )
     return folder
 
@@ -1650,6 +1651,7 @@ def test_prepare_remote_csv_input_writes_remote_output(
         "s3://bucket/output/prepared",
         con=con,
         add_debug_features=add_debug_features,
+        preparation_mode="high",
     )
 
     feature_attachment.assert_called_once()
@@ -1704,7 +1706,7 @@ def test_prepare_remote_csv_input_writes_remote_output(
     ]
     assert json.loads(manifest_parameters[0][4]) == {
         "add_debug_features": add_debug_features,
-        "preparation_mode": "medium",
+        "preparation_mode": "high",
         "feature_profile_version": 2,
         "retrieval_policy": "ukam_hybrid_v1",
     }
@@ -1938,7 +1940,11 @@ def test_overwrite_clears_stale_files(con, canonical_data):
     """overwrite=True should remove temp files left by a previous interrupted run."""
     with tempfile.TemporaryDirectory() as tmp:
         prepare_canonical_folder(
-            canonical_data, output_folder=tmp, con=con, overwrite=True
+            canonical_data,
+            output_folder=tmp,
+            con=con,
+            overwrite=True,
+            preparation_mode="high",
         )
 
         stale = Path(tmp) / "ukam_manifest.json.tmp"
@@ -1960,6 +1966,7 @@ def test_overwrite_clears_stale_files(con, canonical_data):
             output_folder=tmp,
             con=con,
             overwrite=True,
+            preparation_mode="high",
         )
 
         assert not stale.exists()
@@ -2529,7 +2536,9 @@ def test_minhash_prepared_folder_matching(
         SELECT 'A' AS unique_id, 'CHURCH' AS address_concat,
             'SW1A 1AA' AS postcode
     """)
-    prepare_canonical_folder(canonical, tmp_path, con=con, show_progress="off")
+    prepare_canonical_folder(
+        canonical, tmp_path, con=con, preparation_mode="high", show_progress="off"
+    )
     if missing == "ukam_hybrid":
         shutil.rmtree(tmp_path / missing)
     elif missing is not None:
@@ -2547,6 +2556,7 @@ def test_minhash_prepared_folder_matching(
         addresses_to_match=source,
         con=con,
         stages=[stage],
+        run_mode="high",
         show_progress="off",
     )
     if expected_pairs is None:
@@ -2599,7 +2609,8 @@ def test_run_modes_prepare_and_match(
     manifest = json.loads(manifest_path.read_text())
     assert manifest["preparation_options"]["preparation_mode"] == preparation_mode
     assert (tmp_path / DISTRICT_ENDINGS_FILENAME).exists() == bool(bands)
-    assert (tmp_path / "ukam_minhash_index.parquet").exists() == bool(bands)
+    word = preparation_mode == "high"
+    assert (tmp_path / "ukam_minhash_index.parquet").exists() == word
     if preparation_mode == "low":
         prepared = load_prepared_canonical_data(tmp_path, con)
         assert prepared.roadlike_places is None
@@ -2613,7 +2624,7 @@ def test_run_modes_prepare_and_match(
             s["name"]
             for s in manifest["inverted_index_portfolio"]["messy_lookup_strategies"]
         } == {"trigram", "bigram"}
-    else:
+    elif word:
         assert manifest["minhash"]["weighted_bands"] == bands
 
     source = con.sql("""
@@ -2636,7 +2647,8 @@ def test_run_modes_prepare_and_match(
             continue
         with matcher.match():
             pairs = con.table(stage.predictions_table).project("match_key").fetchall()
-            assert pairs == ([] if mode == "low" else [("99",)])
+            # Only word MinHash recovers this one-token typo.
+            assert pairs == ([("99",)] if mode == "high" else [])
     assert json.loads(manifest_path.read_text()) == manifest
 
 

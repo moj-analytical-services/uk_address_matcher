@@ -9,7 +9,7 @@ from math import ceil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from uk_address_matcher.analysis.sql_helpers import sql_literal
 from uk_address_matcher.cleaning.materialisation import (
@@ -28,6 +28,8 @@ from uk_address_matcher.sql_pipeline.helpers import (
 if TYPE_CHECKING:
     from duckdb import DuckDBPyConnection, DuckDBPyRelation
 
+    from uk_address_matcher.run_modes import _RunProfile
+
 logger = logging.getLogger("uk_address_matcher")
 _TOKENS = "clean_full_address_tokens"
 _TEXT = f"array_to_string({_TOKENS}, '')"
@@ -39,6 +41,15 @@ _DICTIONARY_FILENAME = "dictionary.parquet"
 _BATCH_ENV = "UKAM_HYBRID_BUILD_BATCH_ALIASES"
 _SHARD_ENV = "UKAM_HYBRID_BUILD_SHARD_ALIASES"
 _SCRATCH_ENV = "UKAM_HYBRID_SCRATCH_DIR"
+_PROBE_BATCH_ROWS = 131_072
+_PrefixEdit = Literal["window", "delete", "swap", "replace_letter", "insert_letter"]
+_PREFIX_EDITS: tuple[_PrefixEdit, ...] = (
+    "window",
+    "delete",
+    "swap",
+    "replace_letter",
+    "insert_letter",
+)
 
 
 @dataclass(frozen=True)
@@ -58,6 +69,10 @@ class _HybridConfig:
     band_cap: int = 48
     score_floor: float = 0.82
     max_new_properties: int = 1
+    prefix_edits: tuple[_PrefixEdit, ...] = _PREFIX_EDITS
+    # Lookups can discard postings below the stored cap, as a tighter build would.
+    prefix_lookup_cap: int | None = None
+    band_lookup_cap: int | None = None
 
     @property
     def components(self) -> dict[str, dict[str, object]]:
@@ -108,7 +123,7 @@ class _HybridConfig:
     @property
     def query_policy(self) -> dict[str, object]:
         return {
-            "prefix_probes": "window,delete,swap,replace_letter,insert_letter",
+            "prefix_probes": ",".join(self.prefix_edits),
             "band_probes": "winner_winner,runner_up_winner,winner_runner_up",
             "shortlist": "jaro_winkler + 0.06 equal digits - 0.09 different digits",
             "score_floor": self.score_floor,
@@ -118,6 +133,16 @@ class _HybridConfig:
 
 
 _HYBRID_CONFIG = _HybridConfig()
+
+
+def _profile_hybrid_config(profile: _RunProfile) -> _HybridConfig:
+    edits = _PREFIX_EDITS if profile.hybrid_prefix_letter_edits else _PREFIX_EDITS[:3]
+    return replace(
+        _HYBRID_CONFIG,
+        prefix_cap=profile.hybrid_prefix_cap,
+        prefix_lookup_cap=profile.hybrid_prefix_cap,
+        prefix_edits=edits,
+    )
 
 
 @dataclass(frozen=True)
@@ -226,25 +251,28 @@ def _band_keys_sql(
 
 def _prefix_probes_sql(source: str, config: _HybridConfig) -> str:
     width = config.prefix_length
-    return f"""
-        WITH variants AS (
+    edits = {
+        "window": f"""
             SELECT id, substr(t, j, {width}) AS x
-            FROM {source}, range(1, len(t)-{width - 2}) s(j)
-            UNION ALL
+            FROM {source}, range(1, len(t)-{width - 2}) s(j)""",
+        "delete": f"""
             SELECT id, t[:j-1] || t[j+1:{width + 1}]
-            FROM {source}, range(1, {width + 1}) s(j) WHERE len(t) >= {width + 1}
-            UNION ALL
+            FROM {source}, range(1, {width + 1}) s(j) WHERE len(t) >= {width + 1}""",
+        "swap": f"""
             SELECT id, t[:j-1] || t[j+1] || t[j] || t[j+2:{width}]
-            FROM {source}, range(1, {width}) s(j) WHERE len(t) >= {width}
-            UNION ALL
+            FROM {source}, range(1, {width}) s(j) WHERE len(t) >= {width}""",
+        "replace_letter": f"""
             SELECT id, t[:j-1] || chr(c::INTEGER) || t[j+1:{width}]
             FROM {source}, range(1, {width + 1}) s(j), range(65, 91) a(c)
-            WHERE len(t) >= {width} AND regexp_matches(t[j], '[A-Z]')
-            UNION ALL
+            WHERE len(t) >= {width} AND regexp_matches(t[j], '[A-Z]')""",
+        "insert_letter": f"""
             SELECT id, t[:j-1] || chr(c::INTEGER) || t[j:{width - 1}]
             FROM {source}, range(1, {width + 1}) s(j), range(65, 91) a(c)
-            WHERE len(t) >= {width - 1}
-        )
+            WHERE len(t) >= {width - 1}""",
+    }
+    variants = " UNION ALL ".join(edits[edit] for edit in config.prefix_edits)
+    return f"""
+        WITH variants AS ({variants})
         SELECT DISTINCT id, {_h32("x")} AS k FROM variants
     """
 
@@ -617,7 +645,11 @@ def _build_postings(
 
 @contextmanager
 def _derive_hybrid(
-    con: DuckDBPyConnection, canonical: DuckDBPyRelation, *, include_prefix: bool
+    con: DuckDBPyConnection,
+    canonical: DuckDBPyRelation,
+    *,
+    include_prefix: bool,
+    config: _HybridConfig = _HYBRID_CONFIG,
 ) -> Iterator[_HybridSidecar]:
     """Build a temporary hybrid index for in-memory canonical input."""
     with ExitStack() as workspace:
@@ -629,6 +661,7 @@ def _derive_hybrid(
             canonical,
             output,
             scratch,
+            config=config,
             components=_COMPONENTS if include_prefix else _BANDS_COMPONENTS,
         )
         sidecar = _HybridSidecar(
@@ -637,6 +670,7 @@ def _derive_hybrid(
             if include_prefix
             else None,
             con.read_parquet(str(output / "bands-*.parquet")),
+            config,
         )
         yield _cache_priorities(con, sidecar, workspace)
 
@@ -695,25 +729,39 @@ def _hybrid_new_blocked_pairs(
     canonical_sql = f"({projected.sql_query()})"
     hits = materialise("hits", f"SELECT 0::BIGINT AS q, u FROM {canonical_sql} LIMIT 0")
     size = con.table(queries).count("*").fetchall()[0][0]
-    for channel, index in (("prefix", sidecar.prefix), ("bands", sidecar.bands)):
+    for channel, index, cap in (
+        ("prefix", sidecar.prefix, config.prefix_lookup_cap),
+        ("bands", sidecar.bands, config.band_lookup_cap),
+    ):
         if index is None:
             continue
-        batch_size = 8_000 if channel == "prefix" else 16_000
-        for start in range(0, size, batch_size):
-            batch = f"(FROM {queries} WHERE rn > {start} AND rn <= {start + batch_size})"
-            probes = (
+        postings = f"({index.sql_query()})"
+        if cap is not None:
+            postings = f"(FROM {postings} WHERE len(ids) <= {cap})"
+        # Collect probes in bounded batches, then scan the national postings once.
+        probes = materialise(
+            f"{channel}_probes", "SELECT 0::BIGINT AS id, 0::UINTEGER AS k LIMIT 0"
+        )
+        # Batches span about one DuckDB row group so probe generation runs in parallel.
+        for start in range(0, size, _PROBE_BATCH_ROWS):
+            batch = (
+                f"(FROM {queries} WHERE rn > {start} "
+                f"AND rn <= {start + _PROBE_BATCH_ROWS})"
+            )
+            sql = (
                 _prefix_probes_sql(batch, config)
                 if channel == "prefix"
                 else _band_keys_sql(
                     batch, sidecar.priorities_sql, query=True, config=config
                 )
             )
-            con.execute(f"""
-                INSERT INTO {hits}
-                WITH keys AS (SELECT unnest(ks) AS k, ids FROM ({index.sql_query()}))
-                SELECT DISTINCT id AS q, unnest(ids) AS u
-                FROM keys JOIN ({probes}) USING (k)
-            """).fetchall()
+            con.execute(f"INSERT INTO {probes} {sql}").fetchall()
+        con.execute(f"""
+            INSERT INTO {hits}
+            WITH keys AS (SELECT unnest(ks) AS k, ids FROM {postings})
+            SELECT DISTINCT id AS q, unnest(ids) AS u
+            FROM keys JOIN {probes} USING (k)
+        """).fetchall()
     novel = materialise(
         "novel",
         f"""

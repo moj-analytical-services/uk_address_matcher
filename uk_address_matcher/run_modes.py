@@ -19,6 +19,8 @@ class _RunProfile:
     minhash_matching: bool = True
     hybrid_retrieval: bool = True
     hybrid_prefix: bool = False
+    hybrid_prefix_cap: int = 96
+    hybrid_prefix_letter_edits: bool = True
     # Prepared indexes keep the largest lookup cap; lookups apply the mode's cap.
     index_posting_cap: int = 30
     feature_profile_version: int = 2
@@ -57,7 +59,17 @@ _PROFILES = {
         hybrid_retrieval=False,
         index_posting_cap=_DEFAULTS.posting_cap,
     ),
-    _DEFAULTS.mode: _DEFAULTS,
+    # Character bands plus a lean prefix almost match word MinHash's recall at a
+    # fraction of its chunked runtime and memory, so medium skips word MinHash.
+    _DEFAULTS.mode: replace(
+        _DEFAULTS,
+        minhash_bands=0,
+        minhash_candidates=0,
+        minhash_matching=False,
+        hybrid_prefix=True,
+        hybrid_prefix_cap=24,
+        hybrid_prefix_letter_edits=False,
+    ),
     "high": replace(_DEFAULTS, mode="high", posting_cap=30, hybrid_prefix=True),
 }
 

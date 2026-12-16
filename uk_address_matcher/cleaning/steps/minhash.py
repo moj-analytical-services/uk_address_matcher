@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
@@ -12,7 +12,10 @@ from uk_address_matcher.cleaning.materialisation import (
 )
 from uk_address_matcher.cleaning.steps.inverted_index import _token_array_expression
 from uk_address_matcher.run_modes import _DEFAULTS, _RunProfile
-from uk_address_matcher.sql_pipeline.helpers import _uid
+from uk_address_matcher.sql_pipeline.helpers import (
+    _drop_table_and_registered_aliases,
+    _uid,
+)
 
 if TYPE_CHECKING:
     from duckdb import DuckDBPyConnection, DuckDBPyRelation
@@ -124,6 +127,21 @@ class _WordMinHash:
     postings: DuckDBPyRelation
     word_id_bits: int
     config: _WordMinHashConfig = _WORD_MINHASH_CONFIG
+    priorities: str | None = None
+
+
+def _cache_word_priorities(
+    con: DuckDBPyConnection, sidecar: _WordMinHash, workspace: ExitStack
+) -> _WordMinHash:
+    """Rank the national dictionary once per match instead of once per batch."""
+    name = f"__ukam_word_priorities_{_uid()}"
+    workspace.callback(_drop_table_and_registered_aliases, con, name)
+    words = f"({sidecar.words.sql_query()})"
+    con.execute(
+        f"CREATE TEMP TABLE {name} AS "
+        + _word_minhash_priorities_sql(words, sidecar.word_id_bits, sidecar.config)
+    ).fetchall()
+    return replace(sidecar, priorities=name)
 
 
 def _word_minhash_keys_sql(
@@ -340,12 +358,19 @@ def _word_minhash_new_blocked_pairs(
         "ukam_address_id AS aid, unique_id::VARCHAR AS candidate, "
         "clean_full_address_tokens AS words"
     )
-    return con.sql(f"""
-        WITH dictionary AS MATERIALIZED (
+    if sidecar.priorities is None:
+        dictionary = f"""dictionary AS MATERIALIZED (
             SELECT * FROM ({sidecar.words.sql_query()})
         ), priorities AS MATERIALIZED (
             {_word_minhash_priorities_sql("dictionary", bits, config)}
-        ), source AS MATERIALIZED (
+        )"""
+    else:
+        dictionary = (
+            f"dictionary AS (FROM {sidecar.priorities}), "
+            f"priorities AS (FROM {sidecar.priorities})"
+        )
+    return con.sql(f"""
+        WITH {dictionary}, source AS MATERIALIZED (
             SELECT * FROM ({source_sql.sql_query()})
         ), query_words AS (
             SELECT DISTINCT q, unnest(words) AS word FROM source

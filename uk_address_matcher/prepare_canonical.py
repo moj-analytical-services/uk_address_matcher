@@ -32,7 +32,9 @@ from uk_address_matcher.cleaning.steps.hybrid_blocking import (
     _HYBRID_DIRNAME,
     _build_hybrid_index,
     _hybrid_fingerprint,
+    _HybridConfig,
     _HybridSidecar,
+    _profile_hybrid_config,
     _scratch_directory,
 )
 from uk_address_matcher.cleaning.steps.inverted_index import (
@@ -741,8 +743,9 @@ def prepare_canonical_folder(
         output_folder: Folder to write prepared artefacts to.
         con: DuckDB connection.
         preparation_mode: Feature and retrieval profile used to build the folder.
-            Defaults to ``"medium"``, which builds word and character-band
-            MinHash. ``"high"`` also builds the character prefix index.
+            Defaults to ``"medium"``, which builds character-band MinHash and a
+            prefix index capped at 24 postings. ``"high"`` builds word MinHash
+            and the full prefix index.
         cleaning_num_chunks: Number of processing chunks for cleaning and term
             frequency derivation, also used to batch postcode-local keys and road
             parsing. Postcode batches retain whole districts and road fallback
@@ -1147,6 +1150,7 @@ def _prepare_canonical_folder(
             [str(path) for path in canonical_paths],
             output_folder_uri if output_is_remote else output_folder_path,
             include_prefix=profile.hybrid_prefix,
+            config=_profile_hybrid_config(profile),
         )
         artefact_paths.extend(hybrid_paths)
 
@@ -1609,7 +1613,10 @@ def _hybrid_identity(con: duckdb.DuckDBPyConnection, property_type: str) -> dict
 
 
 def _reusable_hybrid_components(
-    con: duckdb.DuckDBPyConnection, block: object, property_type: str
+    con: duckdb.DuckDBPyConnection,
+    block: object,
+    property_type: str,
+    config: _HybridConfig = _HYBRID_CONFIG,
 ) -> set[str]:
     """Return stored components whose semantic policy still matches."""
     if not isinstance(block, dict):
@@ -1622,10 +1629,21 @@ def _reusable_hybrid_components(
     stored = block.get("components")
     if not isinstance(stored, dict):
         return set()
+
+    def covers(name: str, policy: dict[str, object]) -> bool:
+        found = stored.get(name)
+        found = found.get("policy") if isinstance(found, dict) else None
+        if not isinstance(found, dict):
+            return False
+        # Lookups cap a larger stored prefix to reproduce a tighter build exactly.
+        if name == "prefix" and isinstance(found.get("cap"), int):
+            return (
+                found["cap"] >= policy["cap"] and found | {"cap": policy["cap"]} == policy
+            )
+        return found == policy
+
     reusable = {
-        name
-        for name, policy in _HYBRID_CONFIG.components.items()
-        if isinstance(stored.get(name), dict) and stored[name].get("policy") == policy
+        name for name, policy in config.components.items() if covers(name, policy)
     }
     # A new dictionary changes every band key, so bands cannot outlive it.
     if "dictionary" not in reusable:
@@ -1647,6 +1665,7 @@ def _write_hybrid_components(
     folder: str | Path,
     *,
     include_prefix: bool = True,
+    config: _HybridConfig = _HYBRID_CONFIG,
     existing: dict | None = None,
     batch_size: int | None = None,
     shard_size: int | None = None,
@@ -1662,9 +1681,9 @@ def _write_hybrid_components(
     required = _HYBRID_COMPONENTS if include_prefix else _BANDS_COMPONENTS
     reusable = set()
     if existing is not None and not remote:
-        reusable = _reusable_hybrid_components(con, existing, property_type).intersection(
-            required
-        )
+        reusable = _reusable_hybrid_components(
+            con, existing, property_type, config
+        ).intersection(required)
     missing = tuple(name for name in required if name not in reusable)
     directory = (
         f"{_HYBRID_DIRNAME}/{datetime.now(timezone.utc):%Y%m%dT%H%M%S}-{uuid4().hex[:8]}"
@@ -1695,12 +1714,13 @@ def _write_hybrid_components(
                 canonical,
                 built,
                 scratch,
+                config=config,
                 components=missing,
                 dictionary=dictionary,
                 batch_size=batch_size,
                 shard_size=shard_size,
             )
-            policies = _HYBRID_CONFIG.components
+            policies = config.components
             for name, report in build.pop("components").items():
                 components[name] = report | {"policy": policies[name]}
         aliases, properties = canonical.aggregate(
@@ -1819,9 +1839,10 @@ def _add_hybrid_components(
 
 
 def _missing_hybrid(
-    folder: str | Path, detail: str, *, include_prefix: bool
+    folder: str | Path, detail: str, *, include_prefix: bool, config: _HybridConfig
 ) -> ValueError:
-    mode = "high" if include_prefix else "medium"
+    full = include_prefix and config.prefix_cap >= _HYBRID_CONFIG.prefix_cap
+    mode = "high" if full else "medium"
     return ValueError(
         f"Character retrieval needs prepared components in '{folder}', but they are "
         f"{detail}. Re-run prepare_canonical_folder(..., preparation_mode='{mode}', "
@@ -1831,18 +1852,24 @@ def _missing_hybrid(
 
 
 def _load_hybrid_sidecar(
-    folder: str | Path, con: duckdb.DuckDBPyConnection, *, include_prefix: bool = True
+    folder: str | Path,
+    con: duckdb.DuckDBPyConnection,
+    *,
+    include_prefix: bool = True,
+    config: _HybridConfig = _HYBRID_CONFIG,
 ) -> _HybridSidecar:
     """Load and validate the hybrid components recorded in a prepared manifest."""
     try:
         manifest = _read_manifest(folder, con)
     except (OSError, DuckDBError, ValueError) as exc:
         raise _missing_hybrid(
-            folder, "unreadable", include_prefix=include_prefix
+            folder, "unreadable", include_prefix=include_prefix, config=config
         ) from exc
     block = manifest.get("hybrid")
     if not isinstance(block, dict):
-        raise _missing_hybrid(folder, "missing", include_prefix=include_prefix)
+        raise _missing_hybrid(
+            folder, "missing", include_prefix=include_prefix, config=config
+        )
     property_type = block.get("property_type")
     identity = _hybrid_identity(con, str(property_type))
     if any(block.get(key) != value for key, value in identity.items()):
@@ -1850,14 +1877,19 @@ def _load_hybrid_sidecar(
             folder,
             "incompatible with this UKAM or DuckDB version",
             include_prefix=include_prefix,
+            config=config,
         )
     required = _HYBRID_COMPONENTS if include_prefix else _BANDS_COMPONENTS
     stale = sorted(
-        set(required) - _reusable_hybrid_components(con, block, str(property_type))
+        set(required)
+        - _reusable_hybrid_components(con, block, str(property_type), config)
     )
     if stale:
         raise _missing_hybrid(
-            folder, f"missing or stale: {', '.join(stale)}", include_prefix=include_prefix
+            folder,
+            f"missing or stale: {', '.join(stale)}",
+            include_prefix=include_prefix,
+            config=config,
         )
     row_counts = manifest.get("row_counts", {})
     files_meta = manifest.get("files", {})
@@ -1871,6 +1903,7 @@ def _load_hybrid_sidecar(
             folder,
             "built for a different canonical snapshot",
             include_prefix=include_prefix,
+            config=config,
         )
     expected_types = {
         "dictionary": ["UINTEGER", "USMALLINT"],
@@ -1900,8 +1933,8 @@ def _load_hybrid_sidecar(
             relations[component] = con.read_parquet(paths)
     except (OSError, DuckDBError, KeyError, TypeError, ValueError) as exc:
         raise _missing_hybrid(
-            folder, f"invalid ({exc})", include_prefix=include_prefix
+            folder, f"invalid ({exc})", include_prefix=include_prefix, config=config
         ) from exc
     return _HybridSidecar(
-        relations["dictionary"], relations.get("prefix"), relations["bands"]
+        relations["dictionary"], relations.get("prefix"), relations["bands"], config
     )
