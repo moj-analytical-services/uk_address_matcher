@@ -30,6 +30,7 @@ from uk_address_matcher.cleaning.materialisation import (
 from uk_address_matcher.cleaning.pipelines import _clean_data_pre_term_frequencies
 from uk_address_matcher.logging import progress as progress_helpers
 from uk_address_matcher.logging.progress import _ProgressBar
+from uk_address_matcher.memory_profiles import _resolve_memory_profile
 from uk_address_matcher.prepare_canonical import (
     DISTRICT_ENDINGS_FILENAME,
     MAX_CHUNK_COUNT,
@@ -37,7 +38,6 @@ from uk_address_matcher.prepare_canonical import (
     _PreparedCanonical,
     _read_preparation_options,
     _rehydrate_canonical_addresses,
-    _resolve_memory_profile,
     load_prepared_canonical_data,
 )
 
