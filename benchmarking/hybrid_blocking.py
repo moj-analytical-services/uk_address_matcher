@@ -7,6 +7,7 @@ import csv
 import hashlib
 import json
 import logging
+import os
 import platform
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -25,19 +26,19 @@ from benchmarking.insights.run_persistence import (
 )
 from benchmarking.utils.io import get_env_setting, setup_connection
 from uk_address_matcher import ExactMatchStage, PeeledAddressStage, SplinkStage
-from uk_address_matcher.cleaning.chunking_strategies import _derive_word_minhash
-from uk_address_matcher.cleaning.steps.hybrid_blocking import _HYBRID_DIRNAME
+from uk_address_matcher.cleaning.steps.hybrid_blocking import (
+    _HYBRID_DIRNAME,
+    _profile_hybrid_config,
+)
 from uk_address_matcher.cleaning.steps.normalisation import _UK_POSTCODE_REGEX
 from uk_address_matcher.linking_model.matching.stages import splink as splink_stage
 from uk_address_matcher.prepare_canonical import (
-    _MINHASH_FILES,
-    _MINHASH_INDEX_PARQUET_SETTINGS,
     MANIFEST_FILENAME,
     _add_hybrid_components,
     _sha256_file,
-    _write_parquet_artefact,
     load_prepared_canonical_data,
 )
+from uk_address_matcher.run_modes import _run_profile
 from uk_address_matcher.sql_pipeline.helpers import (
     _drop_table_and_registered_aliases,
     _uid,
@@ -48,47 +49,15 @@ if TYPE_CHECKING:
 
     import duckdb
 
-    from uk_address_matcher.linking_model.matching.stages.splink import _RetrievalRoute
-
-_BlockingMode = Literal[
-    "S",
-    "W",
-    "H32",
-    "medium",
-    "high",
-    "B48",
-    "B24",
-    "B24_Plite24",
-    "B24_P24",
-    "B48_Plite24",
-]
-# Stock blocking, plus word MinHash, plus word MinHash and the full hybrid, all
-# at the medium lookup cap. The run-mode arms follow production unmodified.
-# The B arms drop word MinHash and test lookup-time cuts to character retrieval.
-_ARM_ROUTES: dict[str, frozenset[_RetrievalRoute]] = {
-    "S": frozenset(),
-    "W": frozenset({"word"}),
-    "H32": frozenset({"word", "hybrid"}),
-    "B48": frozenset({"hybrid"}),
-    "B24": frozenset({"hybrid"}),
-    "B24_Plite24": frozenset({"hybrid"}),
-    "B24_P24": frozenset({"hybrid"}),
-    "B48_Plite24": frozenset({"hybrid"}),
-}
+_BlockingMode = Literal["S", "medium", "high", "P", "L"]
+# Stock blocking and the run-mode arms follow production unmodified. Lean arms
+# drop the MinHash bands: P keeps the full prefix, L the light prefix.
+_LIGHT = {"prefix_lookup_cap": 24, "prefix_edits": ("window", "delete", "swap")}
 _LEAN_ARMS: dict[str, dict[str, object]] = {
-    "B48": {"prefix": False},
-    "B24": {"prefix": False, "band_lookup_cap": 24},
-    "B24_Plite24": {
-        "band_lookup_cap": 24,
-        "prefix_lookup_cap": 24,
-        "prefix_edits": ("window", "delete", "swap"),
-    },
-    "B24_P24": {"band_lookup_cap": 24, "prefix_lookup_cap": 24},
-    "B48_Plite24": {
-        "prefix_lookup_cap": 24,
-        "prefix_edits": ("window", "delete", "swap"),
-    },
+    "P": {"channels": ("prefix",)},
+    "L": {"channels": ("prefix",), **_LIGHT},
 }
+_ARM_OVERRIDES = {"S": False, **dict.fromkeys(_LEAN_ARMS, True)}
 _RUN_MODE_ARMS = ("medium", "high")
 
 
@@ -98,16 +67,16 @@ def _lean_hybrid(mode: str) -> Iterator[None]:
     if mode not in _LEAN_ARMS:
         yield
         return
-    settings = dict(_LEAN_ARMS[mode])
-    keep_prefix = settings.pop("prefix", True)
+    settings = _LEAN_ARMS[mode]
     original = splink_stage._hybrid_new_blocked_pairs
 
     def lookup(*args: object, **kwargs: object) -> duckdb.DuckDBPyRelation:
         *head, sidecar = args
+        channels = settings["channels"]
         sidecar = replace(
             sidecar,
-            prefix=sidecar.prefix if keep_prefix else None,
             config=replace(sidecar.config, **settings),
+            **{c: None for c in ("prefix", "bands") if c not in channels},
         )
         return original(*head, sidecar, **kwargs)
 
@@ -212,7 +181,7 @@ class _BlockingExperiment:
     con: duckdb.DuckDBPyConnection = field(init=False, repr=False)
     _audit_stage: SplinkStage | None = field(default=None, init=False, repr=False)
     _audit_table: str | None = field(default=None, init=False)
-    _audit_word: duckdb.DuckDBPyRelation | None = field(
+    _audit_stock: duckdb.DuckDBPyRelation | None = field(
         default=None, init=False, repr=False
     )
 
@@ -264,29 +233,29 @@ class _BlockingExperiment:
         totals["true_hits"] += true_hits
 
         if self._audit_table is not None:
-            if phase == "word":
-                self._audit_word = pairs
+            if phase == "stock":
+                self._audit_stock = pairs
             elif phase == "final":
                 if (
                     self._audit_stage is None
                     or self._audit_stage._hybrid_sidecar is None
-                    or self._audit_word is None
+                    or self._audit_stock is None
                     or self.audit_national is None
                 ):
                     raise RuntimeError(
-                        "The truth audit requires both W and H32 pair sets."
+                        "The truth audit requires stock and hybrid pair sets."
                     )
                 audit = _truth_audit(
                     con,
                     source,
                     self.audit_national,
                     canonical,
-                    self._audit_word,
+                    self._audit_stock,
                     pairs,
                     self._audit_stage._hybrid_sidecar,
                 )
                 audit.insert_into(self._audit_table)
-                self._audit_word = None
+                self._audit_stock = None
 
     def attach(
         self,
@@ -296,7 +265,7 @@ class _BlockingExperiment:
     ) -> None:
         self.con = con
         # None follows the run mode, as production matching does.
-        stage._retrieval_routes = _ARM_ROUTES.get(self.mode)
+        stage._hybrid_override = _ARM_OVERRIDES.get(self.mode)
         if self.measure_pairs:
             stage._blocking_observer = self.observe
         if self.audit_national is not None:
@@ -311,6 +280,12 @@ class _BlockingExperiment:
             workspace.callback(_drop_table_and_registered_aliases, con, self._audit_table)
 
     def summarise_audit(self, matches: duckdb.DuckDBPyRelation) -> None:
+        # Private per-record decisions for paired comparisons between arms.
+        if dump := os.environ.get("UKAM_H32_DECISIONS"):
+            matches.project(
+                "unique_id, ukam_label::VARCHAR AS label, "
+                "resolved_canonical_id::VARCHAR AS uprn, match_reason::VARCHAR AS reason"
+            ).write_parquet(dump)
         if self._audit_table is None:
             return
         audit = self.con.sql(f"""
@@ -324,11 +299,11 @@ class _BlockingExperiment:
             GROUP BY reason
         """).fetchall()
         expected = self.metrics.get("cohort", {}).get("eligible", 0) - self.metrics.get(
-            "word", {}
+            "stock", {}
         ).get("true_hits", 0)
         if sum(count for _, count in audit) != expected:
             raise RuntimeError(
-                "The truth audit did not account for every W miss exactly once."
+                "The truth audit did not account for every stock miss exactly once."
             )
         self.metrics["truth_audit"] = dict(audit)
 
@@ -350,7 +325,7 @@ def _link_snapshot(folder: Path, target: Path, *, skip: frozenset[str]) -> dict:
 
 
 def _is_retrieval_artefact(name: str) -> bool:
-    return name in _MINHASH_FILES or name.startswith(f"{_HYBRID_DIRNAME}/")
+    return name.startswith(f"{_HYBRID_DIRNAME}/")
 
 
 def _build_hybrid_snapshot(
@@ -394,43 +369,6 @@ def _build_hybrid_snapshot(
     )
 
 
-def _prepare_word_snapshot(
-    con: duckdb.DuckDBPyConnection, folder: Path, output: Path
-) -> None:
-    """Make a local experiment snapshot with v2, linking unchanged prepared files."""
-    if output.exists():
-        raise FileExistsError(f"Word sidecar preparation needs a fresh output: {output}")
-    folder = folder.resolve()
-    canonical = load_prepared_canonical_data(folder, con).addresses
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(prefix=".ukam-word-", dir=output.parent) as staging:
-        target = Path(staging)
-        manifest = _link_snapshot(folder, target, skip=frozenset(_MINHASH_FILES))
-        with _derive_word_minhash(canonical, con, num_of_chunks=64) as (
-            words,
-            postings,
-            info,
-        ):
-            manifest["minhash"] = info
-            for name, relation in zip(_MINHASH_FILES, (postings, words), strict=True):
-                path = target / name
-                if name == _MINHASH_FILES[0]:
-                    _write_parquet_artefact(
-                        con, relation, path, settings=_MINHASH_INDEX_PARQUET_SETTINGS
-                    )
-                else:
-                    _write_parquet_artefact(con, relation, path)
-                manifest["files"][name] = {
-                    "size_bytes": path.stat().st_size,
-                    "sha256": _sha256_file(path),
-                    "columns": relation.columns,
-                }
-        (target / MANIFEST_FILENAME).write_text(
-            json.dumps(manifest, indent=2), encoding="utf-8"
-        )
-        target.rename(output)
-
-
 def _manifest(folder: Path) -> dict:
     return json.loads((folder / MANIFEST_FILENAME).read_text(encoding="utf-8"))
 
@@ -440,28 +378,28 @@ def _canonical_snapshot(folder: Path) -> str:
     files = {
         name: meta.get("sha256")
         for name, meta in _manifest(folder)["files"].items()
-        if name not in _MINHASH_FILES and not name.startswith(f"{_HYBRID_DIRNAME}/")
+        if not _is_retrieval_artefact(name)
     }
     return hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
 
 
 def _index_bytes(folder: Path, mode: _BlockingMode) -> int:
+    """Stored retrieval bytes an arm reads, before any lookup cap."""
     if mode == "S":
         return 0
     try:
         files = _manifest(folder)["files"]
-        word = sum((folder / name).stat().st_size for name in _MINHASH_FILES)
-        if mode == "W":
-            return word
-        # Stored bytes before any lookup cap; medium and lean arms skip word MinHash.
-        skip = () if _LEAN_ARMS.get(mode, {}).get("prefix", True) else ("prefix-",)
-        hybrid = sum(
+        channels = (
+            _LEAN_ARMS[mode]["channels"]
+            if mode in _LEAN_ARMS
+            else _profile_hybrid_config(_run_profile(mode)).channels
+        )
+        return sum(
             meta["size_bytes"]
             for name, meta in files.items()
             if name.startswith(f"{_HYBRID_DIRNAME}/")
-            and not Path(name).name.startswith(skip)
+            and Path(name).name.startswith(("dictionary", *channels))
         )
-        return hybrid + (0 if mode == "medium" or mode in _LEAN_ARMS else word)
     except (OSError, KeyError) as exc:
         raise ValueError(
             "Required retrieval sidecar files are missing; rebuild them."
@@ -479,7 +417,7 @@ def _report(manifests: list[Path], output: Path) -> None:
         cohort = metrics["cohort"]
         dataset, condition = run["dataset_key"], identity["postcodes"]
         mode = identity["mode"]
-        profile = identity.get("hybrid_policy") if mode not in {"S", "W"} else None
+        profile = identity.get("hybrid_policy") if mode != "S" else None
         group = (dataset, condition, identity["canonical_filter"])
         signature = (
             identity["canonical_snapshot"],
@@ -491,9 +429,8 @@ def _report(manifests: list[Path], output: Path) -> None:
         if cohorts.setdefault(group, signature) != signature:
             raise ValueError(f"Experiment runs differ in cohort or settings: {group}")
         final, stock = metrics["final"], metrics["stock"]
-        word = metrics.get("word")
-        remaining = cohort["eligible"] - word["true_hits"] if word is not None else None
-        recovered = final["true_hits"] - word["true_hits"] if word is not None else None
+        remaining = cohort["eligible"] - stock["true_hits"]
+        recovered = final["true_hits"] - stock["true_hits"]
         summary = run["summary"]
         precision, recall = summary["precision"], summary["recall"]
         f1 = None
@@ -522,11 +459,9 @@ def _report(manifests: list[Path], output: Path) -> None:
                 "pair_growth": final["pairs"] / stock["pairs"] - 1
                 if stock["pairs"]
                 else None,
-                "word_misses": remaining,
-                "additional_hits_over_word": recovered,
-                "word_miss_recovery": recovered / remaining
-                if recovered is not None and remaining
-                else None,
+                "stock_misses": remaining,
+                "additional_hits_over_stock": recovered,
+                "stock_miss_recovery": recovered / remaining if remaining else None,
                 "precision": precision,
                 "recall": recall,
                 "f1": f1,
@@ -611,15 +546,14 @@ def main() -> None:
     build.add_argument("output", type=Path)
     build.add_argument("--batch-size", type=int)
     build.add_argument("--shard-size", type=int)
-    commands.add_parser("build-word").add_argument("output", type=Path)
     run = commands.add_parser("run")
     run.add_argument("--dataset", required=True)
-    run.add_argument("--mode", required=True, choices=[*_ARM_ROUTES, *_RUN_MODE_ARMS])
+    run.add_argument("--mode", required=True, choices=[*_ARM_OVERRIDES, *_RUN_MODE_ARMS])
     run.add_argument("--postcodes", required=True, choices=_POSTCODE_CONDITIONS)
     run.add_argument("--filtered", action="store_true")
     run.add_argument("--baseline")
     run.add_argument("--matching-chunks", type=int, default=12)
-    run.add_argument("--audit-w-misses", action="store_true")
+    run.add_argument("--audit-stock-misses", action="store_true")
     run.add_argument(
         "--timing-only", action="store_true", help="Do not measure pair sets."
     )
@@ -631,8 +565,8 @@ def main() -> None:
         _report(args.manifests, args.output)
         return
     if args.command == "run":
-        if args.audit_w_misses and (args.mode != "H32" or args.timing_only):
-            parser.error("--audit-w-misses requires an instrumented H32 run")
+        if args.audit_stock_misses and (args.mode == "S" or args.timing_only):
+            parser.error("--audit-stock-misses requires an instrumented hybrid run")
     if args.canonical is None:
         args.canonical = Path(get_env_setting("UKAM_OS_CANONICAL_PREPARED"))
 
@@ -657,8 +591,6 @@ def main() -> None:
                 shard_size=args.shard_size,
             )
             print(json.dumps(block, indent=2))
-        elif args.command == "build-word":
-            _prepare_word_snapshot(con, args.canonical, args.output)
         else:
             canonical_filter = CANONICAL_FILTER_SQL if args.filtered else None
             model_path = (
@@ -683,7 +615,7 @@ def main() -> None:
                     "threads": args.threads,
                     "memory": args.memory,
                     "measure_pairs": not args.timing_only,
-                    "audit_w_misses": args.audit_w_misses,
+                    "audit_stock_misses": args.audit_stock_misses,
                     "hybrid_policy": hybrid.get("policy_id"),
                     "hybrid_directory": hybrid.get("directory"),
                     "index_bytes": _index_bytes(args.canonical, args.mode),
@@ -691,7 +623,7 @@ def main() -> None:
                 },
                 measure_pairs=not args.timing_only,
                 audit_national=load_prepared_canonical_data(args.canonical, con).addresses
-                if args.audit_w_misses
+                if args.audit_stock_misses
                 else None,
             )
             splink = SplinkStage(minimum_match_weight=SPLINK_BASELINE_WEIGHT)

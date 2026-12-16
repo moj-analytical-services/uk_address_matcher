@@ -5,7 +5,6 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from uk_address_matcher.cleaning.steps.hybrid_blocking import (
-    _CHANNELS,
     _TEXT,
     _band_keys_sql,
     _h32,
@@ -24,7 +23,7 @@ def _truth_audit(
     source: duckdb.DuckDBPyRelation,
     national: duckdb.DuckDBPyRelation,
     active: duckdb.DuckDBPyRelation,
-    word: duckdb.DuckDBPyRelation,
+    stock: duckdb.DuckDBPyRelation,
     final: duckdb.DuckDBPyRelation,
     sidecar: _HybridSidecar,
 ) -> duckdb.DuckDBPyRelation:
@@ -43,7 +42,7 @@ def _truth_audit(
     weights = sidecar.priorities_sql
     config = sidecar.config
     probes, canonical_keys, retained = [], [], []
-    for channel in _CHANNELS:
+    for channel in ("prefix", "bands"):
         if channel == "prefix":
             prefix = _h32(f"left(t, {config.prefix_length})")
             probes_sql = _prefix_probes_sql("misses", config)
@@ -85,7 +84,7 @@ def _truth_audit(
         eligible AS MATERIALIZED (
             FROM ({active_aliases.sql_query()}) SEMI JOIN queries USING (label)
         ), misses AS MATERIALIZED (
-            FROM queries ANTI JOIN ({true_pairs(word)}) USING (id)
+            FROM queries ANTI JOIN ({true_pairs(stock)}) USING (id)
         ), true_aliases AS MATERIALIZED (
             FROM ({national_aliases.sql_query()}) SEMI JOIN misses USING (label)
         ), probes AS MATERIALIZED ({" UNION ALL ".join(probes)}),
