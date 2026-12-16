@@ -16,10 +16,6 @@ from uk_address_matcher.cleaning.materialisation import (
     _materialise_relation,
     _parquet_preserves_type,
 )
-from uk_address_matcher.cleaning.steps.minhash import (
-    _WORD_MINHASH_CONFIG,
-    _hash_fingerprint,
-)
 from uk_address_matcher.sql_pipeline.helpers import (
     _drop_table_and_registered_aliases,
     _uid,
@@ -33,9 +29,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger("uk_address_matcher")
 _TOKENS = "clean_full_address_tokens"
 _TEXT = f"array_to_string({_TOKENS}, '')"
-_CHANNELS = ("prefix", "bands")
+_Channel = Literal["prefix", "bands"]
+_CHANNELS: tuple[_Channel, ...] = ("prefix", "bands")
 _COMPONENTS = ("dictionary", *_CHANNELS)
-_BANDS_COMPONENTS = ("dictionary", "bands")
 _HYBRID_DIRNAME = "ukam_hybrid"
 _DICTIONARY_FILENAME = "dictionary.parquet"
 _BATCH_ENV = "UKAM_HYBRID_BUILD_BATCH_ALIASES"
@@ -56,7 +52,7 @@ _PREFIX_EDITS: tuple[_PrefixEdit, ...] = (
 class _HybridConfig:
     gram_length: int = 4
     prefix_length: int = 8
-    local_length: int = 32
+    local_length: int = 48
     df_sample_modulus: int = 16
     df_sample_seed: int = 927
     minimum_df: int = 10
@@ -64,15 +60,20 @@ class _HybridConfig:
     unseen_df: int = 10
     exponent: float = 0.4
     seed: int = 726
-    bands: int = 2
+    bands: int = 4
     prefix_cap: int = 96
     band_cap: int = 48
     score_floor: float = 0.82
     max_new_properties: int = 1
     prefix_edits: tuple[_PrefixEdit, ...] = _PREFIX_EDITS
+    channels: tuple[_Channel, ...] = _CHANNELS
     # Lookups can discard postings below the stored cap, as a tighter build would.
     prefix_lookup_cap: int | None = None
     band_lookup_cap: int | None = None
+
+    @property
+    def required(self) -> tuple[str, ...]:
+        return ("dictionary", *self.channels)
 
     @property
     def components(self) -> dict[str, dict[str, object]]:
@@ -149,7 +150,7 @@ def _profile_hybrid_config(profile: _RunProfile) -> _HybridConfig:
 class _HybridSidecar:
     grams: DuckDBPyRelation
     prefix: DuckDBPyRelation | None
-    bands: DuckDBPyRelation
+    bands: DuckDBPyRelation | None
     config: _HybridConfig = _HYBRID_CONFIG
     priorities: str | None = None
 
@@ -194,6 +195,8 @@ def _cache_priorities(
     con: DuckDBPyConnection, sidecar: _HybridSidecar, workspace: ExitStack
 ) -> _HybridSidecar:
     """Score each known gram once per dictionary and connection."""
+    if "bands" not in sidecar.config.channels:
+        return sidecar
     name = f"__ukam_hybrid_priorities_{_uid()}"
     workspace.callback(_drop_table_and_registered_aliases, con, name)
     con.execute(
@@ -212,40 +215,52 @@ def _hybrid_fingerprint(con: DuckDBPyConnection, config: _HybridConfig) -> list[
             hash(1::BIGINT, {sample}), hash('1'::VARCHAR, {sample})
         FROM (SELECT {gram} AS g)
     """).fetchall()[0]
-    return [*(str(value) for value in values), _hash_fingerprint(con)]
+    # DuckDB's hash implementation may change across versions.
+    legacy = con.sql("SELECT hash(20261201, 0, 0, 'UKAM_MINHASH')").fetchall()[0][0]
+    return [*(str(value) for value in values), str(legacy)]
 
 
 def _band_keys_sql(
     source: str, priorities: str, *, query: bool, config: _HybridConfig = _HYBRID_CONFIG
 ) -> str:
-    # The index side needs only each race winner; scalar arg_min halves build cost.
-    ranks = ", 2" if query else ""
-    race_count = 2 * config.bands
+    races = range(2 * config.bands)
     priced = ", ".join(
         f"coalesce(p.p{i}, {_priority(i, f'{config.unseen_df}::INTEGER', config)}) "
         f"AS p{i}"
-        for i in range(race_count)
+        for i in races
     )
-    races = ", ".join(f"arg_min(g, p{i}{ranks}) AS r{i}" for i in range(race_count))
+    winners = ", ".join(f"min(p{i}) AS m{i}, arg_min(g, p{i}) AS w{i}" for i in races)
+    # Queries also probe each race's runner-up. A second scalar pass is cheaper than
+    # arg_min(g, p, 2); a repeated winning gram is its own runner-up, as with arg_min.
+    runners = ", ".join(
+        f"any_value(w{i}) AS w{i}, CASE WHEN count(*) FILTER (WHERE p{i} = m{i}) > 1 "
+        f"THEN any_value(w{i}) ELSE arg_min(g, p{i}) FILTER (WHERE p{i} > m{i}) "
+        f"END AS s{i}"
+        for i in races
+    )
+    pairs = (("w", "w"), ("s", "w"), ("w", "s")) if query else (("w", "w"),)
     probes = ", ".join(
-        f"({band}, r{2 * band}[{a}], r{2 * band + 1}[{b}])"
-        if query
-        else f"({band}, r{2 * band}, r{2 * band + 1})"
+        f"{{'band': {band}, 'l': {a}{2 * band}, 'r': {b}{2 * band + 1}}}"
         for band in range(config.bands)
-        for a, b in (((1, 1), (2, 1), (1, 2)) if query else ((1, 1),))
+        for a, b in pairs
+    )
+    signatures = (
+        f"SELECT id, {runners} FROM priced JOIN winners USING (id) GROUP BY id"
+        if query
+        else "FROM winners"
     )
     return f"""
-        WITH features AS (
-            SELECT id, {_grams(f"left(t, {config.local_length})", config)} AS g
-            FROM {source}
-        ), priced AS (
-            SELECT id, g, {priced} FROM features LEFT JOIN {priorities} p USING (g)
-        ), signatures AS (
-            SELECT id, {races} FROM priced GROUP BY id
-        )
-        SELECT DISTINCT id, {_h32("band, left_g, right_g")} AS k
-        FROM signatures, LATERAL (VALUES {probes}) AS p(band, left_g, right_g)
-        WHERE left_g IS NOT NULL AND right_g IS NOT NULL
+        WITH priced AS MATERIALIZED (
+            SELECT id, g, {priced}
+            FROM (
+                SELECT id, {_grams(f"left(t, {config.local_length})", config)} AS g
+                FROM {source}
+            ) LEFT JOIN {priorities} p USING (g)
+        ), winners AS (SELECT id, {winners} FROM priced GROUP BY id),
+        signatures AS ({signatures}),
+        probes AS (SELECT id, unnest([{probes}]) AS p FROM signatures)
+        SELECT DISTINCT id, {_h32("p.band, p.l, p.r")} AS k FROM probes
+        WHERE p.l IS NOT NULL AND p.r IS NOT NULL
     """
 
 
@@ -357,12 +372,12 @@ def _build_hybrid_index(
 ) -> dict[str, object]:
     """Build the requested hybrid components into ``output``.
 
-    Bands reuse ``dictionary`` when the dictionary component is not rebuilt.
+    Bands reuse ``dictionary`` when it is not rebuilt.
     """
     if unknown := set(components) - set(_COMPONENTS):
         raise ValueError(f"Unknown hybrid components: {sorted(unknown)}")
     if "bands" in components and "dictionary" not in components and dictionary is None:
-        raise ValueError("Hybrid bands need a dictionary to reuse or rebuild.")
+        raise ValueError("Hybrid bands need a dictionary.")
     source = canonical.project(f"ukam_address_id AS aid, unique_id AS u, {_TEXT} AS t")
     aid_type, id_type, _ = source.types
     if not _parquet_preserves_type(id_type) or aid_type.id not in {
@@ -461,7 +476,7 @@ def _build_hybrid_index(
                 priorities = _cache_priorities(
                     con,
                     _HybridSidecar(
-                        con.read_parquet(str(dictionary)), source, source, config
+                        con.read_parquet(str(dictionary)), None, source, config=config
                     ),
                     workspace,
                 ).priorities
@@ -510,7 +525,10 @@ def _build_postings(
     shards: int,
     started: float,
 ) -> dict[str, dict[str, object]]:
-    caps = {"prefix": config.prefix_cap, "bands": config.band_cap}
+    caps = {
+        "prefix": config.prefix_cap,
+        "bands": config.band_cap,
+    }
     # Keeping cap + 1 distinct IDs per batch preserves the global oversize test.
     cap_probe = "CASE channel " + " ".join(
         f"WHEN '{channel}' THEN {caps[channel] + 1}" for channel in channels
@@ -606,7 +624,7 @@ def _build_postings(
                 con,
                 f"""
                 SELECT ids, list(k ORDER BY k) AS ks FROM ({postings})
-                GROUP BY ids ORDER BY ks[1]
+                GROUP BY ids ORDER BY ids[1], ks[1]
                 """,
                 output / filename,
                 options="PARQUET_VERSION V1, COMPRESSION_LEVEL 3",
@@ -648,7 +666,6 @@ def _derive_hybrid(
     con: DuckDBPyConnection,
     canonical: DuckDBPyRelation,
     *,
-    include_prefix: bool,
     config: _HybridConfig = _HYBRID_CONFIG,
 ) -> Iterator[_HybridSidecar]:
     """Build a temporary hybrid index for in-memory canonical input."""
@@ -662,14 +679,16 @@ def _derive_hybrid(
             output,
             scratch,
             config=config,
-            components=_COMPONENTS if include_prefix else _BANDS_COMPONENTS,
+            components=config.required,
         )
+        postings = {
+            channel: con.read_parquet(str(output / f"{channel}-*.parquet"))
+            for channel in config.channels
+        }
         sidecar = _HybridSidecar(
             con.read_parquet(str(output / _DICTIONARY_FILENAME)),
-            con.read_parquet(str(output / "prefix-*.parquet"))
-            if include_prefix
-            else None,
-            con.read_parquet(str(output / "bands-*.parquet")),
+            postings.get("prefix"),
+            postings.get("bands"),
             config,
         )
         yield _cache_priorities(con, sidecar, workspace)
@@ -748,13 +767,12 @@ def _hybrid_new_blocked_pairs(
                 f"(FROM {queries} WHERE rn > {start} "
                 f"AND rn <= {start + _PROBE_BATCH_ROWS})"
             )
-            sql = (
-                _prefix_probes_sql(batch, config)
-                if channel == "prefix"
-                else _band_keys_sql(
+            if channel == "prefix":
+                sql = _prefix_probes_sql(batch, config)
+            else:
+                sql = _band_keys_sql(
                     batch, sidecar.priorities_sql, query=True, config=config
                 )
-            )
             con.execute(f"INSERT INTO {probes} {sql}").fetchall()
         con.execute(f"""
             INSERT INTO {hits}
@@ -784,7 +802,7 @@ def _hybrid_new_blocked_pairs(
         """,
     )
     return con.sql(f"""
-        SELECT '{_WORD_MINHASH_CONFIG.splink_match_key}'::VARCHAR AS match_key,
+        SELECT '99'::VARCHAR AS match_key,
             'c_-__-' || aid::VARCHAR AS join_key_l, 'm_-__-' || q::VARCHAR AS join_key_r
         FROM ({_shortlist_sql(novel, queries, aliases, config)}) JOIN {aliases} USING (u)
     """)

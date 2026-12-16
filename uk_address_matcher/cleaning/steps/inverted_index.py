@@ -270,17 +270,15 @@ MESSY_INVERTED_INDEX_LOOKUP_STRATEGIES = [
 ]
 
 
-def _physical_indexes(
-    profile: _RunProfile, *, lookup: bool = False
-) -> list[PhysicalIndexStrategy]:
-    cap = profile.posting_cap if lookup else profile.index_posting_cap
+def _physical_indexes(profile: _RunProfile) -> list[PhysicalIndexStrategy]:
     return [
-        replace(index, maximum_posting_size=cap) for index in DEFAULT_INDEXING_STRATEGIES
+        replace(index, maximum_posting_size=profile.posting_cap)
+        for index in DEFAULT_INDEXING_STRATEGIES
     ]
 
 
 def _messy_lookup_strategies(profile: _RunProfile) -> list[InvertedIndexLookupStrategy]:
-    indexes = {index.name: index for index in _physical_indexes(profile, lookup=True)}
+    indexes = {index.name: index for index in _physical_indexes(profile)}
     if profile.postcode_features:
         indexes[TRIGRAM_SINGLETON_DISTRICT_INDEX.name] = TRIGRAM_SINGLETON_DISTRICT_INDEX
     return [

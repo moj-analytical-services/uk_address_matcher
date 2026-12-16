@@ -14,15 +14,9 @@ class _RunProfile:
     adjacent_distinguishing: bool
     skipped_ngrams: bool
     posting_cap: int
-    minhash_bands: int
-    minhash_candidates: int
-    minhash_matching: bool = True
     hybrid_retrieval: bool = True
-    hybrid_prefix: bool = False
     hybrid_prefix_cap: int = 96
     hybrid_prefix_letter_edits: bool = True
-    # Prepared indexes keep the largest lookup cap; lookups apply the mode's cap.
-    index_posting_cap: int = 30
     feature_profile_version: int = 2
 
     @property
@@ -42,8 +36,6 @@ _DEFAULTS = _RunProfile(
     adjacent_distinguishing=True,
     skipped_ngrams=True,
     posting_cap=20,
-    minhash_bands=4,
-    minhash_candidates=2,
 )
 
 _PROFILES = {
@@ -53,24 +45,14 @@ _PROFILES = {
         postcode_features=False,
         adjacent_distinguishing=False,
         skipped_ngrams=False,
-        minhash_bands=0,
-        minhash_candidates=0,
-        minhash_matching=False,
         hybrid_retrieval=False,
-        index_posting_cap=_DEFAULTS.posting_cap,
     ),
-    # Character bands plus a lean prefix almost match word MinHash's recall at a
-    # fraction of its chunked runtime and memory, so medium skips word MinHash.
     _DEFAULTS.mode: replace(
         _DEFAULTS,
-        minhash_bands=0,
-        minhash_candidates=0,
-        minhash_matching=False,
-        hybrid_prefix=True,
         hybrid_prefix_cap=24,
         hybrid_prefix_letter_edits=False,
     ),
-    "high": replace(_DEFAULTS, mode="high", posting_cap=30, hybrid_prefix=True),
+    "high": replace(_DEFAULTS, mode="high"),
 }
 
 

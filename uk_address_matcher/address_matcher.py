@@ -6,7 +6,6 @@ import time
 from collections.abc import Callable
 from contextlib import ExitStack
 from copy import copy
-from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -16,7 +15,6 @@ from uk_address_matcher.cleaning.chunking_strategies import (
     DISTINGUISHING_FEATURE_COLUMNS,
     _add_canonical_road_blocking_keys,
     _derive_postcode_features,
-    _derive_word_minhash,
     _materialise_relation,
     derive_inverted_index,
     derive_term_frequencies_table,
@@ -30,12 +28,6 @@ from uk_address_matcher.cleaning.steps.hybrid_blocking import (
     _profile_hybrid_config,
 )
 from uk_address_matcher.cleaning.steps.inverted_index import _physical_indexes
-from uk_address_matcher.cleaning.steps.minhash import (
-    _WORD_MINHASH_CONFIG,
-    _cache_word_priorities,
-    _minhash_config,
-    _WordMinHash,
-)
 from uk_address_matcher.cleaning.steps.roadlike_places import add_road_blocking_features
 from uk_address_matcher.helpers.canonical_inputs import (
     _normalise_address_dict,
@@ -64,7 +56,6 @@ from uk_address_matcher.logging.progress import (
 from uk_address_matcher.post_linkage.match_result import MatchResult
 from uk_address_matcher.prepare_canonical import (
     _load_hybrid_sidecar,
-    _load_word_minhash_sidecar,
     _read_preparation_options,
     load_prepared_canonical_data,
 )
@@ -139,9 +130,10 @@ class AddressMatcher:
             progress output.
         debug_options: Optional `DebugOptions` to control debug output and logging.
         run_mode: Select ``"low"``, ``"medium"`` (default), or ``"high"``.
-            Medium uses character-band MinHash plus a capped prefix index
-            probed with window, deletion and swap edits. High adds word
-            MinHash and the full prefix index with letter edits.
+            Medium and high add fuzzy prefix and weighted character MinHash
+            retrieval. Medium caps prefix postings at 24 and probes window,
+            deletion and swap edits; high caps them at 96 and adds letter
+            replacements and insertions.
             Prepared data can be used at its own mode or a cheaper mode.
 
     Examples:
@@ -304,7 +296,7 @@ class AddressMatcher:
             return None
         return self.con.table(self._inverted_index_table_name)
 
-    def _resolve_canonical_data(self, minhash_workspace: ExitStack | None = None) -> None:
+    def _resolve_canonical_data(self, workspace: ExitStack | None = None) -> None:
         """Loads or cleans canonical data depending on the input type."""
 
         self._canonical_count = None
@@ -314,16 +306,11 @@ class AddressMatcher:
         profile = self._profile
         splink_stages = [stage for stage in self.stages if isinstance(stage, SplinkStage)]
         for stage in splink_stages:
-            stage._word_minhash = None
             stage._hybrid_sidecar = None
-            routes = stage._retrieval_routes
-            if routes is not None:
-                if not routes <= {"word", "hybrid"}:
-                    raise ValueError(f"Unknown retrieval routes: {sorted(routes)!r}")
-                if routes and not stage._include_outside_postcode_block:
-                    raise ValueError(
-                        "MinHash retrieval requires outside-postcode blocking."
-                    )
+            if stage._hybrid_override and not stage._include_outside_postcode_block:
+                raise ValueError(
+                    "Character retrieval requires outside-postcode blocking."
+                )
 
         if isinstance(self._raw_canonical, (str, Path)):
             _validate_preparation_mode(
@@ -432,92 +419,42 @@ class AddressMatcher:
             )
             self._register_inverted_index(inverted_index)
 
-        self._attach_retrieval(splink_stages, minhash_workspace)
+        self._attach_retrieval(splink_stages, workspace)
 
     def _attach_retrieval(
-        self, splink_stages: list[SplinkStage], minhash_workspace: ExitStack | None
+        self, splink_stages: list[SplinkStage], workspace: ExitStack | None
     ) -> None:
-        """Attach word MinHash and hybrid retrieval to eligible Splink stages."""
+        """Attach character retrieval to eligible Splink stages."""
         profile = self._profile
         for stage in splink_stages:
             stage._local_keys_enabled = profile.postcode_features
-
-        def wants(stage: SplinkStage, route: str, default: bool) -> bool:
-            if not stage._include_outside_postcode_block:
-                return False
-            routes = stage._retrieval_routes
-            return default if routes is None else route in routes
-
-        word_default = bool(profile.minhash_bands) and profile.minhash_matching
-        word_stages = [
-            stage for stage in splink_stages if wants(stage, "word", word_default)
-        ]
-        hybrid_stages = [
+        stages = [
             stage
             for stage in splink_stages
-            if wants(stage, "hybrid", profile.hybrid_retrieval)
+            if stage._include_outside_postcode_block
+            and (
+                profile.hybrid_retrieval
+                if stage._hybrid_override is None
+                else stage._hybrid_override
+            )
         ]
-        if not word_stages and not hybrid_stages:
+        if not stages:
             return
         # The private benchmark override explicitly requests the full hybrid.
-        override = any(stage._retrieval_routes is not None for stage in hybrid_stages)
-        include_prefix = profile.hybrid_prefix or override
-        hybrid_config = _HYBRID_CONFIG if override else _profile_hybrid_config(profile)
-        config = (
-            _minhash_config(profile) if profile.minhash_bands else _WORD_MINHASH_CONFIG
-        )
-        word = hybrid = None
+        override = any(stage._hybrid_override for stage in stages)
+        config = _HYBRID_CONFIG if override else _profile_hybrid_config(profile)
         if isinstance(self._raw_canonical, (str, Path)):
-            if word_stages:
-                word = _load_word_minhash_sidecar(
-                    self._raw_canonical, self.con, config=config
-                )
-            if hybrid_stages:
-                hybrid = _load_hybrid_sidecar(
-                    self._raw_canonical,
-                    self.con,
-                    include_prefix=include_prefix,
-                    config=hybrid_config,
-                )
-                if minhash_workspace is not None:
-                    hybrid = _cache_priorities(self.con, hybrid, minhash_workspace)
-        elif minhash_workspace is not None:
-            if word_stages:
-                words, postings, manifest = minhash_workspace.enter_context(
-                    _derive_word_minhash(
-                        self._canonical_clean,
-                        self.con,
-                        num_of_chunks=self.cleaning_num_chunks,
-                        config=config,
-                    )
-                )
-                bits = manifest["word_id_bits"]
-                assert isinstance(bits, int)
-                word = _WordMinHash(words, postings, bits, config)
-            if hybrid_stages:
-                hybrid = minhash_workspace.enter_context(
-                    _derive_hybrid(
-                        self.con,
-                        self._canonical_clean,
-                        include_prefix=include_prefix,
-                        config=hybrid_config,
-                    )
-                )
+            hybrid = _load_hybrid_sidecar(self._raw_canonical, self.con, config=config)
+            if workspace is not None:
+                hybrid = _cache_priorities(self.con, hybrid, workspace)
+        elif workspace is not None:
+            hybrid = workspace.enter_context(
+                _derive_hybrid(self.con, self._canonical_clean, config=config)
+            )
         else:
             return
-        if word is not None and minhash_workspace is not None:
-            word = _cache_word_priorities(self.con, word, minhash_workspace)
-        for stage in word_stages:
-            stage._word_minhash = word
-        for stage in hybrid_stages:
-            stage._hybrid_sidecar = (
-                replace(hybrid, prefix=None)
-                if hybrid is not None
-                and hybrid.prefix is not None
-                and not profile.hybrid_prefix
-                and stage._retrieval_routes is None
-                else hybrid
-            )
+        for stage in stages:
+            stage._hybrid_sidecar = hybrid
 
     def _resolve_messy_data(self, *, show_progress: ShowProgress | None = None) -> None:
         """Cleans messy data, reusing the canonical term frequencies and index."""
@@ -786,8 +723,8 @@ class AddressMatcher:
         completed = False
         output_directory = None
         try:
-            with ExitStack() as minhash_workspace:
-                self._resolve_canonical_data(minhash_workspace)
+            with ExitStack() as retrieval_workspace:
+                self._resolve_canonical_data(retrieval_workspace)
                 if self.matching_num_chunks > 1:
                     result, stage_diagnostics, output_directory = self._match_chunks(
                         started_at, chunks
@@ -811,7 +748,6 @@ class AddressMatcher:
         finally:
             for stage in self.stages:
                 if isinstance(stage, SplinkStage):
-                    stage._word_minhash = None
                     stage._hybrid_sidecar = None
             if not completed:
                 for stage in self.stages:

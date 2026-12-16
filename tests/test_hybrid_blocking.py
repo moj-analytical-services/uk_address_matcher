@@ -79,24 +79,25 @@ def test_band_keys_match_release_oracle_at_edge_lengths(con):
         CREATE TEMP TABLE docs AS SELECT id, t FROM (VALUES
             (1, ''), (2, 'ABC'), (3, 'ABCD'), (4, 'AAAAAAA'), (5, '12345678'),
             (6, '012345678'), (7, 'ABCDABCDAAAA1234'), (8, NULL),
-            (9, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ123456'),
-            (10, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ123456DIFFERENT')) v(id,t);
+            (9, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890ABCDEFGHIJKL'),
+            (10, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890ABCDEFGHIJKLDIFFERENT')
+        ) v(id,t);
         CREATE TEMP TABLE dictionary AS
             SELECT (hash('ABCD') & 4294967295)::UINTEGER AS g, 20000::USMALLINT AS v
             UNION ALL SELECT (hash('AAAA') & 4294967295)::UINTEGER, 16::USMALLINT
     """)
-    # Independent oracle: every race over the first 32 characters, unseen grams DF 10.
+    # Independent oracle: every race over the first 48 characters, unseen grams DF 10.
     expected = con.sql("""
         WITH features AS (
             SELECT id, (hash(substr(t, j, 4)) & 4294967295)::UINTEGER AS g
-            FROM docs, range(1, least(length(t), 32) - 2) s(j)
+            FROM docs, range(1, least(length(t), 48) - 2) s(j)
             WHERE t IS NOT NULL
         ), races AS (
             SELECT id, i, arg_min(g,
                 -ln(greatest(1e-15, hash(g, i, 726) / 18446744073709551616.0)) *
                 pow(coalesce(v::INTEGER, 10), 0.4), 2) AS r
             FROM features LEFT JOIN dictionary USING (g),
-                (SELECT unnest(range(4))::INTEGER i)
+                (SELECT unnest(range(8))::INTEGER i)
             GROUP BY id, i
         ), pairs AS (
             SELECT a.id, (a.i // 2)::INTEGER AS band, a.r[x] AS l, b.r[y] AS r
@@ -202,10 +203,11 @@ def test_build_samples_df_caps_postings_and_is_partition_invariant(con, tmp_path
             SELECT unnest(ks) AS k, ids FROM ({first.bands.sql_query()})
         ) USING (k) ORDER BY id
     """).fetchall()
-        == [(48, list(range(1, 49)))] * 2 + [(49, None)] * 2
+        == [(48, list(range(1, 49)))] * _HYBRID_CONFIG.bands
+        + [(49, None)] * _HYBRID_CONFIG.bands
     )
-    assert report["components"]["prefix"]["oversized_keys"] == 1
-    assert report["components"]["bands"]["oversized_keys"] >= 1
+    for channel in ("prefix", "bands"):
+        assert report["components"][channel]["oversized_keys"] >= 1
 
 
 def test_shortlist_cutoff_preserves_numeric_adjustments(con):
@@ -302,7 +304,7 @@ def test_lookup_shortlist_and_audit(con, tmp_path):
         ("99", "c_-__-14", "m_-__-3"),
         ("99", "c_-__-13", "m_-__-4"),
     ]
-    # Lookup caps discard whole postings lists, so zero caps silence both channels.
+    # Lookup caps discard whole postings lists, so zero caps silence their channels.
     capped = replace(sidecar.config, prefix_lookup_cap=0, band_lookup_cap=0)
     assert pairs(canonical, replace(sidecar, config=capped)) == []
     assert not con.sql(
@@ -379,7 +381,7 @@ def test_mode_specific_hybrid_recovers_a_pair_through_splink(
     )
     block = _manifest(folder)["hybrid"]
     assert block["policy_id"] == "ukam_hybrid_v1"
-    assert set(block["components"]) == {"dictionary", "bands", "prefix"}
+    assert set(block["components"]) == {"dictionary", "prefix", "bands"}
     prefix_cap = block["components"]["prefix"]["policy"]["cap"]
     assert prefix_cap == (96 if preparation_mode == "high" else 24)
     assert all(
@@ -396,7 +398,7 @@ def test_mode_specific_hybrid_recovers_a_pair_through_splink(
     monkeypatch.setattr(hybrid_blocking, "_prefix_probes_sql", record_prefix_probes)
     runs = [("medium", "medium"), ("high", "high")]
     if preparation_mode == "high":
-        runs.append(("medium", "H32"))
+        runs.append(("medium", "P"))
     for run_mode, arm in runs:
         prefix_calls.clear()
         stage = SplinkStage(retain_intermediate_calculation_columns=True)
@@ -414,12 +416,11 @@ def test_mode_specific_hybrid_recovers_a_pair_through_splink(
             assert con.table(stage.predictions_table).filter(
                 "unique_id_l = 'A' AND unique_id_r = 'Q' AND match_key = '99'"
             ).count("*").fetchall() == [(1,)]
-        lean = run_mode == "medium" and arm != "H32"
+        lean = arm == "medium"
         assert set(prefix_calls) == {_PREFIX_EDITS[:3] if lean else _PREFIX_EDITS}
-        assert stage._hybrid_sidecar is stage._word_minhash is None
+        assert stage._hybrid_sidecar is None
     if preparation_mode == "high":
-        assert _index_bytes(folder, "high") > _index_bytes(folder, "medium")
-        assert _index_bytes(folder, "high") == _index_bytes(folder, "H32")
+        assert _index_bytes(folder, "high") > _index_bytes(folder, "P")
 
 
 def test_low_and_restricted_paths_skip_hybrid(con, prepared, tmp_path, monkeypatch):
@@ -429,14 +430,14 @@ def test_low_and_restricted_paths_skip_hybrid(con, prepared, tmp_path, monkeypat
     )
     assert _manifest(low)["hybrid"] is None
     assert not (low / "ukam_hybrid").exists()
-    for folder, run_mode, routes in (
+    for folder, run_mode, override in (
         (low, "low", None),
         (prepared, "low", None),
-        (prepared, "medium", frozenset()),
+        (prepared, "medium", False),
     ):
         seen = []
         stage = SplinkStage()
-        stage._retrieval_routes = routes
+        stage._hybrid_override = override
         stage._blocking_observer = lambda phase, *args: seen.append(phase)
         with _run(con, folder, stage, run_mode=run_mode):
             assert seen == ["stock", "final"]
@@ -450,7 +451,7 @@ def test_low_and_restricted_paths_skip_hybrid(con, prepared, tmp_path, monkeypat
     stage._blocking_observer = lambda phase, *args: seen.append(phase)
     with _run(con, prepared, stage):
         assert seen == ["stock", "final"]
-    stage._retrieval_routes = frozenset({"word", "hybrid"})
+    stage._hybrid_override = True
     with pytest.raises(ValueError, match="outside-postcode"):
         _run(con, prepared, stage)
 
@@ -674,7 +675,7 @@ def test_h32_report_checks_cohort_and_computes_recovery(tmp_path):
         "summary": {"precision": 0.9, "recall": 0.8},
         "timings": {"match_pipeline": 2.0},
         "experiment_identity": {
-            "mode": "H32",
+            "mode": "P",
             "postcodes": "removed",
             "canonical_filter": None,
             "canonical_snapshot": {"snapshot": "identity"},
@@ -684,7 +685,6 @@ def test_h32_report_checks_cohort_and_computes_recovery(tmp_path):
         "experiment_metrics": {
             "cohort": {"eligible": 20, "fingerprint": 2},
             "stock": {"pairs": 100, "true_hits": 10},
-            "word": {"pairs": 102, "true_hits": 12},
             "final": {"pairs": 108, "true_hits": 16, "properties": 51},
         },
     }
@@ -693,7 +693,7 @@ def test_h32_report_checks_cohort_and_computes_recovery(tmp_path):
     _report([valid], tmp_path)
     with (tmp_path / "h32-comparison.csv").open(newline="", encoding="utf-8") as file:
         (row,) = list(csv.DictReader(file))
-    assert float(row["word_miss_recovery"]) == 0.5
+    assert float(row["stock_miss_recovery"]) == 0.6
     assert float(row["candidate_recall"]) == 0.8
     assert float(row["pair_growth"]) == pytest.approx(0.08)
     assert float(row["f1"]) == pytest.approx(0.847059)

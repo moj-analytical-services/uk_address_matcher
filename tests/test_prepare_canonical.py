@@ -1,11 +1,8 @@
-import hashlib
 import io
 import json
 import logging
 import shutil
 import tempfile
-from contextlib import ExitStack, nullcontext
-from itertools import product
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -97,16 +94,7 @@ def _fake_relation(*, columns: list[str], row_count: int) -> MagicMock:
 
 
 @pytest.fixture
-def mock_remote_minhash(monkeypatch):
-    words = _fake_relation(columns=["word_id", "word", "df", "uprn_df"], row_count=4)
-    postings = _fake_relation(columns=["key", "band_mask", "unique_ids"], row_count=5)
-    monkeypatch.setattr(
-        chunking_strategies,
-        "_derive_word_minhash",
-        lambda *args, **kwargs: nullcontext(
-            (words, postings, {"representation": "R07+R15"})
-        ),
-    )
+def mock_remote_hybrid(monkeypatch):
     hybrid = MagicMock(return_value=({"policy_id": "ukam_hybrid_v1"}, []))
     monkeypatch.setattr(
         "uk_address_matcher.prepare_canonical._write_hybrid_components", hybrid
@@ -182,25 +170,6 @@ def test_prepare_creates_expected_files(prepared_folder, con):
     assert (prepared_folder / "ukam_inverted_index.parquet").exists()
     assert (prepared_folder / "roadlike_places.parquet").exists()
     assert (prepared_folder / "ukam_manifest.json").exists()
-    manifest = json.loads((prepared_folder / "ukam_manifest.json").read_text())
-    assert manifest["minhash"]["representation"] == "R07+R15"
-    assert manifest["minhash"]["format_version"] == 2
-    assert manifest["minhash"]["weighting"] == "inverse_sqrt_uprn_df"
-    assert manifest["minhash"]["max_new_uprns_per_query"] == 2
-    assert manifest["minhash"]["hash_fingerprint"]
-    assert manifest["minhash"]["canonical_aliases"] == len(CANONICAL_RECORDS)
-    for kind, field in (("index", "index_file"), ("words", "dictionary_file")):
-        filename = manifest["minhash"][field]
-        path = prepared_folder / filename
-        meta = manifest["files"][filename]
-        relation = con.read_parquet(str(path))
-        assert meta["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
-        assert meta["size_bytes"] == path.stat().st_size
-        assert meta["columns"] == relation.columns
-        assert (
-            manifest["row_counts"][f"minhash_{kind}"]
-            == relation.count("*").fetchall()[0][0]
-        )
     assert not list(prepared_folder.rglob("manifest.json"))
     stored_columns = con.read_parquet(
         str(prepared_folder / "ukam_canonical_addresses.parquet")
@@ -224,54 +193,6 @@ def test_prepare_creates_expected_files(prepared_folder, con):
         "floor_keys",
         "floor_scope_uncertain",
     }.issubset(prepared.addresses.columns)
-
-
-def test_word_minhash_caps_distinct_ids_across_cleaning_chunks(con):
-    source = con.sql("""
-        SELECT id::INTEGER AS ukam_address_id, unique_id,
-            words AS clean_full_address_tokens
-        FROM range(1, 20001) r(id)
-        LEFT JOIN (VALUES
-            (1, 'A', ['OAK', 'OAK']), (2, 'A', ['OAK']), (3, 'B', ['OAK']),
-            (10001, 'C', ['OAK']), (10002, 'D', ['OAK']), (10003, 'E', ['OAK']),
-            (4, 'A', ['WIDE']), (5, 'B', ['WIDE']), (6, 'C', ['WIDE']),
-            (10004, 'D', ['WIDE']), (10005, 'E', ['WIDE']), (10006, 'F', ['WIDE']),
-            (7, 'G', ['SINGLE', 'FALLBACK']), (10007, 'H', ['FALLBACK']),
-            (8, 'START1', ['ZEBRA', 'ALPHA']), (9, 'END', ['ALPHA', 'ZEBRA']),
-            (10, NULL, ['UNPOSTED', 'UNPOSTED', '', NULL]),
-            (10008, 'START2', ['ZEBRA', 'ALPHA'])
-        ) v(id, unique_id, words) USING (id)
-    """)
-
-    def build(chunks):
-        with chunking_strategies._derive_word_minhash(
-            source, con, num_of_chunks=chunks
-        ) as (words, index, info):
-            return words.order("word_id").fetchall(), index.fetchall(), info
-
-    words, index, info = build(2)
-    single_words, single_index, _ = build(1)
-    assert words == single_words
-    assert sorted(index) == sorted(single_index)
-    ids = {word: word_id for word_id, word, _, _ in words}
-    assert {word: df for _, word, df, _ in words} == {
-        "ALPHA": 3,
-        "OAK": 6,
-        "WIDE": 6,
-        "FALLBACK": 2,
-        "SINGLE": 1,
-        "UNPOSTED": 1,
-        "ZEBRA": 3,
-    }
-    assert {word: udf for _, word, _, udf in words}["OAK"] == 5
-    assert {word: udf for _, word, _, udf in words}["UNPOSTED"] == 0
-    oak_pair = (ids["OAK"] << info["word_id_bits"]) | ids["OAK"]
-    wide_pair = (ids["WIDE"] << info["word_id_bits"]) | ids["WIDE"]
-    assert (oak_pair, 15, ["A", "B", "C", "D", "E"]) in index
-    assert not any(key in (ids["WIDE"], wide_pair) for key, _, _ in index)
-    assert (ids["FALLBACK"], 16, ["G", "H"]) in index
-    assert (ids["ZEBRA"], 16, ["START1", "START2"]) in index
-    assert (ids["ALPHA"], 16, ["END"]) in index
 
 
 @pytest.mark.parametrize(
@@ -707,8 +628,8 @@ def test_prepared_district_singletons_use_district_scoped_lookup(con, tmp_path):
         {key: index[key] for key in ("name", "maximum_posting_size")}
         for index in portfolio["physical_indexes"]
     ] == [
-        {"name": "bigram", "maximum_posting_size": 30},
-        {"name": "trigram", "maximum_posting_size": 30},
+        {"name": "bigram", "maximum_posting_size": 20},
+        {"name": "trigram", "maximum_posting_size": 20},
         {"name": "unique_postcode_district_trigram", "maximum_posting_size": 1},
     ]
     messy = con.sql("""
@@ -1574,7 +1495,7 @@ def test_prepare_overwrite_true_succeeds(con, canonical_data):
 
 @pytest.mark.parametrize("add_debug_features", [False, True])
 def test_prepare_remote_csv_input_writes_remote_output(
-    monkeypatch, add_debug_features, mock_remote_minhash
+    monkeypatch, add_debug_features, mock_remote_hybrid
 ):
     from uk_address_matcher.cleaning import chunking_strategies
 
@@ -1674,9 +1595,7 @@ def test_prepare_remote_csv_input_writes_remote_output(
         sql for sql in parquet_copies if "ukam_inverted_index.parquet" in sql
     ]
     other_copies = [
-        sql
-        for sql in parquet_copies
-        if "ukam_inverted_index.parquet" not in sql and "ukam_minhash_" not in sql
+        sql for sql in parquet_copies if "ukam_inverted_index.parquet" not in sql
     ]
     assert len(inverted_index_copies) == 1
     assert "COMPRESSION_LEVEL 9" in inverted_index_copies[0]
@@ -1692,8 +1611,6 @@ def test_prepare_remote_csv_input_writes_remote_output(
     assert _written("s3://bucket/output/prepared/ukam_canonical_addresses.parquet")
     assert _written("s3://bucket/output/prepared/roadlike_places.parquet")
     assert _written(f"s3://bucket/output/prepared/{DISTRICT_ENDINGS_FILENAME}")
-    assert _written("s3://bucket/output/prepared/ukam_minhash_index.parquet")
-    assert _written("s3://bucket/output/prepared/ukam_minhash_words.parquet")
     assert any(
         "ukam_manifest.json" in call.args[0]
         for call in con.execute.call_args_list
@@ -1710,18 +1627,13 @@ def test_prepare_remote_csv_input_writes_remote_output(
         "feature_profile_version": 2,
         "retrieval_policy": "ukam_hybrid_v1",
     }
-    assert (
-        json.loads(manifest_parameters[0][7])["index_file"]
-        == "ukam_minhash_index.parquet"
-    )
-    assert json.loads(manifest_parameters[0][3])["minhash_index"] == 5
-    assert mock_remote_minhash.call_args.args[2] == "s3://bucket/output/prepared"
-    assert json.loads(manifest_parameters[0][8]) == {"policy_id": "ukam_hybrid_v1"}
+    assert mock_remote_hybrid.call_args.args[2] == "s3://bucket/output/prepared"
+    assert json.loads(manifest_parameters[0][7]) == {"policy_id": "ukam_hybrid_v1"}
 
 
 @pytest.mark.parametrize("add_debug_features", [False, True])
 def test_prepare_remote_output_writes_chunked_paths(
-    monkeypatch, add_debug_features, mock_remote_minhash
+    monkeypatch, add_debug_features, mock_remote_hybrid
 ):
     from uk_address_matcher.cleaning import chunking_strategies
 
@@ -1954,8 +1866,8 @@ def test_overwrite_clears_stale_files(con, canonical_data):
         stale_chunk_dir = Path(tmp) / "ukam_canonical_addresses_chunks"
         stale_chunk_dir.mkdir(parents=True, exist_ok=True)
         (stale_chunk_dir / "old_chunk.parquet").write_text("stale")
-        minhash_index = Path(tmp) / "ukam_minhash_index.parquet"
-        minhash_index.write_text("stale")
+        legacy_minhash = Path(tmp) / "ukam_minhash_index.parquet"
+        legacy_minhash.write_text("stale")
 
         stale_profile = Path(tmp) / DISTRICT_ENDINGS_FILENAME
         stale_profile.unlink()
@@ -1972,11 +1884,7 @@ def test_overwrite_clears_stale_files(con, canonical_data):
         assert not stale.exists()
         assert not stale_chunk_dir.exists()
         assert stale_profile.is_file()
-        manifest = json.loads((Path(tmp) / "ukam_manifest.json").read_text())
-        assert (
-            manifest["row_counts"]["minhash_index"]
-            == con.read_parquet(str(minhash_index)).count("*").fetchall()[0][0]
-        )
+        assert not legacy_minhash.exists()
         assert (Path(tmp) / "ukam_manifest.json").exists()
         assert (Path(tmp) / "ukam_canonical_addresses.parquet").exists()
 
@@ -2468,72 +2376,20 @@ def test_collated_folder_input_uses_native_storage(
     assert (tmp_path / "ukam_manifest.json").exists()
 
 
-@pytest.mark.parametrize("memory_limit", ["1GB", "-1"])
-def test_minhash_batches_keep_stock_pairs_and_cap_novel_uprns(
-    con, monkeypatch, memory_limit
-):
-    from uk_address_matcher.cleaning.steps.minhash import (
-        _build_word_minhash,
-        _WordMinHash,
-    )
-    from uk_address_matcher.linking_model.matching.stages import splink
-
-    con.execute("SET memory_limit = ?", [memory_limit])
-    monkeypatch.setattr(splink, "_MINHASH_BATCH_ROWS_PER_GB", 1)
-    canonical = con.sql("""
-        SELECT * FROM (VALUES
-            (1, 'A', ['CHURCH']), (2, 'B', ['CHURCH']),
-            (3, 'B', ['CHURCH']), (4, 'C', ['CHURCH']),
-            (5, 'D', ['CHURCH'])
-        ) t(ukam_address_id, unique_id, clean_full_address_tokens)
-    """)
-    source = con.sql("""
-        SELECT * FROM (VALUES (12, ['CHURHC']), (14, ['CHURHC']))
-            t(ukam_address_id, clean_full_address_tokens)
-    """)
-    stock = con.sql("""
-        SELECT * FROM (VALUES
-            ('0', 'c_-__-1', 'm_-__-12'), ('0', 'c_-__-4', 'm_-__-14')
-        ) t(match_key, join_key_l, join_key_r)
-    """)
-    with (
-        _build_word_minhash(
-            canonical, con, aliases=5, chunk_size=2, native_storage=False
-        ) as (words, postings, info),
-        ExitStack() as workspace,
-    ):
-        sidecar = _WordMinHash(words, postings, info["word_id_bits"])
-        combined = splink._materialise_minhash_blocked_pairs(
-            con, source, canonical, stock, sidecar, workspace
-        )
-        assert con.table(combined).order("join_key_r, join_key_l").fetchall() == [
-            ("0", "c_-__-1", "m_-__-12"),
-            ("99", "c_-__-2", "m_-__-12"),
-            ("99", "c_-__-3", "m_-__-12"),
-            ("99", "c_-__-4", "m_-__-12"),
-            ("99", "c_-__-1", "m_-__-14"),
-            ("99", "c_-__-2", "m_-__-14"),
-            ("99", "c_-__-3", "m_-__-14"),
-            ("0", "c_-__-4", "m_-__-14"),
-        ]
-    assert (combined,) not in con.sql("SHOW TABLES").fetchall()
-
-
 @pytest.mark.parametrize(
     ("outside_postcode", "missing", "expected_pairs"),
     [
         (False, None, []),
         (True, None, [("A", "Q", "99")]),
-        (True, "ukam_minhash_index.parquet", None),
         (True, "ukam_hybrid", None),
     ],
-    ids=["strict-postcode", "retrieval", "missing-word", "missing-hybrid"],
+    ids=["strict-postcode", "retrieval", "missing-hybrid"],
 )
-def test_minhash_prepared_folder_matching(
+def test_hybrid_prepared_folder_matching(
     con, tmp_path, monkeypatch, outside_postcode, missing, expected_pairs
 ):
     canonical = con.sql("""
-        SELECT 'A' AS unique_id, 'CHURCH' AS address_concat,
+        SELECT 'A' AS unique_id, 'CHURCHILLS' AS address_concat,
             'SW1A 1AA' AS postcode
     """)
     prepare_canonical_folder(
@@ -2544,7 +2400,7 @@ def test_minhash_prepared_folder_matching(
     elif missing is not None:
         (tmp_path / missing).unlink()
     source = con.sql("""
-        SELECT 'Q' AS unique_id, 'CHURHC' AS address_concat,
+        SELECT 'Q' AS unique_id, 'CHURHCILLS' AS address_concat,
             NULL::VARCHAR AS postcode
     """)
     monkeypatch.setattr(SplinkStage, "_include_full_postcode_block", not outside_postcode)
@@ -2573,17 +2429,6 @@ def test_minhash_prepared_folder_matching(
         )
 
 
-def test_minhash_rejects_old_sidecar(con, prepared_folder):
-    from uk_address_matcher.prepare_canonical import _load_word_minhash_sidecar
-
-    path = prepared_folder / "ukam_manifest.json"
-    manifest = json.loads(path.read_text())
-    manifest["minhash"]["format_version"] = 1
-    path.write_text(json.dumps(manifest))
-    with pytest.raises(ValueError, match="Incompatible MinHash sidecar"):
-        _load_word_minhash_sidecar(prepared_folder, con)
-
-
 @pytest.mark.parametrize(
     ("preparation_mode", "allowed_modes", "bands"),
     [
@@ -2596,7 +2441,7 @@ def test_run_modes_prepare_and_match(
     con, tmp_path, monkeypatch, preparation_mode, allowed_modes, bands
 ):
     canonical = con.sql("""
-        SELECT 'A' AS unique_id, 'CHURCH' AS address_concat, 'SW1A 1AA' AS postcode
+        SELECT 'A' AS unique_id, 'CHURCHILLS' AS address_concat, 'SW1A 1AA' AS postcode
     """)
     prepare_canonical_folder(
         canonical,
@@ -2609,8 +2454,6 @@ def test_run_modes_prepare_and_match(
     manifest = json.loads(manifest_path.read_text())
     assert manifest["preparation_options"]["preparation_mode"] == preparation_mode
     assert (tmp_path / DISTRICT_ENDINGS_FILENAME).exists() == bool(bands)
-    word = preparation_mode == "high"
-    assert (tmp_path / "ukam_minhash_index.parquet").exists() == word
     if preparation_mode == "low":
         prepared = load_prepared_canonical_data(tmp_path, con)
         assert prepared.roadlike_places is None
@@ -2619,16 +2462,13 @@ def test_run_modes_prepare_and_match(
             "road_1_norm",
             "distinguishing_adj_start_tokens",
         }.isdisjoint(prepared.addresses.columns)
-        assert manifest["minhash"] == {}
         assert {
             s["name"]
             for s in manifest["inverted_index_portfolio"]["messy_lookup_strategies"]
         } == {"trigram", "bigram"}
-    elif word:
-        assert manifest["minhash"]["weighted_bands"] == bands
 
     source = con.sql("""
-        SELECT 'Q' AS unique_id, 'CHURHC' AS address_concat, NULL::VARCHAR AS postcode
+        SELECT 'Q' AS unique_id, 'CHURHCILLS' AS address_concat, NULL::VARCHAR AS postcode
     """)
     monkeypatch.setattr(SplinkStage, "_predict_threshold_match_weight", -100)
     for mode in ("low", "medium", "high"):
@@ -2647,41 +2487,6 @@ def test_run_modes_prepare_and_match(
             continue
         with matcher.match():
             pairs = con.table(stage.predictions_table).project("match_key").fetchall()
-            # Only word MinHash recovers this one-token typo.
-            assert pairs == ([("99",)] if mode == "high" else [])
+            # Only character retrieval recovers this one-token typo.
+            assert pairs == ([] if mode == "low" else [("99",)])
     assert json.loads(manifest_path.read_text()) == manifest
-
-
-def test_medium_and_high_share_index_with_lookup_caps(con, tmp_path):
-    canonical = con.sql("""
-        SELECT i::VARCHAR AS unique_id, i || ' DEMO ORCHARD ROAD' AS address_concat,
-            'SW' || i || ' 1AA' AS postcode
-        FROM range(1, 26) AS records(i)
-    """)
-    for mode in ("medium", "high"):
-        folder = tmp_path / mode
-        prepare_canonical_folder(
-            canonical, folder, con=con, preparation_mode=mode, show_progress="off"
-        )
-        index = load_prepared_canonical_data(folder, con).inverted_index
-        observed = index.filter("key = 'DEMO ORCHARD ROAD'").project("len(unique_ids)")
-        assert observed.fetchall() == [(25,)]
-
-    source = con.sql("""
-        SELECT 'Q' AS unique_id, 'DEMO ORCHARD ROAD' AS address_concat,
-            'SW1 1AA' AS postcode
-    """)
-    for mode, folder in product(("low", "medium", "high"), ("medium", "high")):
-        if mode == "high" and folder == "medium":
-            continue
-        matcher = AddressMatcher(
-            canonical_addresses=tmp_path / folder,
-            addresses_to_match=source,
-            con=con,
-            stages=[ExactMatchStage()],
-            run_mode=mode,
-            show_progress="off",
-        )
-        with matcher.match():
-            counts = matcher._messy_clean.project("len(exploding_unique_ids)").fetchall()
-            assert counts == [({"low": 0, "medium": 1, "high": 25}[mode],)]

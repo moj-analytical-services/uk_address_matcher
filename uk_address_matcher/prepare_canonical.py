@@ -25,7 +25,6 @@ from uk_address_matcher.cleaning.rehydration.token_views import (
     _ensure_sub_premise_views,
 )
 from uk_address_matcher.cleaning.steps.hybrid_blocking import (
-    _BANDS_COMPONENTS,
     _COMPONENTS as _HYBRID_COMPONENTS,
     _DICTIONARY_FILENAME,
     _HYBRID_CONFIG,
@@ -42,13 +41,6 @@ from uk_address_matcher.cleaning.steps.inverted_index import (
     TRIGRAM_SINGLETON_DISTRICT_INDEX,
     _messy_lookup_strategies,
     _physical_indexes,
-)
-from uk_address_matcher.cleaning.steps.minhash import (
-    _WORD_MINHASH_CONFIG,
-    _hash_fingerprint,
-    _minhash_config,
-    _WordMinHash,
-    _WordMinHashConfig,
 )
 from uk_address_matcher.helpers.canonical_inputs import (
     normalise_and_validate_raw_canonical,
@@ -79,8 +71,6 @@ PREPARED_ADDRESSES_FILENAME = "ukam_canonical_addresses.parquet"
 PREPARED_ADDRESSES_CHUNK_DIRNAME = "ukam_canonical_addresses_chunks"
 PREPARED_TERM_FREQUENCIES_FILENAME = "ukam_term_frequencies.parquet"
 PREPARED_INVERTED_INDEX_FILENAME = "ukam_inverted_index.parquet"
-PREPARED_MINHASH_INDEX_FILENAME = "ukam_minhash_index.parquet"
-PREPARED_MINHASH_WORDS_FILENAME = "ukam_minhash_words.parquet"
 ROADLIKE_PLACES_FILENAME = "roadlike_places.parquet"
 DISTRICT_ENDINGS_FILENAME = "ukam_district_endings.parquet"
 MANIFEST_FILENAME = "ukam_manifest.json"
@@ -91,14 +81,15 @@ REQUIRED_FILES = [
     PREPARED_TERM_FREQUENCIES_FILENAME,
     PREPARED_INVERTED_INDEX_FILENAME,
 ]
-_MINHASH_FILES = (PREPARED_MINHASH_INDEX_FILENAME, PREPARED_MINHASH_WORDS_FILENAME)
+# Word MinHash files written by earlier releases; overwrites still remove them.
+_LEGACY_MINHASH_FILES = ("ukam_minhash_index.parquet", "ukam_minhash_words.parquet")
 
 # All files managed by the preparation step (parquets + manifest + temps)
 _MANAGED_FILES = [
     PREPARED_ADDRESSES_FILENAME,
     PREPARED_ADDRESSES_CHUNK_DIRNAME,
     *REQUIRED_FILES,
-    *_MINHASH_FILES,
+    *_LEGACY_MINHASH_FILES,
     ROADLIKE_PLACES_FILENAME,
     DISTRICT_ENDINGS_FILENAME,
     _HYBRID_DIRNAME,
@@ -139,10 +130,6 @@ _INVERTED_INDEX_PARQUET_SETTINGS = _ParquetArtefactSettings(
         "key",
     ),
 )
-_MINHASH_INDEX_PARQUET_SETTINGS = _ParquetArtefactSettings(
-    compression_level=9, order_by=("key", "band_mask")
-)
-
 # Columns that are not needed after preparation and therefore not persisted.
 # For canonical data ``exploding_unique_ids`` is always ``[unique_id]``.
 RECOMPUTABLE_DROP_COLUMNS = (
@@ -292,7 +279,6 @@ def _remote_output_exists(
         join_remote_path(folder_uri, PREPARED_ADDRESSES_FILENAME),
         join_remote_path(folder_uri, f"{PREPARED_ADDRESSES_CHUNK_DIRNAME}/*.parquet"),
         join_remote_path(folder_uri, DISTRICT_ENDINGS_FILENAME),
-        *(join_remote_path(folder_uri, name) for name in _MINHASH_FILES),
     ]
 
     for candidate_path in candidate_paths:
@@ -650,7 +636,6 @@ def _build_manifest(
     files_meta: dict[str, dict[str, object]],
     row_counts: dict[str, int],
     preparation_options: dict[str, object],
-    minhash: dict[str, object],
     hybrid: dict[str, object] | None = None,
 ) -> dict[str, object]:
     """Build the manifest payload shared by local and remote writers."""
@@ -697,7 +682,6 @@ def _build_manifest(
                 for strategy in _messy_lookup_strategies(profile)
             ],
         },
-        "minhash": minhash,
         "hybrid": hybrid,
         "files": files_meta,
     }
@@ -729,9 +713,7 @@ def prepare_canonical_folder(
     - `roadlike_places.parquet` — catalogue of road phrases (medium and high)
     - `ukam_district_endings.parquet` — common ending tokens by postcode district
       (medium and high)
-    - `ukam_minhash_index.parquet` and `ukam_minhash_words.parquet` — compact
-      weighted MinHash and rare-word postings with their shared dictionary
-      (medium and high)
+    - `ukam_hybrid/` — character retrieval indexes (medium and high)
     - `ukam_manifest.json` — provenance metadata (version, row counts, hashes)
 
     The prepared-data loader reconstructs adjacent tokens and local-key text
@@ -743,9 +725,9 @@ def prepare_canonical_folder(
         output_folder: Folder to write prepared artefacts to.
         con: DuckDB connection.
         preparation_mode: Feature and retrieval profile used to build the folder.
-            Defaults to ``"medium"``, which builds character-band MinHash and a
-            prefix index capped at 24 postings. ``"high"`` builds word MinHash
-            and the full prefix index.
+            Defaults to ``"medium"``, which builds a prefix index capped at
+            24 postings and weighted character MinHash postings. ``"high"``
+            caps prefix postings at 96 instead, so it also serves medium.
         cleaning_num_chunks: Number of processing chunks for cleaning and term
             frequency derivation, also used to batch postcode-local keys and road
             parsing. Postcode batches retain whole districts and road fallback
@@ -813,7 +795,6 @@ def _prepare_canonical_folder(
         _attach_canonical_features,
         _derive_postcode_features,
         _derive_term_frequencies_from_precleaned,
-        _derive_word_minhash,
         clean_data_pre_term_frequencies,
         derive_inverted_index,
         prepare_data_for_matching,
@@ -859,7 +840,7 @@ def _prepare_canonical_folder(
                 for f in (
                     *REQUIRED_FILES,
                     DISTRICT_ENDINGS_FILENAME,
-                    *_MINHASH_FILES,
+                    *_LEGACY_MINHASH_FILES,
                     _HYBRID_DIRNAME,
                 )
                 if (output_folder_path / f).exists()
@@ -934,38 +915,6 @@ def _prepare_canonical_folder(
         _storage=_storage,
     )
     base_inverted_index_rows = inverted_index.count("*").fetchall()[0][0]
-    minhash_files: list[tuple[str, str | Path, list[str], int]] = []
-    minhash = {}
-    if profile.minhash_bands:
-        logger.info("Building canonical R07+R15 MinHash sidecar")
-        with _derive_word_minhash(
-            df_clean,
-            con,
-            num_of_chunks=num_of_chunks,
-            native_storage=_storage is None,
-            config=_minhash_config(profile),
-        ) as (words, postings, minhash):
-            minhash = minhash | {
-                "dictionary_file": PREPARED_MINHASH_WORDS_FILENAME,
-                "index_file": PREPARED_MINHASH_INDEX_FILENAME,
-            }
-            for name, relation, settings in (
-                (
-                    PREPARED_MINHASH_WORDS_FILENAME,
-                    words,
-                    _ParquetArtefactSettings(compression_level=9, order_by=("word_id",)),
-                ),
-                (
-                    PREPARED_MINHASH_INDEX_FILENAME,
-                    postings,
-                    _MINHASH_INDEX_PARQUET_SETTINGS,
-                ),
-            ):
-                path = artefact_path(name)
-                _write_parquet_artefact(con, relation, path, settings=settings)
-                minhash_files.append(
-                    (name, path, relation.columns, relation.count("*").fetchall()[0][0])
-                )
     roadlike_places = district_endings = None
     if profile.postcode_features:
         (
@@ -1132,12 +1081,6 @@ def _prepare_canonical_folder(
         manifest_row_counts[TRIGRAM_SINGLETON_DISTRICT_INDEX.name] = (
             idx_count - base_inverted_index_rows
         )
-    for (name, path, columns, count), metric in zip(
-        minhash_files, ("minhash_words", "minhash_index")
-    ):
-        artefact_paths.append(path)
-        artefact_columns[name] = columns
-        manifest_row_counts[metric] = count
     if roadlike_places is not None:
         roadlike_count = roadlike_places.count("*").fetchall()[0][0]
         manifest_row_counts["roadlike_places"] = roadlike_count
@@ -1149,7 +1092,6 @@ def _prepare_canonical_folder(
             con,
             [str(path) for path in canonical_paths],
             output_folder_uri if output_is_remote else output_folder_path,
-            include_prefix=profile.hybrid_prefix,
             config=_profile_hybrid_config(profile),
         )
         artefact_paths.extend(hybrid_paths)
@@ -1162,7 +1104,6 @@ def _prepare_canonical_folder(
             artefact_columns=artefact_columns,
             row_counts=manifest_row_counts,
             preparation_options=preparation_options,
-            minhash=minhash,
             hybrid=hybrid,
         )
     else:
@@ -1173,7 +1114,6 @@ def _prepare_canonical_folder(
             artefact_columns=artefact_columns,
             row_counts=manifest_row_counts,
             preparation_options=preparation_options,
-            minhash=minhash,
             hybrid=hybrid,
         )
 
@@ -1188,7 +1128,6 @@ def _write_manifest_local(
     artefact_columns: dict[str, list[str]],
     row_counts: dict[str, int],
     preparation_options: dict[str, object],
-    minhash: dict[str, object],
     hybrid: dict[str, object] | None = None,
 ) -> None:
     """Write a JSON manifest recording provenance information.
@@ -1213,7 +1152,6 @@ def _write_manifest_local(
         files_meta=files_meta,
         row_counts=row_counts,
         preparation_options=preparation_options,
-        minhash=minhash,
         hybrid=hybrid,
     )
 
@@ -1233,7 +1171,6 @@ def _write_manifest_remote(
     artefact_columns: dict[str, list[str]],
     row_counts: dict[str, int],
     preparation_options: dict[str, object],
-    minhash: dict[str, object],
     hybrid: dict[str, object] | None = None,
 ) -> None:
     """Write a JSON manifest to a remote folder via DuckDB COPY."""
@@ -1253,7 +1190,6 @@ def _write_manifest_remote(
         files_meta=files_meta,
         row_counts=row_counts,
         preparation_options=preparation_options,
-        minhash=minhash,
         hybrid=hybrid,
     )
 
@@ -1266,7 +1202,7 @@ def _write_manifest_remote(
             "SELECT ? AS ukam_version, ? AS created_at, "
             "? AS created_with_duckdb_version, "
             "?::JSON AS row_counts, ?::JSON AS preparation_options, "
-            "?::JSON AS inverted_index_portfolio, ?::JSON AS files, ?::JSON AS minhash, "
+            "?::JSON AS inverted_index_portfolio, ?::JSON AS files, "
             "?::JSON AS hybrid"
         ),
         [
@@ -1277,7 +1213,6 @@ def _write_manifest_remote(
             json.dumps(manifest["preparation_options"]),
             json.dumps(manifest["inverted_index_portfolio"]),
             json.dumps(manifest["files"]),
-            json.dumps(manifest["minhash"]),
             json.dumps(manifest["hybrid"]),
         ],
     ).fetchall()
@@ -1501,90 +1436,6 @@ def _read_preparation_options(
     return options
 
 
-def _load_word_minhash_sidecar(
-    folder: str | Path,
-    con: duckdb.DuckDBPyConnection,
-    *,
-    config: _WordMinHashConfig = _WORD_MINHASH_CONFIG,
-    validate_snapshot: bool = False,
-) -> _WordMinHash:
-    """Load and validate the optional v2 MinHash sidecar for a prepared folder."""
-    if is_remote_folder_reference(folder):
-        manifest_path = join_remote_path(str(folder), MANIFEST_FILENAME)
-        # The remote manifest writer emits a single JSON record.
-        manifest = json.loads(
-            con.read_json(manifest_path).select("to_json(minhash)").fetchall()[0][0]
-        )
-        word_path = join_remote_path(str(folder), PREPARED_MINHASH_WORDS_FILENAME)
-        index_path = join_remote_path(str(folder), PREPARED_MINHASH_INDEX_FILENAME)
-    else:
-        folder = Path(folder)
-        prepared_manifest = json.loads((folder / MANIFEST_FILENAME).read_text())
-        if not isinstance(prepared_manifest, dict):
-            raise ValueError("Invalid prepared manifest; rebuild the prepared folder.")
-        manifest = prepared_manifest.get("minhash", {})
-        word_path = str(folder / PREPARED_MINHASH_WORDS_FILENAME)
-        index_path = str(folder / PREPARED_MINHASH_INDEX_FILENAME)
-        row_counts = prepared_manifest.get("row_counts")
-        artefacts = prepared_manifest.get("files")
-        if validate_snapshot and (
-            not isinstance(manifest, dict)
-            or not isinstance(row_counts, dict)
-            or not isinstance(artefacts, dict)
-            or manifest.get("canonical_aliases") != row_counts.get("canonical_addresses")
-            or any(
-                not isinstance(artefacts.get(name), dict)
-                or artefacts[name].get("sha256") != _sha256_file(folder / name)
-                for name in _MINHASH_FILES
-            )
-        ):
-            raise ValueError("The v2 word files do not match the prepared snapshot.")
-
-    if not isinstance(manifest, dict):
-        raise ValueError("Invalid MinHash manifest; rebuild the prepared folder.")
-    expected = config.manifest
-    compatibility_fields = (
-        "format_version",
-        "representation",
-        "hash",
-        "seed",
-        "weighted_bands",
-        "rows_per_band",
-        "weighting",
-        "weight_document_frequency",
-        "rare_band",
-        "rare_document_frequency",
-        "rare_min_document_frequency",
-        "maximum_posting_size",
-    )
-    bits = manifest.get("word_id_bits")
-    if (
-        any(manifest.get(key) != expected[key] for key in compatibility_fields)
-        or manifest.get("hash_fingerprint") != _hash_fingerprint(con, config)
-        or not isinstance(bits, int)
-        or not 1 <= bits <= 32
-    ):
-        raise ValueError(
-            "Incompatible MinHash sidecar; re-run prepare_canonical_folder() "
-            "with the current UKAM and DuckDB versions."
-        )
-    try:
-        words = con.read_parquet(word_path)
-        postings = con.read_parquet(index_path)
-    except DuckDBError as exc:
-        raise ValueError(
-            "MinHash files are missing; re-run prepare_canonical_folder(..., "
-            "preparation_mode='medium', overwrite=True) or use run_mode='low'."
-        ) from exc
-    if not {"word", "word_id", "df", "uprn_df"}.issubset(words.columns) or not {
-        "key",
-        "band_mask",
-        "unique_ids",
-    }.issubset(postings.columns):
-        raise ValueError("Invalid MinHash sidecar schema; rebuild the prepared folder.")
-    return _WordMinHash(words, postings, bits, config)
-
-
 _HYBRID_PROPERTY_COLUMNS = {"dictionary": ["g", "v"], "prefix": ["ids", "ks"]}
 
 
@@ -1645,7 +1496,7 @@ def _reusable_hybrid_components(
     reusable = {
         name for name, policy in config.components.items() if covers(name, policy)
     }
-    # A new dictionary changes every band key, so bands cannot outlive it.
+    # A new dictionary changes band keys, so they cannot outlive it.
     if "dictionary" not in reusable:
         reusable.discard("bands")
     return reusable
@@ -1664,7 +1515,6 @@ def _write_hybrid_components(
     canonical: duckdb.DuckDBPyRelation | list[str],
     folder: str | Path,
     *,
-    include_prefix: bool = True,
     config: _HybridConfig = _HYBRID_CONFIG,
     existing: dict | None = None,
     batch_size: int | None = None,
@@ -1678,7 +1528,7 @@ def _write_hybrid_components(
     if isinstance(canonical, list):
         canonical = con.read_parquet(canonical)
     property_type = str(canonical.select("unique_id").types[0])
-    required = _HYBRID_COMPONENTS if include_prefix else _BANDS_COMPONENTS
+    required = config.required
     reusable = set()
     if existing is not None and not remote:
         reusable = _reusable_hybrid_components(
@@ -1839,10 +1689,9 @@ def _add_hybrid_components(
 
 
 def _missing_hybrid(
-    folder: str | Path, detail: str, *, include_prefix: bool, config: _HybridConfig
+    folder: str | Path, detail: str, *, config: _HybridConfig
 ) -> ValueError:
-    full = include_prefix and config.prefix_cap >= _HYBRID_CONFIG.prefix_cap
-    mode = "high" if full else "medium"
+    mode = "high" if config.prefix_cap >= _HYBRID_CONFIG.prefix_cap else "medium"
     return ValueError(
         f"Character retrieval needs prepared components in '{folder}', but they are "
         f"{detail}. Re-run prepare_canonical_folder(..., preparation_mode='{mode}', "
@@ -1855,31 +1704,25 @@ def _load_hybrid_sidecar(
     folder: str | Path,
     con: duckdb.DuckDBPyConnection,
     *,
-    include_prefix: bool = True,
     config: _HybridConfig = _HYBRID_CONFIG,
 ) -> _HybridSidecar:
     """Load and validate the hybrid components recorded in a prepared manifest."""
     try:
         manifest = _read_manifest(folder, con)
     except (OSError, DuckDBError, ValueError) as exc:
-        raise _missing_hybrid(
-            folder, "unreadable", include_prefix=include_prefix, config=config
-        ) from exc
+        raise _missing_hybrid(folder, "unreadable", config=config) from exc
     block = manifest.get("hybrid")
     if not isinstance(block, dict):
-        raise _missing_hybrid(
-            folder, "missing", include_prefix=include_prefix, config=config
-        )
+        raise _missing_hybrid(folder, "missing", config=config)
     property_type = block.get("property_type")
     identity = _hybrid_identity(con, str(property_type))
     if any(block.get(key) != value for key, value in identity.items()):
         raise _missing_hybrid(
             folder,
             "incompatible with this UKAM or DuckDB version",
-            include_prefix=include_prefix,
             config=config,
         )
-    required = _HYBRID_COMPONENTS if include_prefix else _BANDS_COMPONENTS
+    required = config.required
     stale = sorted(
         set(required)
         - _reusable_hybrid_components(con, block, str(property_type), config)
@@ -1888,7 +1731,6 @@ def _load_hybrid_sidecar(
         raise _missing_hybrid(
             folder,
             f"missing or stale: {', '.join(stale)}",
-            include_prefix=include_prefix,
             config=config,
         )
     row_counts = manifest.get("row_counts", {})
@@ -1902,7 +1744,6 @@ def _load_hybrid_sidecar(
         raise _missing_hybrid(
             folder,
             "built for a different canonical snapshot",
-            include_prefix=include_prefix,
             config=config,
         )
     expected_types = {
@@ -1932,9 +1773,10 @@ def _load_hybrid_sidecar(
                     raise ValueError(f"{name} schema or row count mismatch")
             relations[component] = con.read_parquet(paths)
     except (OSError, DuckDBError, KeyError, TypeError, ValueError) as exc:
-        raise _missing_hybrid(
-            folder, f"invalid ({exc})", include_prefix=include_prefix, config=config
-        ) from exc
+        raise _missing_hybrid(folder, f"invalid ({exc})", config=config) from exc
     return _HybridSidecar(
-        relations["dictionary"], relations.get("prefix"), relations["bands"], config
+        relations["dictionary"],
+        relations.get("prefix"),
+        relations.get("bands"),
+        config,
     )
