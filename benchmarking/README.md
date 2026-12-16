@@ -8,78 +8,97 @@ Key scripts:
 - Path resolution lives in [config/sources.py](./config/sources.py)
 - Persisted outputs are written under [results](./results)
 
-## H32 blocking experiment
+## Hybrid retrieval experiment
 
-Both `medium` and `high` use the `ukam_hybrid_v1` retrieval policy. `medium`
-uses word MinHash plus the character bands; `high` also uses the character
-prefix index. `prepare_canonical_folder(..., preparation_mode="medium")`
-writes the word MinHash files, the gram dictionary and the bands into
-`ukam_hybrid/<version>/`; `preparation_mode="high"` also writes the prefix
-index. The manifest is published last. A `high` folder also runs in
-`medium`; a `medium` folder cannot run in `high`. Folders prepared before
-this release fail in `medium` and `high` with the preparation command to
-rerun; `low` mode is unaffected.
+`medium` and `high` add a fuzzy prefix index and a weighted character MinHash
+index to stock blocking. `prepare_canonical_folder(...,
+preparation_mode="medium")` writes the gram dictionary, the prefix index
+(cap 24) and the character bands into `ukam_hybrid/<version>/`.
+`preparation_mode="high"` writes the prefix index with cap 96. The manifest is
+published last. A `high` folder also runs in `medium`, which applies the
+smaller prefix cap during lookup. A `medium` folder cannot run in `high`.
+Folders prepared before this release fail in `medium` and `high`, with an
+error showing the preparation command to rerun. `low` mode is unaffected.
 
 The private runner below adds the hybrid components to a **linked copy** of
-an existing local **national** snapshot and measures retrieval against the
-labelled datasets configured for the standard runner. The source snapshot is
-never written. Build from the full snapshot, even when the matching run
+an existing local **national** snapshot. It then measures retrieval against
+the labelled datasets configured for the standard runner. The source snapshot
+is never written. Build from the full snapshot, even when the matching run
 applies a canonical eligibility filter.
 
 ```shell
-# Only if the prepared snapshot lacks the v2 word files: create the linked copy
-# with freshly built word files first.
-uv run python -m benchmarking.hybrid_blocking --canonical <prepared-folder> \
-  --threads 8 --memory 16GB build-word <copy>
-
-# Add the hybrid components to a linked copy of the prepared folder at <copy>.
-# A fresh <copy> symlinks every prepared artefact; an existing <copy> is only
-# refreshed if its canonical artefacts are all links, and <copy> must be outside
-# --canonical. Valid components are reused, the copy's manifest is replaced
-# atomically and the previous version directory is kept until the next rebuild.
+# Add the high-mode hybrid components to a linked copy of the prepared folder
+# at <copy>. A fresh <copy> symlinks every prepared artefact. An existing <copy>
+# is only refreshed if all its canonical artefacts are links. <copy> must be
+# outside --canonical. Valid components are reused, the copy's manifest is
+# replaced atomically and the previous version directory is kept until the
+# next rebuild.
 uv run python -m benchmarking.hybrid_blocking --canonical <prepared-folder> \
   --threads 8 --memory 16GB build <copy>
 
 # Builds default to 3 threads and 5GB. With --threads 8 --memory 16GB a
-# national build takes about 60-75 s on an Apple silicon laptop. Lower
-# --batch-size (default 2,000,000 aliases) if a small memory limit spills heavily.
+# national build takes about 90 s and peaks at about 10 GB RSS on an Apple
+# silicon laptop. Lower --batch-size (default 2,000,000 aliases) if a small
+# memory limit spills heavily.
 
-# Run S first, then W and H32 for each postcode condition. Use
-# --filtered separately to reproduce the standard benchmark's eligibility filter.
+# Run S first, then the other arms for each postcode condition. Use --filtered
+# separately to reproduce the standard benchmark's eligibility filter.
 uv run python -m benchmarking.hybrid_blocking --canonical <copy> run \
   --dataset pooled_councils --mode S --postcodes removed
 uv run python -m benchmarking.hybrid_blocking --canonical <copy> run \
-  --dataset pooled_councils --mode H32 --postcodes removed --baseline <stock-run-id>
+  --dataset pooled_councils --mode medium --postcodes removed --baseline <stock-run-id>
 ```
 
-Omit `--canonical` to use `UKAM_OS_CANONICAL_PREPARED`. `S` is stock-only;
-`W` adds word MinHash; `H32` adds word MinHash and both character retrieval
-channels, regardless of the default `medium` mode's bands-only character
-retrieval. Use the full linked copy built above for `H32`. Arms are selected
-through the private `SplinkStage._retrieval_routes` hook; normal matching
-follows the run mode. `--postcodes` takes
-`supplied` (untouched), `removed`, `malformed` (final inward letter dropped),
-`edited` (final inward letter advanced, still well formed) or `wrong` (a
-well-formed postcode from another record). Perturbations rewrite the postcode
-field and the postcode embedded in the address text deterministically.
-`--timing-only` replays end to end without pair measurement. `--threads`,
-`--memory`, and `--spill` are connection settings and precede the subcommand.
+If `--canonical` is omitted, `UKAM_OS_CANONICAL_PREPARED` is used. The arms are:
 
-The persisted run manifest records the cohort fingerprint, plus alias pairs,
-distinct query/property pairs and candidate hits for the cumulative `stock`,
-`word` and `final` phases, including eligible queries with zero pairs. The
-word and H32 addition counts are the differences between those phases. Compare
-only matching cohort fingerprints within each postcode condition and filter.
-Pass the instrumented run manifests to `uv run python -m benchmarking.hybrid_blocking
-report <output-folder> <manifest.json> ...` for a consolidated CSV and candidate
-recall frontier. The report rejects mismatched cohorts. Benchmark overlays
-require an explicit baseline run ID from the same postcode condition and filter.
-Add `--audit-w-misses` on a separate instrumented H32 run for the
-truth-key first-loss funnel. Its aggregate counts are persisted in the run
-manifest; the labels are never used for live retrieval.
+- `S`: stock blocking only.
+- `medium`, `high`: the run modes.
+- `P`: the full prefix channel only.
+- `L`: the light prefix channel only.
+
+`P` and `L` isolate the prefix contribution, so `medium − L` and `high − P`
+measure the bands. They are selected through private `SplinkStage` hooks;
+normal matching follows the run mode.
+
+`--postcodes` takes one of:
+
+- `supplied`: untouched.
+- `removed`.
+- `malformed`: the final inward letter is dropped.
+- `edited`: the final inward letter is advanced, so the postcode is still well formed.
+- `wrong`: a well-formed postcode from another record.
+
+Perturbations deterministically rewrite both the postcode field and the
+postcode embedded in the address text. `--timing-only` replays the run end to
+end without measuring pairs. `--matching-chunks` defaults to 12. `--threads`,
+`--memory` and `--spill` are connection settings and must come before the
+subcommand.
+
+The persisted run manifest records:
+
+- the cohort fingerprint;
+- alias pairs, distinct query/property pairs and candidate hits for the
+  cumulative `stock` and `final` phases, including eligible queries with zero
+  pairs.
+
+Compare only matching cohort fingerprints within each postcode condition and
+filter. To get a consolidated CSV and candidate recall frontier, pass the
+instrumented run manifests to:
+
+```shell
+uv run python -m benchmarking.hybrid_blocking report <output-folder> <manifest.json> ...
+```
+
+The report rejects mismatched cohorts. Benchmark overlays need an explicit
+baseline run ID from the same postcode condition and filter.
+`--audit-stock-misses` records the truth-key first-loss funnel for an
+instrumented run. Its aggregate counts are persisted in the run manifest. The
+labels are never used for live retrieval.
+
 The benchmark pool is Hackney, Rhondda and Aberdeenshire. The experiment files
-and data are private; do not commit them. Linked-copy builds are local only;
-remote folders get the hybrid through `prepare_canonical_folder`.
+and data are private, so do not commit them. Linked-copy builds are local
+only. Remote folders get the hybrid components through
+`prepare_canonical_folder`.
 
 ## How `run_benchmarking.py` Works
 

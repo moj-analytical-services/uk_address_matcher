@@ -9,11 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- `medium` uses character-band MinHash and a prefix index capped at 24 postings, probed with window, deletion and swap edits, to send extra candidate properties to Splink. `high` adds word MinHash and the full prefix index (cap 96, including letter edits). Both modes use an inverted index capped at 30 postings; `medium` applies a cap of 20 at lookup.
-- `prepare_canonical_folder` writes only the retrieval components needed by its preparation mode: about 354 MB in `medium` and 511 MB in `high` on the national snapshot. Use `preparation_mode="high"` to build a folder for `high` matching. That folder also works in `medium`, which caps the stored prefix index at lookup. Folders missing the required sidecars, including `medium` folders built with word MinHash and no prefix index, must be rebuilt. `low` mode is unchanged.
-- Character retrieval collects each query's probe keys before reading the stored postings once per channel, instead of once per query batch. This halves its lookup time. Its probe batches now span one DuckDB row group, so probes are generated in parallel (about 3 s faster in `high`).
-- Word MinHash in `high` ranks the word dictionary once per match, instead of once per query batch and matching chunk.
-- Character blocking now prepares address text only for eligible aliases, extracts digits once per address, and uses the existing shortlist threshold to cut off weak Jaro-Winkler comparisons earlier. This does not require rebuilding sidecars.
+- `medium` and `high` send at most one extra candidate property per unresolved input to Splink, found by two retrieval channels. A fuzzy prefix index matches the first 8 joined characters. A weighted character MinHash index matches 4-grams over the first 48 joined characters, using 4 bands of 2 hashes with a posting cap of 48 properties. `medium` probes the prefix index with window, deletion and swap edits and discards postings above 24 properties. `high` also probes letter replacements and insertions, with a cap of 96. Both modes use the same character MinHash index and a stock posting cap of 20. `low` mode is unchanged.
+- On the national snapshot, `prepare_canonical_folder` writes about 453 MB of retrieval components with `preparation_mode="medium"` and about 484 MB with `preparation_mode="high"`. A `high` folder also works in `medium`. Packed postings are ordered by their first property, which compresses them better.
+- Retrieval reads the stored postings once per channel, instead of once per query batch. Weighted signatures use cached per-gram priorities and two scalar minimum passes.
+- With postcodes removed, `medium` adds about 9% to one-chunk end-to-end matching time and `high` about 24%. With postcodes supplied, they add about 5% and 10%.
+
+### Removed
+
+- Word MinHash retrieval and its prepared files. Existing `medium` and `high` folders must be rebuilt with `overwrite=True`, which also deletes the old word MinHash files.
 
 ## [1.1.2] - 2026-04-29
 
