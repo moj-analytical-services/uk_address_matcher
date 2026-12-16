@@ -8,7 +8,9 @@ import hashlib
 import json
 import logging
 import platform
-from dataclasses import dataclass, field
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
 from html import escape
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -26,6 +28,7 @@ from uk_address_matcher import ExactMatchStage, PeeledAddressStage, SplinkStage
 from uk_address_matcher.cleaning.chunking_strategies import _derive_word_minhash
 from uk_address_matcher.cleaning.steps.hybrid_blocking import _HYBRID_DIRNAME
 from uk_address_matcher.cleaning.steps.normalisation import _UK_POSTCODE_REGEX
+from uk_address_matcher.linking_model.matching.stages import splink as splink_stage
 from uk_address_matcher.prepare_canonical import (
     _MINHASH_FILES,
     _MINHASH_INDEX_PARQUET_SETTINGS,
@@ -47,15 +50,72 @@ if TYPE_CHECKING:
 
     from uk_address_matcher.linking_model.matching.stages.splink import _RetrievalRoute
 
-_BlockingMode = Literal["S", "W", "H32", "medium", "high"]
+_BlockingMode = Literal[
+    "S",
+    "W",
+    "H32",
+    "medium",
+    "high",
+    "B48",
+    "B24",
+    "B24_Plite24",
+    "B24_P24",
+    "B48_Plite24",
+]
 # Stock blocking, plus word MinHash, plus word MinHash and the full hybrid, all
 # at the medium lookup cap. The run-mode arms follow production unmodified.
+# The B arms drop word MinHash and test lookup-time cuts to character retrieval.
 _ARM_ROUTES: dict[str, frozenset[_RetrievalRoute]] = {
     "S": frozenset(),
     "W": frozenset({"word"}),
     "H32": frozenset({"word", "hybrid"}),
+    "B48": frozenset({"hybrid"}),
+    "B24": frozenset({"hybrid"}),
+    "B24_Plite24": frozenset({"hybrid"}),
+    "B24_P24": frozenset({"hybrid"}),
+    "B48_Plite24": frozenset({"hybrid"}),
+}
+_LEAN_ARMS: dict[str, dict[str, object]] = {
+    "B48": {"prefix": False},
+    "B24": {"prefix": False, "band_lookup_cap": 24},
+    "B24_Plite24": {
+        "band_lookup_cap": 24,
+        "prefix_lookup_cap": 24,
+        "prefix_edits": ("window", "delete", "swap"),
+    },
+    "B24_P24": {"band_lookup_cap": 24, "prefix_lookup_cap": 24},
+    "B48_Plite24": {
+        "prefix_lookup_cap": 24,
+        "prefix_edits": ("window", "delete", "swap"),
+    },
 }
 _RUN_MODE_ARMS = ("medium", "high")
+
+
+@contextmanager
+def _lean_hybrid(mode: str) -> Iterator[None]:
+    """Apply a lean arm's lookup policy to every hybrid lookup in the run."""
+    if mode not in _LEAN_ARMS:
+        yield
+        return
+    settings = dict(_LEAN_ARMS[mode])
+    keep_prefix = settings.pop("prefix", True)
+    original = splink_stage._hybrid_new_blocked_pairs
+
+    def lookup(*args: object, **kwargs: object) -> duckdb.DuckDBPyRelation:
+        *head, sidecar = args
+        sidecar = replace(
+            sidecar,
+            prefix=sidecar.prefix if keep_prefix else None,
+            config=replace(sidecar.config, **settings),
+        )
+        return original(*head, sidecar, **kwargs)
+
+    splink_stage._hybrid_new_blocked_pairs = lookup
+    try:
+        yield
+    finally:
+        splink_stage._hybrid_new_blocked_pairs = original
 
 
 def _remove_postcodes(source: duckdb.DuckDBPyRelation) -> duckdb.DuckDBPyRelation:
@@ -393,13 +453,15 @@ def _index_bytes(folder: Path, mode: _BlockingMode) -> int:
         word = sum((folder / name).stat().st_size for name in _MINHASH_FILES)
         if mode == "W":
             return word
-        # Medium never reads the prefix index, so it is excluded from its storage.
-        return word + sum(
+        # Stored bytes before any lookup cap; medium and lean arms skip word MinHash.
+        skip = () if _LEAN_ARMS.get(mode, {}).get("prefix", True) else ("prefix-",)
+        hybrid = sum(
             meta["size_bytes"]
             for name, meta in files.items()
             if name.startswith(f"{_HYBRID_DIRNAME}/")
-            and not (mode == "medium" and Path(name).name.startswith("prefix-"))
+            and not Path(name).name.startswith(skip)
         )
+        return hybrid + (0 if mode == "medium" or mode in _LEAN_ARMS else word)
     except (OSError, KeyError) as exc:
         raise ValueError(
             "Required retrieval sidecar files are missing; rebuild them."
@@ -625,6 +687,7 @@ def main() -> None:
                     "hybrid_policy": hybrid.get("policy_id"),
                     "hybrid_directory": hybrid.get("directory"),
                     "index_bytes": _index_bytes(args.canonical, args.mode),
+                    "lean_policy": _LEAN_ARMS.get(args.mode),
                 },
                 measure_pairs=not args.timing_only,
                 audit_national=load_prepared_canonical_data(args.canonical, con).addresses
@@ -636,20 +699,21 @@ def main() -> None:
             run_id = (
                 f"h32-{args.mode}-{args.postcodes}-{label}-{generate_benchmark_run_id()}"
             )
-            result = run_single_dataset(
-                con,
-                args.dataset,
-                str(args.canonical),
-                [ExactMatchStage(True), PeeledAddressStage(), splink],
-                run_id=run_id,
-                persist_results=True,
-                canonical_address_filter=canonical_filter,
-                comparison_baseline_run_id=args.baseline,
-                matching_num_chunks=args.matching_chunks,
-                filter_out_missing_uprns=True,
-                run_mode=run_mode,
-                _blocking_experiment=experiment,
-            )
+            with _lean_hybrid(args.mode):
+                result = run_single_dataset(
+                    con,
+                    args.dataset,
+                    str(args.canonical),
+                    [ExactMatchStage(True), PeeledAddressStage(), splink],
+                    run_id=run_id,
+                    persist_results=True,
+                    canonical_address_filter=canonical_filter,
+                    comparison_baseline_run_id=args.baseline,
+                    matching_num_chunks=args.matching_chunks,
+                    filter_out_missing_uprns=True,
+                    run_mode=run_mode,
+                    _blocking_experiment=experiment,
+                )
             print(result.persisted_run)
             print(json.dumps(experiment.metrics, indent=2))
         print(f"Elapsed seconds: {perf_counter() - start:.2f}")
