@@ -205,6 +205,24 @@ matcher = AddressMatcher(
 
 For guidance on choosing Splink thresholds, see [here](choosing_a_matching_threshold.md).
 
+### Balanced vs precision modes
+
+Choose a profile based on which is more costly for your data: leaving an
+address unmatched or reporting it against the wrong property.
+
+- **Balanced** (`"balanced"`, the default) matches more addresses. Start here
+  if you want broad coverage and can review questionable matches.
+- **Precision** (`"precision"`) aims to return fewer wrong matches. Choose it
+  when a wrong match is more costly, and expect more addresses to be left
+  unmatched.
+
+```python
+SplinkStage(acceptance_profile="precision")
+```
+
+With the bundled model, precision can leave an address unmatched that
+balanced would match, but it never substitutes a different property.
+Matches already made by earlier stages are unaffected.
 
 ## Stage API docs
 

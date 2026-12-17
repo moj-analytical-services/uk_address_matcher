@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Collection, Iterator
-from contextlib import closing
+from contextlib import AbstractContextManager, closing
 from pathlib import Path
 from shutil import rmtree
 from tempfile import TemporaryDirectory
@@ -13,12 +13,15 @@ from duckdb import DuckDBPyConnection, DuckDBPyRelation
 from uk_address_matcher.cleaning.local_keys import prepare_canonical_local_keys
 from uk_address_matcher.cleaning.materialisation import (
     _CanonicalIntermediates,
+    _drop_materialised_relation,
     _input_has_collation,
+    _materialise_relation,
     _parquet_preserves_type,
 )
 from uk_address_matcher.cleaning.pipelines import (
     QUEUE_FOR_TF_DERIVATION,
     QUEUE_INVERTED_INDEX_SELF,
+    _classify_numericless,
     _clean_data_pre_term_frequencies,
     _clean_data_using_precomputed_rel_tok_freq,
     _create_term_frequency_tables,
@@ -26,9 +29,9 @@ from uk_address_matcher.cleaning.pipelines import (
     _register_inverted_index_table,
 )
 from uk_address_matcher.cleaning.steps.inverted_index import (
+    BASE_POSTING_CAP,
     DEFAULT_INDEXING_STRATEGIES,
     DEFAULT_INVERTED_INDEX_LOOKUP_STRATEGIES,
-    MESSY_INVERTED_INDEX_LOOKUP_STRATEGIES,
     TRIGRAM_SINGLETON_DISTRICT_INDEX,
     InvertedIndexLookupStrategy,
     PhysicalIndexStrategy,
@@ -37,6 +40,12 @@ from uk_address_matcher.cleaning.steps.inverted_index import (
     _derive_district_singleton_trigrams,
     _derive_keys_for_strategy,
     _lookup_keys_in_inverted_index,
+    _messy_lookup_strategies,
+)
+from uk_address_matcher.cleaning.steps.minhash import (
+    _WORD_MINHASH_CONFIG,
+    _build_word_minhash,
+    _WordMinHashConfig,
 )
 from uk_address_matcher.cleaning.steps.roadlike_places import (
     _prepare_roadlike_place_input,
@@ -45,6 +54,7 @@ from uk_address_matcher.cleaning.steps.roadlike_places import (
     roadlike_place_prepared_candidate_sources_sql,
     roadlike_place_prepared_candidate_sql,
 )
+from uk_address_matcher.cleaning.steps.term_frequencies import _annotate_locality_endings
 from uk_address_matcher.cleaning.steps.token_parsing import (
     _derive_distinguishing_token_components,
     _separate_distinguishing_start_tokens_from_with_respect_to_adjacent_records,
@@ -59,6 +69,7 @@ from uk_address_matcher.logging.progress import (
     _ProgressBar,
     resolve_progress_mode,
 )
+from uk_address_matcher.run_modes import _DEFAULTS, _RunProfile
 from uk_address_matcher.sql_pipeline.helpers import (
     _drop_table_and_registered_aliases,
     _uid,
@@ -83,48 +94,6 @@ DISTINGUISHING_FEATURE_COLUMNS = (
     "distinguishing_lexical_tokens",
     "distinguishing_token_parts",
 )
-
-
-def _materialise_relation(
-    con: DuckDBPyConnection,
-    relation: DuckDBPyRelation,
-    table_name: str,
-    *,
-    _storage: _CanonicalIntermediates | None = None,
-    append: bool = False,
-    temporary: bool = False,
-    partition_by: str | None = None,
-    order_by: str | None = None,
-) -> DuckDBPyRelation:
-    if not append:
-        _drop_materialised_relation(con, table_name, _storage)
-    if _storage is not None:
-        return _storage.write(
-            relation,
-            table_name,
-            append=append,
-            partition_by=partition_by,
-            order_by=order_by,
-        )
-    if append:
-        relation.insert_into(table_name)
-    else:
-        temporary_sql = "TEMPORARY " if temporary else ""
-        con.execute(
-            f"CREATE {temporary_sql}TABLE {table_name} AS {relation.sql_query()}"
-        ).fetchall()
-    return con.table(table_name)
-
-
-def _drop_materialised_relation(
-    con: DuckDBPyConnection,
-    table_name: str,
-    _storage: _CanonicalIntermediates | None = None,
-) -> None:
-    if _storage is not None:
-        _storage.drop(table_name)
-    else:
-        _drop_table_and_registered_aliases(con, table_name)
 
 
 def _drop_tables_with_prefix(
@@ -510,11 +479,12 @@ def derive_roadlike_places(
     to a whole number of fallback groups. `num_of_chunks`, when supplied, takes
     precedence and divides whole fallback groups across at most that many batches.
     """
-    catalogue, _, _ = _derive_postcode_features(
+    catalogue, _, _, _ = _derive_postcode_features(
         canonical_address_table,
         con,
         output_path,
         include_local_keys=False,
+        include_district_endings=False,
         postcode_districts=postcode_districts,
         num_of_chunks=num_of_chunks,
         postcode_districts_per_batch=postcode_districts_per_batch,
@@ -532,6 +502,7 @@ def _derive_postcode_features(
     *,
     include_local_keys: bool,
     include_road_catalogue: bool = True,
+    include_district_endings: bool = True,
     singleton_trigram_index: DuckDBPyRelation | None = None,
     postcode_districts: Collection[str] | None = None,
     num_of_chunks: int | None = None,
@@ -540,6 +511,7 @@ def _derive_postcode_features(
     show_progress: ShowProgress = "auto",
     _storage: _CanonicalIntermediates | None = None,
 ) -> tuple[
+    DuckDBPyRelation | None,
     DuckDBPyRelation | None,
     DuckDBPyRelation | None,
     DuckDBPyRelation | None,
@@ -553,6 +525,8 @@ def _derive_postcode_features(
         required_columns.add("ukam_address_id")
     if include_road_catalogue:
         required_columns.add("numeric_tokens")
+    if include_district_endings:
+        required_columns.add("clean_full_address_tokens")
     missing_columns = sorted(required_columns.difference(canonical_address_table.columns))
     if missing_columns:
         raise ValueError(
@@ -596,6 +570,7 @@ def _derive_postcode_features(
     uid = _uid()
     candidate_sources_table = f"__ukam_roadlike_candidate_sources_{uid}"
     catalogue_table = f"__ukam_roadlike_places_{uid}"
+    district_endings_table = f"__ukam_district_endings_{uid}"
     local_key_table = f"__ukam_local_key_features_{uid}"
     singleton_table = f"__ukam_district_singleton_trigrams_{uid}"
     updated_index_table = f"__ukam_district_singleton_index_{uid}"
@@ -611,6 +586,8 @@ def _derive_postcode_features(
         batch_columns.insert(0, "ukam_address_id")
     if include_road_catalogue:
         batch_columns.append("numeric_tokens")
+    if include_district_endings:
+        batch_columns.append("clean_full_address_tokens[-2:] AS final_two_tokens")
     narrow_source = con.sql(f"""
         SELECT {", ".join(batch_columns)}
         FROM ({road_catalogue_source.sql_query()}) AS canonical
@@ -643,6 +620,40 @@ def _derive_postcode_features(
                         enabled=progress_mode == "auto",
                     )
                 batch_rows = batch_input.count("*").fetchall()[0][0]
+                if include_district_endings:
+                    district_endings = con.sql(f"""
+                        WITH eligible AS (
+                            SELECT unique_id AS uprn, final_two_tokens,
+                                split_part(postcode, ' ', 1) AS district
+                            FROM ({batch_input.sql_query()}) AS postcode_batch
+                            WHERE unique_id IS NOT NULL AND regexp_full_match(
+                                postcode, '[A-Z]{{1,2}}[0-9][A-Z0-9]? [0-9][A-Z]{{2}}'
+                            )
+                        ),
+                        population AS (
+                            SELECT district, count(DISTINCT uprn) AS n
+                            FROM eligible GROUP BY district HAVING n >= 100
+                        ),
+                        support AS (
+                            SELECT district, token, count(DISTINCT uprn) AS k
+                            FROM eligible SEMI JOIN population USING (district)
+                            CROSS JOIN unnest(final_two_tokens) AS t(token)
+                            WHERE regexp_full_match(token, '[A-Z]{{3,}}')
+                            GROUP BY district, token
+                        )
+                        SELECT district, list(token ORDER BY token) AS endings
+                        FROM support JOIN population USING (district)
+                        WHERE 4 * k > 3 * n
+                        GROUP BY district
+                    """)
+                    _materialise_relation(
+                        con,
+                        district_endings,
+                        district_endings_table,
+                        _storage=_storage,
+                        append=batch_index > 0,
+                        temporary=True,
+                    )
                 if singleton_trigram_index is not None:
                     singletons = create_sql_pipeline(
                         con,
@@ -725,6 +736,7 @@ def _derive_postcode_features(
                     total_chunks=total_batches,
                 )
         if singleton_trigram_index is not None:
+            # Medium runs still need district fallbacks for global postings over 20.
             updated_inverted_index = _materialise_relation(
                 con,
                 con.sql(f"""
@@ -740,6 +752,7 @@ def _derive_postcode_features(
                     ANTI JOIN (
                         SELECT key FROM existing_index
                         WHERE index_strategy = 'trigram'
+                          AND len(unique_ids) <= {BASE_POSTING_CAP}
                     ) AS global_trigrams
                         ON singleton.phrase = global_trigrams.key
                 """),
@@ -756,6 +769,7 @@ def _derive_postcode_features(
     except BaseException:
         _drop_materialised_relation(con, local_key_table, _storage)
         _drop_materialised_relation(con, catalogue_table, _storage)
+        _drop_materialised_relation(con, district_endings_table, _storage)
         _drop_materialised_relation(con, updated_index_table, _storage)
         raise
     finally:
@@ -773,6 +787,7 @@ def _derive_postcode_features(
         con.table(catalogue_table) if include_road_catalogue else None,
         con.table(local_key_table) if include_local_keys else None,
         updated_inverted_index,
+        con.table(district_endings_table) if include_district_endings else None,
     )
 
 
@@ -1140,6 +1155,25 @@ def _derive_term_frequencies_from_precleaned(
     con.sql(f"DROP TABLE IF EXISTS {result_table}")
     con.sql(tf_sql).create(result_table)
     return con.table(result_table)
+
+
+def _derive_word_minhash(
+    cleaned_addresses: DuckDBPyRelation,
+    con: DuckDBPyConnection,
+    *,
+    num_of_chunks: int,
+    native_storage: bool = False,
+    config: _WordMinHashConfig = _WORD_MINHASH_CONFIG,
+) -> AbstractContextManager[tuple[DuckDBPyRelation, DuckDBPyRelation, dict[str, object]]]:
+    aliases = cleaned_addresses.count("*").fetchall()[0][0]
+    return _build_word_minhash(
+        cleaned_addresses,
+        con,
+        aliases=aliases,
+        chunk_size=_calculate_chunk_size(aliases, num_of_chunks),
+        native_storage=native_storage,
+        config=config,
+    )
 
 
 def _index_keys_have_collation(con: DuckDBPyConnection, keys: DuckDBPyRelation) -> bool:
@@ -1702,6 +1736,8 @@ def prepare_data_for_matching(
     derive_distinguishing_wrt_adjacent_records: bool = False,
     *,
     dataset_role: Literal["messy", "canonical"] | None = None,
+    _district_endings: DuckDBPyRelation | None = None,
+    _profile: _RunProfile | None = None,
     _precleaned_addresses: bool = False,
     _drop_columns: Collection[str] = (),
     _owned_chunks: dict[str, int] | None = None,
@@ -1732,6 +1768,8 @@ def prepare_data_for_matching(
             tokens relative to adjacent records.
         dataset_role: Optional role hint used to make output table names more
             descriptive in DuckDB catalogs. Use ``"canonical"`` or ``"messy"``.
+        _district_endings: Canonical district profile used for source locality
+            annotations. Missing or invalid source postcodes use the global vocabulary.
         debug_options: Optional debug configuration for pipeline execution.
             Note: Debug options are only applied on the first iteration to avoid
             excessive logging output.
@@ -1806,7 +1844,8 @@ def prepare_data_for_matching(
         else "clean_full_address"
     )
 
-    if derive_distinguishing_wrt_adjacent_records:
+    profile = _DEFAULTS if _profile is None else _profile
+    if derive_distinguishing_wrt_adjacent_records and profile.adjacent_distinguishing:
         try:
             logger.debug("Deriving adjacent-record distinguishing tokens")
             distinguishing_table_name = f"__ukam_distinguishing_tokens_{uid}"
@@ -1833,12 +1872,12 @@ def prepare_data_for_matching(
         lookup_strategies = _inverted_index_strategies
         if lookup_strategies is None:
             lookup_strategies = (
-                MESSY_INVERTED_INDEX_LOOKUP_STRATEGIES
+                _messy_lookup_strategies(profile)
                 if dataset_role == "messy"
                 else DEFAULT_INVERTED_INDEX_LOOKUP_STRATEGIES
             )
 
-        inverted_index_stages = (
+        additional_stages = (
             [
                 _lookup_keys_in_inverted_index(
                     lookup_strategies,
@@ -1848,6 +1887,17 @@ def prepare_data_for_matching(
             if inv_idx_table_name is not None
             else list(QUEUE_INVERTED_INDEX_SELF)
         )
+        if dataset_role == "messy" and profile.postcode_features:
+            additional_stages.append(
+                _annotate_locality_endings(
+                    district_endings_sql=(
+                        _district_endings.sql_query()
+                        if _district_endings is not None
+                        else None
+                    ),
+                    token_column=token_column,
+                )
+            )
 
         chunk_size = _calculate_chunk_size(total_rows, num_of_chunks)
         total_chunks = (total_rows + chunk_size - 1) // chunk_size
@@ -1910,12 +1960,11 @@ def prepare_data_for_matching(
                 WHERE cleaned.ukam_address_id BETWEEN {first_id} AND {last_id}
             """)
 
-            # Process chunk: apply term frequencies + inverted index blocking in one pass
             processed_chunk = _clean_data_using_precomputed_rel_tok_freq(
                 chunk_query,
                 con=con,
                 pre_cleaned_addresses=True,
-                additional_stages=inverted_index_stages,
+                additional_stages=additional_stages,
                 debug_options=debug_options if chunk_index == 0 else None,
                 narrow_post_tf=True,
             )
@@ -1998,7 +2047,8 @@ def prepare_data_for_matching(
 
     logger.debug("Prepared address table finalized")
 
-    return con.table(processed_table)
+    prepared = con.table(processed_table)
+    return _classify_numericless(con, prepared) if dataset_role == "messy" else prepared
 
 
 __all__ = [

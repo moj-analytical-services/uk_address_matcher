@@ -74,6 +74,30 @@ Use `uv` for local development commands, such as `uv sync` and
 [development notes](readme.md#development) and
 [security checks](security/README.md) for further setup guidance.
 
+`uv run pytest` runs the normal suite, including core matcher and analysis tests.
+It excludes the specialist `labelling`, `benchmarking` and `model_training`
+suites. These run in separate CI workflows when their tooling, tests or shared
+test configuration change. To run them locally:
+
+```sh
+uv run pytest -m labelling tests/labelling
+uv run pytest -m benchmarking
+uv run --group model-training pytest -o addopts="" -m model_training
+```
+
+Set `RUN_LABELLING_BROWSER_TESTS=1` with Chromium installed to include the labelling
+browser tests. To run everything together, use the deterministic checks in the
+[AI lint skill](.github/skills/ai-lint/SKILL.md).
+
+Use `e2e` for complete application workflows and `slow` for expensive tests
+identified with `pytest --durations=25`. The normal suite includes both; the
+Python and DuckDB compatibility jobs skip them. A custom `-m` replaces the
+default selection. For a quicker local run, use:
+
+```sh
+uv run pytest -m "not labelling and not benchmarking and not model_training and not e2e and not slow"
+```
+
 PR workflows from external forks require approval before they run. This approval
 allows CI to execute; it is not approval to merge or permission to change
 maintainer-owned security controls. Do not disable checks or change security

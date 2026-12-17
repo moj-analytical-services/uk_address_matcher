@@ -71,10 +71,11 @@ def test_relation_marker_reranker_prefers_target_over_anchor_only_candidate():
         )
     """)
 
-    result = improve_predictions_using_relation_markers(
+    reranked_sql = improve_predictions_using_relation_markers(
         df_predict=predictions,
         con=con,
-    ).df()
+    ).sql_query()
+    result = con.sql(f"SELECT * FROM ({reranked_sql})").df()
 
     scores = dict(zip(result["unique_id_l"], result["match_weight"]))
     assert scores["target"] > scores["anchor"]

@@ -1,4 +1,5 @@
 import logging
+from pathlib import Path
 from unittest.mock import patch
 
 import duckdb
@@ -7,6 +8,11 @@ import pytest
 # Keep verbose dependency logs out of test output.
 logging.getLogger("splink").setLevel(logging.ERROR)
 logging.getLogger("sqlglot").setLevel(logging.WARNING)
+
+
+def pytest_itemcollected(item: pytest.Item) -> None:
+    if item.path.is_relative_to(Path(__file__).parent / "labelling"):
+        item.add_marker(pytest.mark.labelling)
 
 
 def _test_calculate_chunk_size(total_records: int, num_of_chunks: int) -> int:

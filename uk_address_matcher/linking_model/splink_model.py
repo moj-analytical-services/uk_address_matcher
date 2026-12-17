@@ -16,7 +16,9 @@ from duckdb import (
 from splink import DuckDBAPI, Linker, SettingsCreator, block_on
 from sqlglot import exp, parse_one
 
+from uk_address_matcher.cleaning.local_keys import _ensure_local_key_evidence
 from uk_address_matcher.cleaning.materialisation import _parquet_preserves_type
+from uk_address_matcher.cleaning.pipelines import _classify_numericless
 from uk_address_matcher.cleaning.rehydration.token_views import (
     _distinguishing_lexical_tokens_expression,
     _distinguishing_token_parts_view_expressions,
@@ -32,7 +34,10 @@ from uk_address_matcher.sql_pipeline.helpers import (
 )
 
 
-def _get_model_settings_dict(*, include_directional_premise_roles: bool = False):
+def _get_model_settings_dict(
+    *,
+    include_directional_premise_roles: bool = False,
+):
     """Load Splink settings, keeping the directional experiment opt-in."""
     with (
         pkg_resources.files("uk_address_matcher.data")
@@ -173,14 +178,31 @@ def _align_name_words_columns(
     df_addresses_to_match: DuckDBPyRelation,
     df_addresses_to_search_within: DuckDBPyRelation,
 ) -> tuple[DuckDBPyRelation, DuckDBPyRelation]:
-    """Project the first six cleaned tokens for name comparisons."""
+    """Project the existing name prefix and a role-normalised lexical prefix."""
 
     def add_name_words(relation: DuckDBPyRelation) -> DuckDBPyRelation:
-        if "name_words" in relation.columns:
-            return relation
-        return relation.select(
-            "*, list_slice(clean_full_address_tokens, 1, 6) AS name_words"
-        )
+        if "name_words" not in relation.columns:
+            relation = relation.select(
+                "*, list_slice(clean_full_address_tokens, 1, 6) AS name_words"
+            )
+        if "role_name_words" not in relation.columns:
+            tokens = (
+                "string_split(clean_full_address, ' ')"
+                if "clean_full_address" in relation.columns
+                else "clean_full_address_tokens"
+            )
+            relation = relation.select(f"""
+                *, list_slice(list_filter(
+                    {tokens},
+                    lambda w: regexp_full_match(w, '[A-Z]{{2,}}')
+                        AND w NOT IN (
+                            'THE', 'FLAT', 'UNIT', 'APARTMENT', 'ROOM', 'FLOOR',
+                            'FIRST', 'SECOND', 'THIRD', 'GROUND', 'UPPER',
+                            'LOWER', 'BASEMENT'
+                        )
+                ), 1, 3) AS role_name_words
+            """)
+        return relation
 
     return add_name_words(df_addresses_to_match), add_name_words(
         df_addresses_to_search_within
@@ -395,22 +417,10 @@ def _align_postcode_name_columns(
     df_addresses_to_match: DuckDBPyRelation,
     df_addresses_to_search_within: DuckDBPyRelation,
 ) -> tuple[DuckDBPyRelation, DuckDBPyRelation]:
-    """Add neutral typed evidence fields where prepared inputs lack them."""
-    for column, expression in (
-        ("lk_level_by_alias", "MAP([]::VARCHAR[], []::INTEGER[])"),
-        ("lk_anchor_uprns", "[]::VARCHAR[]"),
-        ("lk_word_support_by_uprn", "MAP([]::VARCHAR[], []::INTEGER[])"),
-        ("lk_eligible", "false"),
-    ):
-        if column not in df_addresses_to_match.columns:
-            df_addresses_to_match = df_addresses_to_match.select(
-                f"*, {expression} AS {column}"
-            )
-        if column not in df_addresses_to_search_within.columns:
-            df_addresses_to_search_within = df_addresses_to_search_within.select(
-                f"*, {expression} AS {column}"
-            )
-    return df_addresses_to_match, df_addresses_to_search_within
+    return (
+        _ensure_local_key_evidence(df_addresses_to_match),
+        _ensure_local_key_evidence(df_addresses_to_search_within),
+    )
 
 
 def _get_linker(
@@ -580,6 +590,14 @@ def _get_linker(
                     "this model."
                 )
 
+    if "is_numericless" not in df_addresses_to_match.columns:
+        df_addresses_to_match = _classify_numericless(con, df_addresses_to_match)
+    if "is_numericless" not in df_addresses_to_search_within.columns:
+        # Splink needs a shared schema; only the incoming side is classified.
+        df_addresses_to_search_within = df_addresses_to_search_within.project(
+            "*, FALSE AS is_numericless"
+        )
+
     df_addresses_to_match, df_addresses_to_search_within = _align_postcode_name_columns(
         df_addresses_to_match, df_addresses_to_search_within
     )
@@ -731,12 +749,13 @@ def _get_linker(
         )
 
     if not include_full_postcode_block:
-        brs = [
-            br
-            for br in brs
-            if br["blocking_rule"]
-            != block_on("postcode").get_blocking_rule("duckdb").blocking_rule_sql
-        ]
+        postcode_rule_sql = (
+            block_on("postcode").get_blocking_rule("duckdb").blocking_rule_sql
+        )
+        filtered_rules = [br for br in brs if br["blocking_rule"] != postcode_rule_sql]
+        # An empty rule list would make Splink compare every pair.
+        if filtered_rules or additional_blocking_rules or using_bundled_settings:
+            brs = filtered_rules
 
     if not include_outside_postcode_block:
         brs = [block_on("postcode").get_blocking_rule("duckdb").as_dict()]

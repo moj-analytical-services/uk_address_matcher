@@ -265,6 +265,50 @@ def test_first_pass_normalises_unicode_punctuation_and_spacing(duck_con):
     ]
 
 
+def test_first_pass_expands_ground_floor_and_guarded_spelled_flat_numbers(duck_con):
+    input_rel = duck_con.sql(
+        """
+        SELECT * FROM (VALUES
+            ('G/F 18 SAMPLE STREET', 'GROUND FLOOR 18 SAMPLE STREET'),
+            ('GFL 18 SAMPLE STREET', 'GROUND FLOOR 18 SAMPLE STREET'),
+            ('FLAT G/F 18 SAMPLE STREET',
+             'FLAT GROUND FLOOR 18 SAMPLE STREET'),
+            ('FLAT (GFL) 18 SAMPLE STREET',
+             'FLAT GROUND FLOOR 18 SAMPLE STREET'),
+            ('FLAT ONE 18 SAMPLE STREET', 'FLAT 1 18 SAMPLE STREET'),
+            ('APARTMENT TWO AT 18 SAMPLE STREET',
+             'APARTMENT 2 AT 18 SAMPLE STREET'),
+            ('FLAT ONE THE OAK HOUSE 18 SAMPLE STREET',
+             'FLAT ONE THE OAK HOUSE 18 SAMPLE STREET')
+        ) AS t(clean_full_address, expected)
+        """
+    )
+    pipeline = create_sql_pipeline(
+        con=duck_con,
+        input_rel=input_rel,
+        stage_specs=[_clean_address_string_first_pass],
+    )
+
+    assert pipeline.run().project("clean_full_address, expected").fetchall() == [
+        ("GROUND FLOOR 18 SAMPLE STREET", "GROUND FLOOR 18 SAMPLE STREET"),
+        ("GROUND FLOOR 18 SAMPLE STREET", "GROUND FLOOR 18 SAMPLE STREET"),
+        (
+            "FLAT GROUND FLOOR 18 SAMPLE STREET",
+            "FLAT GROUND FLOOR 18 SAMPLE STREET",
+        ),
+        (
+            "FLAT GROUND FLOOR 18 SAMPLE STREET",
+            "FLAT GROUND FLOOR 18 SAMPLE STREET",
+        ),
+        ("FLAT 1 18 SAMPLE STREET", "FLAT 1 18 SAMPLE STREET"),
+        ("APARTMENT 2 AT 18 SAMPLE STREET", "APARTMENT 2 AT 18 SAMPLE STREET"),
+        (
+            "FLAT ONE THE OAK HOUSE 18 SAMPLE STREET",
+            "FLAT ONE THE OAK HOUSE 18 SAMPLE STREET",
+        ),
+    ]
+
+
 def test_first_pass_strips_latin_accents(duck_con):
     input_rel = duck_con.sql(
         """
@@ -666,6 +710,42 @@ def test_floor_abbreviations_and_attached_identifiers_are_normalised(duck_con):
         "flat": "FLAT 10A 270 EXAMPLE ROAD",
     }
     assert rows["apartment"][1] == rows["flat"][1] == "10A"
+
+
+def test_full_cleaning_queue_splits_compact_number_markers(duck_con):
+    input_rel = duck_con.sql("""
+        SELECT * FROM (VALUES
+            ('no2', 'NO2 FABLE ROAD', 'ZZ1 1ZZ'),
+            ('no12a', 'NO12A FABLE ROAD', 'ZZ1 1ZZ'),
+            ('dotted', 'NO.2 FABLE ROAD', 'ZZ1 1ZZ'),
+            ('embedded', 'ANNO2 FABLE ROAD', 'ZZ1 1ZZ'),
+            ('number2', 'NUMBER2 FABLE ROAD', 'ZZ1 1ZZ'),
+            ('number12a', 'NUMBER12A FABLE ROAD', 'ZZ1 1ZZ'),
+            ('embedded_number', 'ANUMBER2 FABLE ROAD', 'ZZ1 1ZZ')
+        ) AS rows(unique_id, address_concat, postcode)
+    """)
+    pipeline = create_sql_pipeline(
+        con=duck_con,
+        input_rel=input_rel,
+        stage_specs=QUEUE_CLEAN_FULL_ADDRESS,
+    )
+
+    rows = (
+        pipeline.run()
+        .project("unique_id, clean_full_address, clean_full_address_tokens")
+        .order("unique_id")
+        .fetchall()
+    )
+
+    assert rows == [
+        ("dotted", "NO 2 FABLE ROAD", ["NO", "2", "FABLE", "ROAD"]),
+        ("embedded", "ANNO2 FABLE ROAD", ["ANNO2", "FABLE", "ROAD"]),
+        ("embedded_number", "ANUMBER2 FABLE ROAD", ["ANUMBER2", "FABLE", "ROAD"]),
+        ("no12a", "NO 12A FABLE ROAD", ["NO", "12A", "FABLE", "ROAD"]),
+        ("no2", "NO 2 FABLE ROAD", ["NO", "2", "FABLE", "ROAD"]),
+        ("number12a", "NUMBER 12A FABLE ROAD", ["NUMBER", "12A", "FABLE", "ROAD"]),
+        ("number2", "NUMBER 2 FABLE ROAD", ["NUMBER", "2", "FABLE", "ROAD"]),
+    ]
 
 
 def test_numeric_room_identifiers_are_promoted_safely(duck_con):
