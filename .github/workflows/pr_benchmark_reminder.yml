@@ -23,24 +23,16 @@ jobs:
 
     steps:
       - name: Write benchmark reminder to job summary
-        env:
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
         run: |
-          printf '%s\n' \
-            '## 🚨 Benchmark Check Required Before Merge' \
-            '' \
-            'Before merging this PR, make sure that you run the following check to test for performance regression:' \
-            '' \
-            '```bash' \
-            "bash ./dev_scripts/shell/compare_commits.sh \\" \
-            "  -b ${PR_BASE_REF} \\" \
-            "  -c ${PR_HEAD_SHA} \\" \
-            '  -d rhondda,aberdeenshire,hackney,mid_sussex' \
-            '```' \
-            '' \
-            'This summary is regenerated whenever a new commit triggers this workflow.' \
-            '' \
-            '> [!NOTE]' \
-            '> If you have changed the cleaning, you will need to rerun cleaning prep in order to test these changes successfully.' \
-            >> "$GITHUB_STEP_SUMMARY"
+          cat >> "$GITHUB_STEP_SUMMARY" <<'MARKDOWN'
+          ## 🚨 Benchmark Check Required Before Merge
+
+          Before merging, compare the PR against a persisted baseline using `benchmarking/run_benchmarking.py`.
+          Use the same configuration on both revisions for `rhondda`, `aberdeenshire`, `hackney`, and `mid_sussex`.
+          Set `COMPARISON_BASELINE_RUN_ID` to the baseline run ID when running the PR benchmark.
+
+          This summary is regenerated whenever a new commit triggers this workflow.
+
+          > [!NOTE]
+          > If you have changed the cleaning, you will need to rerun cleaning prep in order to test these changes successfully.
+          MARKDOWN

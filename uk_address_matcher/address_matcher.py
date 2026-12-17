@@ -4,6 +4,7 @@ import logging
 import re
 import time
 from collections.abc import Callable
+from contextlib import ExitStack
 from copy import copy
 from functools import partial
 from pathlib import Path
@@ -11,16 +12,18 @@ from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Optional, Union
 
 from uk_address_matcher.cleaning.chunking_strategies import (
+    DISTINGUISHING_FEATURE_COLUMNS,
     _add_canonical_road_blocking_keys,
+    _derive_postcode_features,
+    _derive_word_minhash,
+    _materialise_relation,
     derive_inverted_index,
-    derive_roadlike_places,
     derive_term_frequencies_table,
     prepare_data_for_matching,
 )
 from uk_address_matcher.cleaning.materialisation import _parquet_preserves_type
-from uk_address_matcher.cleaning.steps.inverted_index import (
-    MESSY_INVERTED_INDEX_LOOKUP_STRATEGIES,
-)
+from uk_address_matcher.cleaning.steps.inverted_index import _physical_indexes
+from uk_address_matcher.cleaning.steps.minhash import _minhash_config, _WordMinHash
 from uk_address_matcher.cleaning.steps.roadlike_places import add_road_blocking_features
 from uk_address_matcher.helpers.canonical_inputs import (
     _normalise_address_dict,
@@ -47,7 +50,12 @@ from uk_address_matcher.logging.progress import (
     resolve_progress_mode,
 )
 from uk_address_matcher.post_linkage.match_result import MatchResult
-from uk_address_matcher.prepare_canonical import load_prepared_canonical_data
+from uk_address_matcher.prepare_canonical import (
+    _load_word_minhash_sidecar,
+    _read_preparation_options,
+    load_prepared_canonical_data,
+)
+from uk_address_matcher.run_modes import RunMode, _run_profile, _validate_preparation_mode
 from uk_address_matcher.sql_pipeline.helpers import (
     _drop_table_and_registered_aliases,
     _quote_identifier,
@@ -62,6 +70,8 @@ if TYPE_CHECKING:
     from uk_address_matcher.sql_pipeline.runner import DebugOptions
 
 logger = logging.getLogger("uk_address_matcher")
+
+_MINHASH_MATCHING_PROMOTED = False
 
 
 def _default_stages() -> list[MatchingStage]:
@@ -117,6 +127,8 @@ class AddressMatcher:
             ``"stages"`` logs only stage boundaries; ``"off"`` suppresses
             progress output.
         debug_options: Optional `DebugOptions` to control debug output and logging.
+        run_mode: Select ``"low"``, ``"medium"`` (default), or ``"high"``.
+            Prepared data can be used at its own mode or a cheaper mode.
 
     Examples:
         Simple matching:
@@ -182,8 +194,10 @@ class AddressMatcher:
         cleaning_num_chunks: int = 10,
         show_progress: ShowProgress = "auto",
         matching_num_chunks: int = 1,
+        run_mode: RunMode = "medium",
     ):
         self.con = con
+        self._profile = _run_profile(run_mode)
         self.stages = stages if stages is not None else _default_stages()
         self.debug_options = debug_options
         self.show_progress = resolve_progress_mode(show_progress)
@@ -230,6 +244,7 @@ class AddressMatcher:
         self._canonical_clean: duckdb.DuckDBPyRelation | None = None
         self._canonical_count: int | None = None
         self._roadlike_places: duckdb.DuckDBPyRelation | None = None
+        self._district_endings: duckdb.DuckDBPyRelation | None = None
         self._tf_table: duckdb.DuckDBPyRelation | None = None
         self._inverted_index_table_name: str | None = None
         self._messy_clean: duckdb.DuckDBPyRelation | None = None
@@ -275,21 +290,45 @@ class AddressMatcher:
             return None
         return self.con.table(self._inverted_index_table_name)
 
-    def _resolve_canonical_data(self) -> None:
+    def _resolve_canonical_data(self, minhash_workspace: ExitStack | None = None) -> None:
         """Loads or cleans canonical data depending on the input type."""
 
         self._canonical_count = None
         self._roadlike_places = None
+        self._district_endings = None
 
+        profile = self._profile
         if isinstance(self._raw_canonical, (str, Path)):
+            _validate_preparation_mode(
+                profile, _read_preparation_options(self._raw_canonical, self.con)
+            )
             logger.debug("Loading prepared canonical data from '%s'", self._raw_canonical)
             prepared = load_prepared_canonical_data(
                 self._raw_canonical,
                 self.con,
                 canonical_address_filter=self.canonical_address_filter,
+                _include_postcode_features=profile.postcode_features,
             )
             self._canonical_clean = prepared.addresses
+            disabled_columns = set()
+            if not profile.postcode_features:
+                disabled_columns.update(
+                    ("road_1_norm", "local_key_index", "local_key_tokens")
+                )
+            if not profile.adjacent_distinguishing:
+                disabled_columns.update(DISTINGUISHING_FEATURE_COLUMNS)
+            if excluded := disabled_columns.intersection(self._canonical_clean.columns):
+                self._canonical_clean = self._canonical_clean.project(
+                    f"* EXCLUDE ({', '.join(sorted(excluded))})"
+                )
             self._roadlike_places = prepared.roadlike_places
+            if prepared.district_endings is not None:
+                self._district_endings = _materialise_relation(
+                    self.con,
+                    prepared.district_endings,
+                    f"__ukam_district_endings_{_uid()}",
+                    temporary=True,
+                )
             self._tf_table = prepared.term_frequencies
             self._register_inverted_index(prepared.inverted_index)
             if (
@@ -328,17 +367,28 @@ class AddressMatcher:
                 term_frequency_lookup=self._tf_table,
                 derive_distinguishing_wrt_adjacent_records=True,
                 dataset_role="canonical",
+                _profile=profile,
                 debug_options=self.debug_options,
                 show_progress=self.show_progress,
             )
-            if any(isinstance(stage, SplinkStage) for stage in self.stages):
-                self._roadlike_places = derive_roadlike_places(
+            if profile.postcode_features:
+                (
+                    self._roadlike_places,
+                    _,
+                    _,
+                    self._district_endings,
+                ) = _derive_postcode_features(
                     self._canonical_clean,
                     self.con,
+                    include_local_keys=False,
+                    include_road_catalogue=any(
+                        isinstance(stage, SplinkStage) for stage in self.stages
+                    ),
                     num_of_chunks=self.cleaning_num_chunks,
                     debug_options=self.debug_options,
                     show_progress=self.show_progress,
                 )
+            if self._roadlike_places is not None:
                 self._canonical_clean = _add_canonical_road_blocking_keys(
                     self._canonical_clean,
                     self.con,
@@ -349,14 +399,43 @@ class AddressMatcher:
             inverted_index = derive_inverted_index(
                 self._canonical_clean,
                 con=self.con,
+                strategies=_physical_indexes(profile),
                 debug_options=self.debug_options,
                 show_progress=self.show_progress,
             )
             self._register_inverted_index(inverted_index)
 
-        for stage in self.stages:
-            if isinstance(stage, SplinkStage):
-                stage.roadlike_places = self._roadlike_places
+        splink_stages = [stage for stage in self.stages if isinstance(stage, SplinkStage)]
+        sidecar = None
+        if (
+            profile.minhash_bands
+            and (profile.minhash_matching or _MINHASH_MATCHING_PROMOTED)
+            and any(stage._include_outside_postcode_block for stage in splink_stages)
+        ):
+            config = _minhash_config(profile)
+            if isinstance(self._raw_canonical, (str, Path)):
+                sidecar = _load_word_minhash_sidecar(
+                    self._raw_canonical, self.con, config=config
+                )
+            elif profile.minhash_matching and minhash_workspace is not None:
+                words, postings, manifest = minhash_workspace.enter_context(
+                    _derive_word_minhash(
+                        self._canonical_clean,
+                        self.con,
+                        num_of_chunks=self.cleaning_num_chunks,
+                        config=config,
+                    )
+                )
+                bits = manifest["word_id_bits"]
+                assert isinstance(bits, int)
+                sidecar = _WordMinHash(words, postings, bits, config)
+            else:
+                raise ValueError("MinHash blocking requires a prepared canonical folder.")
+        for stage in splink_stages:
+            stage._local_keys_enabled = profile.postcode_features
+            stage._word_minhash = (
+                sidecar if stage._include_outside_postcode_block else None
+            )
 
     def _resolve_messy_data(self, *, show_progress: ShowProgress | None = None) -> None:
         """Cleans messy data, reusing the canonical term frequencies and index."""
@@ -371,9 +450,10 @@ class AddressMatcher:
             # If nothing was loaded from disk, these will be None — but that's fine,
             term_frequency_lookup=self._tf_table,
             inverted_index=self._inverted_index,
-            _inverted_index_strategies=MESSY_INVERTED_INDEX_LOOKUP_STRATEGIES,
+            _profile=self._profile,
             inverted_index_n=self._canonical_count,
             dataset_role="messy",
+            _district_endings=self._district_endings,
             debug_options=self.debug_options,
             show_progress=self.show_progress if show_progress is None else show_progress,
         )
@@ -624,28 +704,32 @@ class AddressMatcher:
         completed = False
         output_directory = None
         try:
-            self._resolve_canonical_data()
-            if self.matching_num_chunks > 1:
-                result, stage_diagnostics, output_directory = self._match_chunks(
-                    started_at, chunks
-                )
-            else:
-                self._resolve_messy_data()
-            # The index is no longer needed once messy cleaning has finished.
-            if self._inverted_index_table_name is not None:
-                _drop_table_and_registered_aliases(
-                    self.con, self._inverted_index_table_name
-                )
-                self._inverted_index_table_name = None
-
-            if self.matching_num_chunks == 1:
-                result, stage_diagnostics = self._match_chunk(
-                    progress_callback=partial(
-                        report_stage, progress_mode=self.show_progress
+            with ExitStack() as minhash_workspace:
+                self._resolve_canonical_data(minhash_workspace)
+                if self.matching_num_chunks > 1:
+                    result, stage_diagnostics, output_directory = self._match_chunks(
+                        started_at, chunks
                     )
-                )
+                else:
+                    self._resolve_messy_data()
+                # The index is no longer needed once messy cleaning has finished.
+                if self._inverted_index_table_name is not None:
+                    _drop_table_and_registered_aliases(
+                        self.con, self._inverted_index_table_name
+                    )
+                    self._inverted_index_table_name = None
+
+                if self.matching_num_chunks == 1:
+                    result, stage_diagnostics = self._match_chunk(
+                        progress_callback=partial(
+                            report_stage, progress_mode=self.show_progress
+                        )
+                    )
             completed = True
         finally:
+            for stage in self.stages:
+                if isinstance(stage, SplinkStage):
+                    stage._word_minhash = None
             if not completed:
                 for stage in self.stages:
                     if isinstance(stage, SplinkStage):

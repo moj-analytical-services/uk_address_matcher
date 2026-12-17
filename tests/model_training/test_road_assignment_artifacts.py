@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 
 import duckdb
+import pytest
 
 from dev_scripts.model_training.additive_pairwise_road_assignment import (
     ADDITIVE_FEATURES,
@@ -19,6 +20,8 @@ from dev_scripts.model_training.road_assignment_artifacts import (
     prepared_candidate_sql,
     score_candidate_relation_sql,
 )
+
+pytestmark = pytest.mark.model_training
 
 
 def test_prepared_address_candidates_start_after_rightmost_numeric_token() -> None:

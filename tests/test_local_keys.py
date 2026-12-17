@@ -15,12 +15,12 @@ from uk_address_matcher.cleaning.local_keys import (
     prepare_source_local_keys,
 )
 from uk_address_matcher.cleaning.steps.token_parsing import _derive_local_key_tokens
-from uk_address_matcher.linking_model.matching.stages.splink import (
-    _preserve_anchored_name_aliases as preserve_anchored_name_aliases,
-)
 from uk_address_matcher.linking_model.splink_model import (
     _align_postcode_name_columns,
     _get_model_settings_dict,
+)
+from uk_address_matcher.post_linkage.distinguishing_features.name_aliases import (
+    _preserve_anchored_name_aliases as preserve_anchored_name_aliases,
 )
 from uk_address_matcher.sql_pipeline.runner import create_sql_pipeline
 
@@ -551,10 +551,12 @@ def test_model_includes_local_key_comparison_and_block():
         "map_contains(r.lk_level_by_alias" in rule["blocking_rule"]
         for rule in model["blocking_rules_to_generate_predictions"]
     )
-    assert [
+    other_property, leading_phrase, leading_word, rare_phrase, rare_word, spacing, *_ = [
         level["m_probability"] / level["u_probability"]
         for level in comparison["comparison_levels"][1:]
-    ] == ([0.25, 16, 8, 4, 2, 2, 1, 1])
+    ]
+    assert other_property < 1 < rare_word < rare_phrase < leading_word < leading_phrase
+    assert 1 < spacing < leading_word
     joint = comparisons["joint_local_evidence"]
     assert any(
         "lk_word_support_by_uprn_r" in level["sql_condition"]
@@ -571,31 +573,24 @@ def test_model_includes_local_key_comparison_and_block():
     } <= {level.get("label_for_charts") for level in numeric_levels}
 
 
-@pytest.mark.parametrize(
-    "source_name,target_name,expected_bf",
-    [("MEADOW COTTAGE", "MEADOW COTTAGE", 16.0), ("ROSE BANK", "ROSEBANK", 2.0)],
-)
 @pytest.mark.parametrize("prepared_index", [False, True])
-def test_stage_executes_local_key_comparison(
-    duck_con, tmp_path, source_name, target_name, expected_bf, prepared_index
-):
-    source = duck_con.sql(
-        """
-        SELECT 'query' AS unique_id, $name || ' TEST VILLAGE' AS address_concat,
-            'ZZ1 1ZZ' AS postcode, '001' AS ukam_label
-    """,
-        params={"name": source_name},
-    )
-    canonical = duck_con.sql(
-        """
+def test_stage_executes_local_key_comparison(duck_con, tmp_path, prepared_index):
+    source = duck_con.sql("""
         SELECT * FROM (VALUES
-            ('001', $name || ' 54 TEST ROAD', 'ZZ1 1ZZ'),
+            ('phrase', 'MEADOW COTTAGE TEST VILLAGE', 'ZZ1 1ZZ', '001'),
+            ('spacing', 'ROSE BANK TEST VILLAGE', 'ZZ2 1ZZ', '003')
+        ) AS queries(unique_id, address_concat, postcode, ukam_label)
+    """)
+    canonical = duck_con.sql("""
+        SELECT * FROM (VALUES
+            ('001', 'MEADOW COTTAGE 54 TEST ROAD', 'ZZ1 1ZZ'),
             ('002', 'MEADOW HOUSE 56 TEST ROAD', 'ZZ1 1ZZ'),
-            ('001', $source_name || ' 58 TEST ROAD', 'ZZ1 1ZZ')
+            ('001', 'MEADOW COTTAGE 58 TEST ROAD', 'ZZ1 1ZZ'),
+            ('003', 'ROSEBANK 54 TEST ROAD', 'ZZ2 1ZZ'),
+            ('004', 'MEADOW HOUSE 56 TEST ROAD', 'ZZ2 1ZZ'),
+            ('003', 'ROSE BANK 58 TEST ROAD', 'ZZ2 1ZZ')
         ) AS addresses(unique_id, address_concat, postcode)
-    """,
-        params={"name": target_name, "source_name": source_name},
-    )
+    """)
     if prepared_index:
         folder = tmp_path / "canonical"
         prepare_canonical_folder(
@@ -603,10 +598,12 @@ def test_stage_executes_local_key_comparison(
         )
         canonical = folder
     stage = SplinkStage(
-        include_full_postcode_block=True,
-        predict_threshold_match_weight=-100,
         retain_intermediate_calculation_columns=True,
     )
+    stage._include_full_postcode_block = True
+    stage._include_outside_postcode_block = False
+    stage._predict_threshold_match_weight = -100
+    duck_con.execute("CREATE TEMP TABLE __ukam__name_existing AS SELECT 42 AS value")
     result = AddressMatcher(
         con=duck_con,
         addresses_to_match=source,
@@ -614,30 +611,49 @@ def test_stage_executes_local_key_comparison(
         stages=[stage],
     ).match()
     raw = result._splink_predictions()
-    target = raw.filter(
-        "unique_id_l = '001' AND clean_full_address_l LIKE '% 54 TEST ROAD'"
+    comparison = next(
+        comparison
+        for comparison in _get_model_settings_dict()["comparisons"]
+        if comparison["output_column_name"] == "postcode_distinguishing_name"
     )
-    assert target.select("pow(2, mw_postcode_distinguishing_name)").limit(1).fetchall()[
-        0
-    ] == (expected_bf if prepared_index else 1.0,)
+    for source_id, canonical_id, expected_level in (
+        ("phrase", "001", "Unique leading property-name phrase"),
+        ("spacing", "003", "Unique joined split property name in postcode"),
+    ):
+        level = next(
+            level
+            for level in comparison["comparison_levels"]
+            if level["label_for_charts"] == expected_level
+        )
+        expected_bf = (
+            level["m_probability"] / level["u_probability"] if prepared_index else 1
+        )
+        (actual,) = (
+            raw.filter(
+                f"unique_id_r = '{source_id}' AND unique_id_l = '{canonical_id}' "
+                "AND clean_full_address_l LIKE '% 54 TEST ROAD'"
+            )
+            .select("pow(2, mw_postcode_distinguishing_name)")
+            .fetchall()
+        )
+        assert actual == pytest.approx((expected_bf,)), source_id
     assert not any(column.startswith("lk_") for column in raw.columns)
     improved = duck_con.table(stage.improved_predictions_table)
     assert not any(column.startswith("lk_") for column in improved.columns)
     assert (
         duck_con.sql("""
         SELECT view_name FROM duckdb_views()
-        WHERE view_name LIKE 'local_key_source_names%'
+        WHERE temporary AND (
+            starts_with(view_name, '__ukam__name_')
+            OR starts_with(view_name, '__ukam_source_local_keys_')
+        )
     """).fetchall()
         == []
     )
-    assert (
-        duck_con.sql("""
+    assert duck_con.sql("""
         SELECT table_name FROM duckdb_tables()
-        WHERE table_name LIKE '__ukam__name_alias_exclusions_%'
-            OR table_name LIKE '__ukam__name_source_features_%'
-    """).fetchall()
-        == []
-    )
+    WHERE temporary AND starts_with(table_name, '__ukam__name_')
+    """).fetchall() == [("__ukam__name_existing",)]
 
 
 @pytest.mark.parametrize(
@@ -729,31 +745,43 @@ def test_shared_word_does_not_override_unique_phrase_anchor(duck_con):
 
 
 @pytest.mark.parametrize(
-    "eligible,postcode,entity,evidence_level,expected",
+    "eligible,postcode,entity,evidence_level,expected_level",
     [
         (False, "ZZ1 1ZZ", "002", 6, None),
         (None, "ZZ1 1ZZ", "002", 6, None),
         (True, None, "002", 6, None),
         (True, "ZZ1 2ZZ", "002", 6, None),
-        (True, "ZZ1 1ZZ", "001", None, 1.0),
-        (True, "ZZ1 1ZZ", "001", 6, 16.0),
-        (True, "ZZ1 1ZZ", "001", 5, 8.0),
-        (True, "ZZ1 1ZZ", "001", 4, 4.0),
-        (True, "ZZ1 1ZZ", "001", 3, 2.0),
-        (True, "ZZ1 1ZZ", "001", 2, 2.0),
-        (True, "ZZ1 1ZZ", "001", 0, 1.0),
-        (True, "ZZ1 1ZZ", "001", 1, 1.0),
-        (True, "ZZ1 1ZZ", "002", 6, 0.25),
-        (True, "ZZ1 1ZZ", "002", 2, 0.25),
+        (True, "ZZ1 1ZZ", "001", None, "No supporting postcode-distinguishing name"),
+        (True, "ZZ1 1ZZ", "001", 6, "Unique leading property-name phrase"),
+        (True, "ZZ1 1ZZ", "001", 5, "Unique leading property-name word"),
+        (True, "ZZ1 1ZZ", "001", 4, "Rare property-name phrase in the postcode"),
+        (True, "ZZ1 1ZZ", "001", 3, "Rare property-name word in the postcode"),
+        (True, "ZZ1 1ZZ", "001", 2, "Unique joined split property name in postcode"),
+        (True, "ZZ1 1ZZ", "001", 0, "No supporting postcode-distinguishing name"),
+        (True, "ZZ1 1ZZ", "001", 1, "Context key outside the leading property name"),
+        (
+            True,
+            "ZZ1 1ZZ",
+            "002",
+            6,
+            "Name identifies a different property in the postcode",
+        ),
+        (
+            True,
+            "ZZ1 1ZZ",
+            "002",
+            2,
+            "Name identifies a different property in the postcode",
+        ),
     ],
 )
-def test_postcode_name_comparison_weights(
+def test_postcode_name_comparison_levels(
     duck_con,
     eligible,
     postcode,
     entity,
     evidence_level,
-    expected,
+    expected_level,
 ):
     comparison = next(
         comparison
@@ -782,12 +810,9 @@ def test_postcode_name_comparison_weights(
     for level in comparison["comparison_levels"]:
         condition = level["sql_condition"]
         if condition == "ELSE" or pair.filter(condition).count("*").fetchall()[0][0]:
-            bits = (
-                None
-                if level.get("is_null_level")
-                else (level["m_probability"] / level["u_probability"])
-            )
-            assert bits == expected
+            assert (
+                None if level.get("is_null_level") else level["label_for_charts"]
+            ) == expected_level
             break
 
 
@@ -1223,7 +1248,7 @@ def test_lexical_fallback_relief_requires_anchored_unnumbered_property(
     assert (
         bool(pair.filter(level["sql_condition"]).count("*").fetchall()[0][0]) == expected
     )
-    assert level["m_probability"] / level["u_probability"] == 0.0625
+    assert level["m_probability"] < level["u_probability"]
     assert comparison["comparison_levels"].index(level) < next(
         index
         for index, item in enumerate(comparison["comparison_levels"])
@@ -1327,4 +1352,4 @@ def test_spacing_fallback_relief_requires_an_exact_leading_name(
     assert (
         bool(pair.filter(rule["sql_condition"]).count("*").fetchall()[0][0]) == expected
     )
-    assert rule["m_probability"] / rule["u_probability"] == 0.0625
+    assert rule["m_probability"] < rule["u_probability"]

@@ -1,11 +1,14 @@
 import os
 import subprocess
+import sys
 
 import duckdb
+import pytest
 
 from uk_address_matcher import AddressMatcher, ExactMatchStage, SplinkStage
 
 
+@pytest.mark.e2e
 def test_example_matching():
     env = os.environ.copy()
 
@@ -16,7 +19,7 @@ def test_example_matching():
     timeout_seconds = int(env.get("EXAMPLE_SCRIPT_TIMEOUT", "30"))
 
     result = subprocess.run(
-        ["uv", "run", "python", "examples/example_matching.py"],
+        [sys.executable, "-m", "examples.example_matching"],
         env=env,
         capture_output=True,
         text=True,
@@ -64,9 +67,7 @@ def test_example_analysis_outputs_render_on_dummy_data():
         stages=[
             ExactMatchStage(),
             SplinkStage(
-                predict_threshold_match_weight=-20,
-                final_match_weight_threshold=10,
-                include_full_postcode_block=True,
+                minimum_match_weight=10,
             ),
         ],
     )
