@@ -24,7 +24,6 @@ def _materialise_relation(
     temporary: bool = False,
     partition_by: str | None = None,
     order_by: str | None = None,
-    row_id_column: tuple[str, int] | None = None,
 ) -> DuckDBPyRelation:
     if not append:
         _drop_materialised_relation(con, table_name, _storage)
@@ -35,10 +34,7 @@ def _materialise_relation(
             append=append,
             partition_by=partition_by,
             order_by=order_by,
-            row_id_column=row_id_column,
         )
-    if row_id_column is not None:
-        raise ValueError("row_id_column requires Parquet intermediate storage")
     if append:
         relation.insert_into(table_name)
     else:
@@ -139,16 +135,6 @@ def _input_has_collation(con: DuckDBPyConnection, source: DuckDBPyRelation) -> b
         _drop_table_and_registered_aliases(con, name)
 
 
-def _row_id_projection(columns: list[str], row_id_expr: str) -> str:
-    quoted = [_quote_identifier(column) for column in columns]
-    insert_at = 0
-    if columns and columns[0] == "unique_id":
-        insert_at = (
-            2 if len(columns) > 1 and columns[1] == "original_address_concat" else 1
-        )
-    return ", ".join([*quoted[:insert_at], row_id_expr, *quoted[insert_at:]])
-
-
 class _CanonicalIntermediates:
     """Own folder-preparation intermediates through export and manifest creation."""
 
@@ -194,41 +180,25 @@ class _CanonicalIntermediates:
         append: bool = False,
         partition_by: str | None = None,
         order_by: str | None = None,
-        row_id_column: tuple[str, int] | None = None,
+        replace_row_id: tuple[str, int] | None = None,
     ) -> DuckDBPyRelation:
-        if row_id_column is not None:
+        if replace_row_id is not None:
             if append or partition_by is not None:
-                raise ValueError(
-                    "row_id_column is only supported for single non-partitioned writes"
-                )
-            row_id_name, _ = row_id_column
-            if any(col.lower() == row_id_name.lower() for col in relation.columns):
-                raise ValueError(
-                    f"row_id_column {row_id_name!r} already exists in relation"
-                )
-            if any(col.lower() == "file_row_number" for col in relation.columns):
-                raise ValueError(
-                    "row_id_column cannot be used when relation has a "
-                    "'file_row_number' column"
-                )
+                raise ValueError("Row numbering requires a single unpartitioned write")
+            column, offset = replace_row_id
+            identifier = _quote_identifier(column)
         if not all(_parquet_preserves_type(kind) for kind in relation.types):
             if name in self._files:
                 raise TypeError("Cannot append incompatible types to Parquet storage")
-            target_relation = relation
-            if row_id_column is not None:
-                row_id_name, row_id_offset = row_id_column
-                row_id_expr = (
-                    f"CAST({row_id_offset} + ROW_NUMBER() OVER () AS INTEGER) "
-                    f"AS {_quote_identifier(row_id_name)}"
-                )
-                projection = _row_id_projection(relation.columns, row_id_expr)
-                target_relation = self.con.sql(
-                    f"SELECT {projection} FROM ({relation.sql_query()})"
+            if replace_row_id is not None:
+                relation = relation.project(
+                    f"* REPLACE (CAST({offset} + ROW_NUMBER() OVER () "
+                    f"AS INTEGER) AS {identifier})"
                 )
             if append:
-                target_relation.insert_into(name)
+                relation.insert_into(name)
             else:
-                target_relation.create(name)
+                relation.create(name)
                 self._native.add(name)
             return _relation_from_registered_alias(self.con, name)
         if append and name not in self._files:
@@ -275,24 +245,23 @@ class _CanonicalIntermediates:
                         "Intermediate Parquet schema did not round-trip exactly"
                     )
             files = [*previous, *paths]
-            if row_id_column is not None:
-                if len(files) != 1:
-                    raise ValueError("row_id_column requires a single Parquet file")
-                row_id_name, row_id_offset = row_id_column
-                row_id_expr = (
-                    f"CAST({row_id_offset} + file_row_number + 1 AS INTEGER) "
-                    f"AS {_quote_identifier(row_id_name)}"
+            if replace_row_id is not None and len(files) != 1:
+                raise ValueError("Row numbering requires a single Parquet file")
+            stored = self.con.read_parquet(
+                [str(path) for path in files],
+                hive_partitioning=False,
+                file_row_number=replace_row_id is not None,
+            )
+            if replace_row_id is not None:
+                stored = stored.project(
+                    "* EXCLUDE (file_row_number) REPLACE ("
+                    f"CAST({offset} + file_row_number + 1 AS INTEGER) "
+                    f"AS {identifier})"
                 )
-                projection = _row_id_projection(relation.columns, row_id_expr)
-                stored = self.con.read_parquet(
-                    [str(path) for path in files],
-                    hive_partitioning=False,
-                    file_row_number=True,
-                ).project(projection)
             else:
-                stored = self.con.read_parquet(
-                    [str(path) for path in files], hive_partitioning=False
-                ).project(", ".join(map(_quote_identifier, relation.columns)))
+                stored = stored.project(
+                    ", ".join(map(_quote_identifier, relation.columns))
+                )
             self.con.execute(
                 f"CREATE {'OR REPLACE ' if append else ''}TEMPORARY VIEW "
                 f"{_quote_identifier(name)} AS {stored.sql_query()}"

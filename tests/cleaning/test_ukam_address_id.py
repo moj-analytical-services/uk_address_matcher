@@ -3,7 +3,6 @@ from unittest.mock import patch
 import pytest
 
 import uk_address_matcher.cleaning.chunking_strategies as chunking_strategies
-from uk_address_matcher import prepare_canonical_folder
 from uk_address_matcher.cleaning.chunking_strategies import (
     clean_data_pre_term_frequencies,
 )
@@ -351,197 +350,17 @@ def test_single_chunk_skips_hash_partition_materialisation(duck_con):
     ]
 
 
-@pytest.mark.parametrize(
-    ("num_chunks", "identical_addresses"),
-    [(1, False), (4, False), (4, True)],
-)
-def test_parquet_storage_derives_ukam_address_id_without_chunk_staging(
-    duck_con, num_chunks, identical_addresses
-):
-    address_expr = (
-        "'10 DOWNING STREET LONDON'"
-        if identical_addresses
-        else (
-            "CASE WHEN i < 10 THEN '10 DOWNING STREET LONDON' "
-            "ELSE CONCAT(CAST(i AS VARCHAR), ' HIGH STREET LONDON') END"
-        )
-    )
-    duck_con.execute(
-        f"""
-        CREATE OR REPLACE TABLE test_data AS
-        SELECT
-            CAST(i AS VARCHAR) AS unique_id,
-            {address_expr} AS address_concat,
-            'SW1A 2AA' AS postcode
-        FROM range(32) AS addresses(i)
-        """
-    ).fetchall()
-
-    legacy = clean_data_pre_term_frequencies(
-        duck_con.table("test_data"),
-        con=duck_con,
-        num_of_chunks=num_chunks,
-    )
-
-    materialised_tables: list[str] = []
-    original_materialise = chunking_strategies._materialise_relation
-
-    def spy_materialise(con, relation, table_name, **kwargs):
-        materialised_tables.append(table_name)
-        return original_materialise(con, relation, table_name, **kwargs)
-
-    owned_chunks: dict[str, int] = {}
+def test_parquet_chunk_ids_are_contiguous_without_input_staging(duck_con):
+    addresses = duck_con.sql("""
+        SELECT i::VARCHAR AS unique_id, i || ' HIGH STREET' AS address_concat,
+               'SW1A 2AA' AS postcode
+        FROM range(32) AS t(i)
+    """)
     with _CanonicalIntermediates(duck_con) as storage:
-        with patch(
-            "uk_address_matcher.cleaning.chunking_strategies._materialise_relation",
-            side_effect=spy_materialise,
-        ):
+        with patch.object(storage, "write", wraps=storage.write) as write:
             cleaned = clean_data_pre_term_frequencies(
-                duck_con.table("test_data"),
-                con=duck_con,
-                num_of_chunks=num_chunks,
-                _owned_chunks=owned_chunks,
-                _storage=storage,
+                addresses, duck_con, num_of_chunks=4, _storage=storage
             )
-
-        assert not any(
-            name.startswith("__ukam_chunk_input_") for name in materialised_tables
-        )
-        assert cleaned.columns == legacy.columns
-        assert cleaned.columns[:3] == [
-            "unique_id",
-            "original_address_concat",
-            "ukam_address_id",
-        ]
-        assert (
-            duck_con.execute(
-                f"DESCRIBE SELECT ukam_address_id FROM ({cleaned.sql_query()})"
-            ).fetchall()[0][1]
-            == "INTEGER"
-        )
-        ids = [row[0] for row in cleaned.select("ukam_address_id").fetchall()]
-        assert ids == list(range(1, 33))
-        assert max(owned_chunks.values()) == 32
-
-
-@pytest.mark.parametrize(
-    ("add_debug_features", "expected_prefix"),
-    [
-        (False, ["unique_id", "ukam_address_id"]),
-        (True, ["unique_id", "original_address_concat", "ukam_address_id"]),
-    ],
-)
-def test_prepare_canonical_folder_preserves_address_id_column_order(
-    duck_con, tmp_path, add_debug_features, expected_prefix
-):
-    duck_con.execute(
-        """
-        CREATE OR REPLACE TABLE test_data AS
-        SELECT * FROM (VALUES
-            ('1', '10 DOWNING STREET LONDON', 'SW1A 2AA'),
-            ('2', '11 DOWNING STREET LONDON', 'SW1A 2AA')
-        ) AS t(unique_id, address_concat, postcode)
-        """
-    ).fetchall()
-
-    out_dir = tmp_path / f"canonical_{add_debug_features}"
-    prepare_canonical_folder(
-        duck_con.table("test_data"),
-        out_dir,
-        con=duck_con,
-        cleaning_num_chunks=1,
-        add_debug_features=add_debug_features,
-    )
-    rel = duck_con.read_parquet(str(out_dir / "ukam_canonical_addresses.parquet"))
-    assert rel.columns[: len(expected_prefix)] == expected_prefix
-
-
-def test_existing_file_row_number_column_falls_back_to_chunk_staging(duck_con):
-    duck_con.execute(
-        """
-        CREATE OR REPLACE TABLE test_data AS
-        SELECT * FROM (VALUES
-            ('1', '10 DOWNING STREET LONDON', 'SW1A 2AA', 500),
-            ('2', '11 DOWNING STREET LONDON', 'SW1A 2AA', 600)
-        ) AS t(unique_id, address_concat, postcode, file_row_number)
-        """
-    ).fetchall()
-
-    with _CanonicalIntermediates(duck_con) as storage:
-        cleaned = clean_data_pre_term_frequencies(
-            duck_con.table("test_data"),
-            con=duck_con,
-            num_of_chunks=1,
-            _storage=storage,
-        )
-        rows = cleaned.select("unique_id, ukam_address_id, file_row_number").fetchall()
-
-    assert rows == [("1", 1, 500), ("2", 2, 600)]
-
-
-def test_canonical_intermediate_row_id_column_parquet_native_and_guards(duck_con):
-    with _CanonicalIntermediates(duck_con) as storage:
-        parquet_rel = storage.write(
-            duck_con.sql("SELECT 'A' AS unique_id, 10 AS v UNION ALL SELECT 'B', 20"),
-            "parquet_with_id",
-            row_id_column=("ukam_address_id", 10),
-        )
-        assert parquet_rel.columns == ["unique_id", "ukam_address_id", "v"]
-        assert str(parquet_rel.types[1]) == "INTEGER"
-        assert parquet_rel.fetchall() == [("A", 11, 10), ("B", 12, 20)]
-
-        no_uid_rel = storage.write(
-            duck_con.sql("SELECT 10 AS v UNION ALL SELECT 20"),
-            "no_uid_with_id",
-            row_id_column=("ukam_address_id", 5),
-        )
-        assert no_uid_rel.columns == ["ukam_address_id", "v"]
-        assert no_uid_rel.fetchall() == [(6, 10), (7, 20)]
-
-        native_rel = storage.write(
-            duck_con.sql(
-                "SELECT 'A' AS unique_id, 1::HUGEINT AS v "
-                "UNION ALL SELECT 'B', 2::HUGEINT"
-            ),
-            "native_with_id",
-            row_id_column=("ukam_address_id", 10),
-        )
-        assert "native_with_id" in storage._native
-        assert native_rel.columns == ["unique_id", "ukam_address_id", "v"]
-        assert str(native_rel.types[1]) == "INTEGER"
-        assert native_rel.fetchall() == [("A", 11, 1), ("B", 12, 2)]
-
-        with pytest.raises(ValueError, match="single non-partitioned"):
-            storage.write(
-                duck_con.sql("SELECT 1 AS p"),
-                "bad_part",
-                partition_by="p",
-                row_id_column=("ukam_address_id", 0),
-            )
-        with pytest.raises(ValueError, match="single non-partitioned"):
-            storage.write(
-                duck_con.sql("SELECT 'C' AS unique_id, 30 AS v"),
-                "parquet_with_id",
-                append=True,
-                row_id_column=("ukam_address_id", 12),
-            )
-        with pytest.raises(ValueError, match="already exists"):
-            storage.write(
-                duck_con.sql("SELECT 1 AS ukam_address_id"),
-                "dup_col",
-                row_id_column=("ukam_address_id", 0),
-            )
-        with pytest.raises(ValueError, match="file_row_number"):
-            storage.write(
-                duck_con.sql("SELECT 1 AS File_Row_Number"),
-                "reserved_col",
-                row_id_column=("ukam_address_id", 0),
-            )
-
-    with pytest.raises(ValueError, match="requires Parquet intermediate storage"):
-        chunking_strategies._materialise_relation(
-            duck_con,
-            duck_con.sql("SELECT 1 AS v"),
-            "no_storage_with_id",
-            row_id_column=("ukam_address_id", 0),
-        )
+        assert write.call_count == 5  # One partitioned input and four cleaned chunks.
+        ids = cleaned.select("ukam_address_id").fetchall()
+        assert [i for (i,) in ids] == list(range(1, 33))

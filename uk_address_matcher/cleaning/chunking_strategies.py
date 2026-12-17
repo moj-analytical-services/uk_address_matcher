@@ -850,10 +850,7 @@ def clean_data_pre_term_frequencies(
     )
 
     try:
-        if total_chunks == 1:
-            chunk_row_counts = {0: total_rows}
-            chunk_offsets = [0]
-        else:
+        if total_chunks > 1:
             raw_input = con.sql(f"""
                 SELECT
                     *,
@@ -869,56 +866,32 @@ def clean_data_pre_term_frequencies(
                 partition_by=chunk_index_column,
             )
 
-            chunk_row_counts = dict(
-                con.execute(f"""
-                SELECT {chunk_index_column}, COUNT(*) AS row_count
-                FROM {chunked_input_name}
-                GROUP BY {chunk_index_column}
-                ORDER BY {chunk_index_column}
-            """).fetchall()
-            )
-            chunk_offsets = []
-            current_offset = 0
-            for chunk_index in range(total_chunks):
-                chunk_offsets.append(current_offset)
-                current_offset += chunk_row_counts.get(chunk_index, 0)
-
         source_columns = tuple(
             column for column in address_table.columns if column != "ukam_address_id"
         )
         source_projection = ", ".join(f'"{column}"' for column in source_columns)
-        use_file_row_id = _storage is not None and all(
-            column.lower() != "file_row_number" for column in source_columns
-        )
 
+        file_ids = _storage is not None and all(
+            col.lower() != "file_row_number" for col in source_columns
+        )
         for chunk_index in range(total_chunks):
             source_sql = (
-                f"SELECT {source_projection} FROM {input_name}"
+                f"FROM {input_name}"
                 if total_chunks == 1
                 else (
-                    f"SELECT {source_projection} FROM {chunked_input_name} "
+                    f"FROM {chunked_input_name} "
                     f"WHERE {chunk_index_column} = {chunk_index}"
                 )
             )
+            # Reserve the ID's column position until we read the cleaned chunk.
             chunk_table = f"__ukam_chunk_input_{uid}_{chunk_index}"
-            if use_file_row_id:
-                chunk = con.sql(source_sql)
-                chunk_row_count = chunk_row_counts.get(chunk_index, 0)
-            else:
-                chunk_query = con.sql(f"""
-                SELECT
-                    CAST({chunk_offsets[chunk_index]} + ROW_NUMBER() OVER () AS INTEGER)
-                        AS ukam_address_id,
-                    *
-                FROM ({source_sql}) AS chunk_source
-                """)
-                chunk = _materialise_relation(
-                    con,
-                    chunk_query,
-                    chunk_table,
-                    _storage=_storage,
-                )
-                chunk_row_count = chunk.count("*").fetchall()[0][0]
+            row_id = "NULL" if file_ids else f"{processed_records} + ROW_NUMBER() OVER ()"
+            chunk = con.sql(f"""
+                SELECT CAST({row_id} AS INTEGER) AS ukam_address_id, {source_projection}
+                {source_sql}
+            """)
+            if not file_ids:
+                chunk = _materialise_relation(con, chunk, chunk_table, _storage=_storage)
 
             # Apply debug options only on the first iteration.
             processed_chunk = _clean_data_pre_term_frequencies(
@@ -936,23 +909,23 @@ def clean_data_pre_term_frequencies(
                     )
                 )
             chunk_name = f"{cleaned_chunk_prefix}{chunk_index}"
-            _materialise_relation(
-                con,
-                processed_chunk,
-                chunk_name,
-                _storage=_storage,
-                row_id_column=(
-                    ("ukam_address_id", chunk_offsets[chunk_index])
-                    if use_file_row_id
-                    else None
-                ),
-            )
+            if file_ids:
+                stored = _storage.write(
+                    processed_chunk,
+                    chunk_name,
+                    replace_row_id=("ukam_address_id", processed_records),
+                )
+            else:
+                stored = _materialise_relation(
+                    con, processed_chunk, chunk_name, _storage=_storage
+                )
+                _drop_materialised_relation(con, chunk_table, _storage)
+            processed_records += stored.count("*").fetchall()[0][0]
             if _owned_chunks is not None:
                 # Explicitly transfer owned tables and inclusive ID bounds to
                 # finishing; arbitrary caller-owned relations are never enrolled.
-                _owned_chunks[chunk_name] = chunk_offsets[chunk_index] + chunk_row_count
+                _owned_chunks[chunk_name] = processed_records
 
-            processed_records += chunk_row_count
             progress.update(
                 processed_records,
                 completed_units=chunk_index + 1,
@@ -967,9 +940,6 @@ def clean_data_pre_term_frequencies(
                 chunk_index=chunk_index,
                 total_chunks=total_chunks,
             )
-
-            if not use_file_row_id:
-                _drop_materialised_relation(con, chunk_table, _storage)
     except BaseException:
         _drop_tables_with_prefix(con, cleaned_chunk_prefix, _storage)
         raise
