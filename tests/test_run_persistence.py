@@ -300,39 +300,6 @@ def test_persist_benchmark_run_compares_against_baseline_run_id(tmp_path: Path) 
     assert comparison.run_id in comparison.comparison.summary_path
 
 
-def test_experiment_runs_do_not_compare_different_postcode_conditions(tmp_path: Path):
-    with duckdb.connect() as con:
-
-        def persist(run_id, mode, condition, baseline=None):
-            return persist_benchmark_run(
-                run_id=run_id,
-                dataset_key="hackney",
-                dataset_label="Hackney",
-                stages=[DummyStage()],
-                accuracy_table=_accuracy_table_relation(con),
-                stage_diagnostics_table=_stage_diagnostics_relation(con),
-                timings={},
-                total_rows=10,
-                matched_rows=8,
-                correct_matches=7,
-                precision=0.875,
-                recall=0.7,
-                results_root=str(tmp_path),
-                enable_chart_exports=False,
-                comparison_baseline_run_id=baseline,
-                experiment_identity={"mode": mode, "postcodes": condition},
-            )
-
-        supplied = persist("supplied-stock", "S", "supplied")
-        removed = persist("removed-stock", "S", "removed")
-        assert not removed.deduplicated and removed.comparison is None
-        h32 = persist("removed-h32", "H32", "removed", supplied.run_id)
-        assert h32.comparison is None
-        assert "different cohort or settings" in h32.comparison_warning
-        replay = persist("removed-h32-replay", "H32", "removed", removed.run_id)
-        assert replay.comparison.baseline_run_id == removed.run_id
-
-
 def test_compare_persisted_runs_accepts_run_ids(tmp_path: Path) -> None:
     con = duckdb.connect(database=":memory:")
 

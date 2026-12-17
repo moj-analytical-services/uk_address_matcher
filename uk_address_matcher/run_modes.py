@@ -15,8 +15,6 @@ class _RunProfile:
     skipped_ngrams: bool
     posting_cap: int
     hybrid_retrieval: bool = True
-    hybrid_prefix_cap: int = 96
-    hybrid_prefix_letter_edits: bool = True
     feature_profile_version: int = 2
 
     @property
@@ -47,11 +45,7 @@ _PROFILES = {
         skipped_ngrams=False,
         hybrid_retrieval=False,
     ),
-    _DEFAULTS.mode: replace(
-        _DEFAULTS,
-        hybrid_prefix_cap=24,
-        hybrid_prefix_letter_edits=False,
-    ),
+    _DEFAULTS.mode: _DEFAULTS,
     "high": replace(_DEFAULTS, mode="high"),
 }
 

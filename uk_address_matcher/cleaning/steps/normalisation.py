@@ -31,8 +31,6 @@ from uk_address_matcher.cleaning.steps.regexes import (
 from uk_address_matcher.sql_pipeline.helpers import package_resource_read_sql
 from uk_address_matcher.sql_pipeline.steps import CTEStep, pipeline_stage
 
-_UK_POSTCODE_REGEX = r"\b(?:GIR ?0AA|[A-Z][A-HJ-Y]?\d[A-Z\d]? ?\d[A-Z]{2})\b"
-
 
 @pipeline_stage(
     name="preserve_original_address_concat",
@@ -68,6 +66,9 @@ def _extract_postcode_from_address() -> str:
     Note: The postcode column must exist before this stage runs. This is ensured
     by _ensure_postcode_column() in pipelines.py at pipeline entry.
     """
+    # UK postcode regex: matches standard formats and GIR 0AA
+    uk_postcode_regex = r"\b(?:GIR ?0AA|[A-Z][A-HJ-Y]?\d[A-Z\d]? ?\d[A-Z]{2})\b"
+
     # Extract postcode from address only when one has not been supplied.
     # When a postcode is supplied, strip postcode-like suffixes only. Running
     # the broad regex over the whole address can remove valid fragments such as
@@ -89,13 +90,13 @@ def _extract_postcode_from_address() -> str:
             CASE
                 WHEN __existing_postcode IS NOT NULL THEN regexp_replace(
                     address_concat,
-                    '\\s+{_UK_POSTCODE_REGEX}$',
+                    '\\s+{uk_postcode_regex}$',
                     '',
                     'gi'
                 )
                 ELSE regexp_replace(
                     address_concat,
-                    '{_UK_POSTCODE_REGEX}',
+                    '{uk_postcode_regex}',
                     '',
                     'gi'
                 )
@@ -104,7 +105,7 @@ def _extract_postcode_from_address() -> str:
         CASE
             WHEN __existing_postcode IS NOT NULL THEN __existing_postcode
             ELSE NULLIF(
-                UPPER(regexp_extract(UPPER(address_concat), '{_UK_POSTCODE_REGEX}')),
+                UPPER(regexp_extract(UPPER(address_concat), '{uk_postcode_regex}')),
                 ''
             )
         END AS postcode

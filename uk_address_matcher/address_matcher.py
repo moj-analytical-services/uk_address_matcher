@@ -22,7 +22,6 @@ from uk_address_matcher.cleaning.chunking_strategies import (
 )
 from uk_address_matcher.cleaning.materialisation import _parquet_preserves_type
 from uk_address_matcher.cleaning.steps.hybrid_blocking import (
-    _HYBRID_CONFIG,
     _cache_priorities,
     _derive_hybrid,
     _profile_hybrid_config,
@@ -131,9 +130,10 @@ class AddressMatcher:
         debug_options: Optional `DebugOptions` to control debug output and logging.
         run_mode: Select ``"low"``, ``"medium"`` (default), or ``"high"``.
             Medium and high add fuzzy prefix and weighted character MinHash
-            retrieval. Medium caps prefix postings at 24 and probes window,
-            deletion and swap edits; high caps them at 96 and adds letter
-            replacements and insertions.
+            retrieval. Medium uses 3 character bands and caps prefix and MinHash
+            postings at 24 and 48 respectively; High uses 4 bands and caps both
+            kinds of posting at 96. Older High folders with a smaller band cap
+            must be rebuilt to run in High mode.
             Prepared data can be used at its own mode or a cheaper mode.
 
     Examples:
@@ -307,10 +307,6 @@ class AddressMatcher:
         splink_stages = [stage for stage in self.stages if isinstance(stage, SplinkStage)]
         for stage in splink_stages:
             stage._hybrid_sidecar = None
-            if stage._hybrid_override and not stage._include_outside_postcode_block:
-                raise ValueError(
-                    "Character retrieval requires outside-postcode blocking."
-                )
 
         if isinstance(self._raw_canonical, (str, Path)):
             _validate_preparation_mode(
@@ -431,18 +427,11 @@ class AddressMatcher:
         stages = [
             stage
             for stage in splink_stages
-            if stage._include_outside_postcode_block
-            and (
-                profile.hybrid_retrieval
-                if stage._hybrid_override is None
-                else stage._hybrid_override
-            )
+            if stage._include_outside_postcode_block and profile.hybrid_retrieval
         ]
         if not stages:
             return
-        # The private benchmark override explicitly requests the full hybrid.
-        override = any(stage._hybrid_override for stage in stages)
-        config = _HYBRID_CONFIG if override else _profile_hybrid_config(profile)
+        config = _profile_hybrid_config(profile)
         if isinstance(self._raw_canonical, (str, Path)):
             hybrid = _load_hybrid_sidecar(self._raw_canonical, self.con, config=config)
             if workspace is not None:

@@ -9,7 +9,7 @@ from math import ceil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, TypedDict
 
 from uk_address_matcher.analysis.sql_helpers import sql_literal
 from uk_address_matcher.cleaning.materialisation import (
@@ -29,8 +29,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger("uk_address_matcher")
 _TOKENS = "clean_full_address_tokens"
 _TEXT = f"array_to_string({_TOKENS}, '')"
-_Channel = Literal["prefix", "bands"]
-_CHANNELS: tuple[_Channel, ...] = ("prefix", "bands")
+_CHANNELS = ("prefix", "bands")
 _COMPONENTS = ("dictionary", *_CHANNELS)
 _HYBRID_DIRNAME = "ukam_hybrid"
 _DICTIONARY_FILENAME = "dictionary.parquet"
@@ -38,21 +37,13 @@ _BATCH_ENV = "UKAM_HYBRID_BUILD_BATCH_ALIASES"
 _SHARD_ENV = "UKAM_HYBRID_BUILD_SHARD_ALIASES"
 _SCRATCH_ENV = "UKAM_HYBRID_SCRATCH_DIR"
 _PROBE_BATCH_ROWS = 131_072
-_PrefixEdit = Literal["window", "delete", "swap", "replace_letter", "insert_letter"]
-_PREFIX_EDITS: tuple[_PrefixEdit, ...] = (
-    "window",
-    "delete",
-    "swap",
-    "replace_letter",
-    "insert_letter",
-)
 
 
 @dataclass(frozen=True)
 class _HybridConfig:
     gram_length: int = 4
     prefix_length: int = 8
-    local_length: int = 48
+    local_length: int = 24
     df_sample_modulus: int = 16
     df_sample_seed: int = 927
     minimum_df: int = 10
@@ -62,18 +53,9 @@ class _HybridConfig:
     seed: int = 726
     bands: int = 4
     prefix_cap: int = 96
-    band_cap: int = 48
+    band_cap: int = 96
     score_floor: float = 0.82
     max_new_properties: int = 1
-    prefix_edits: tuple[_PrefixEdit, ...] = _PREFIX_EDITS
-    channels: tuple[_Channel, ...] = _CHANNELS
-    # Lookups can discard postings below the stored cap, as a tighter build would.
-    prefix_lookup_cap: int | None = None
-    band_lookup_cap: int | None = None
-
-    @property
-    def required(self) -> tuple[str, ...]:
-        return ("dictionary", *self.channels)
 
     @property
     def components(self) -> dict[str, dict[str, object]]:
@@ -105,7 +87,6 @@ class _HybridConfig:
                 "dictionary": dictionary,
                 "span": self.local_length,
                 "gram_length": self.gram_length,
-                "races": 2 * self.bands,
                 "bands": self.bands,
                 "rows_per_band": 2,
                 "race_hash": f"hash(g, race::INTEGER, {self.seed})",
@@ -124,7 +105,7 @@ class _HybridConfig:
     @property
     def query_policy(self) -> dict[str, object]:
         return {
-            "prefix_probes": ",".join(self.prefix_edits),
+            "prefix_probes": "window,delete,swap",
             "band_probes": "winner_winner,runner_up_winner,winner_runner_up",
             "shortlist": "jaro_winkler + 0.06 equal digits - 0.09 different digits",
             "score_floor": self.score_floor,
@@ -137,13 +118,9 @@ _HYBRID_CONFIG = _HybridConfig()
 
 
 def _profile_hybrid_config(profile: _RunProfile) -> _HybridConfig:
-    edits = _PREFIX_EDITS if profile.hybrid_prefix_letter_edits else _PREFIX_EDITS[:3]
-    return replace(
-        _HYBRID_CONFIG,
-        prefix_cap=profile.hybrid_prefix_cap,
-        prefix_lookup_cap=profile.hybrid_prefix_cap,
-        prefix_edits=edits,
-    )
+    if profile.mode == "high":
+        return _HYBRID_CONFIG
+    return replace(_HYBRID_CONFIG, prefix_cap=24, bands=3, band_cap=48)
 
 
 @dataclass(frozen=True)
@@ -195,8 +172,16 @@ def _cache_priorities(
     con: DuckDBPyConnection, sidecar: _HybridSidecar, workspace: ExitStack
 ) -> _HybridSidecar:
     """Score each known gram once per dictionary and connection."""
-    if "bands" not in sidecar.config.channels:
-        return sidecar
+    config = sidecar.config
+    logger.info(
+        "Character retrieval: prefix cap %s; MinHash %s bands, posting cap %s, "
+        "%s-grams over the first %s compact characters",
+        config.prefix_cap,
+        config.bands,
+        config.band_cap,
+        config.gram_length,
+        config.local_length,
+    )
     name = f"__ukam_hybrid_priorities_{_uid()}"
     workspace.callback(_drop_table_and_registered_aliases, con, name)
     con.execute(
@@ -266,28 +251,17 @@ def _band_keys_sql(
 
 def _prefix_probes_sql(source: str, config: _HybridConfig) -> str:
     width = config.prefix_length
-    edits = {
-        "window": f"""
-            SELECT id, substr(t, j, {width}) AS x
-            FROM {source}, range(1, len(t)-{width - 2}) s(j)""",
-        "delete": f"""
-            SELECT id, t[:j-1] || t[j+1:{width + 1}]
-            FROM {source}, range(1, {width + 1}) s(j) WHERE len(t) >= {width + 1}""",
-        "swap": f"""
-            SELECT id, t[:j-1] || t[j+1] || t[j] || t[j+2:{width}]
-            FROM {source}, range(1, {width}) s(j) WHERE len(t) >= {width}""",
-        "replace_letter": f"""
-            SELECT id, t[:j-1] || chr(c::INTEGER) || t[j+1:{width}]
-            FROM {source}, range(1, {width + 1}) s(j), range(65, 91) a(c)
-            WHERE len(t) >= {width} AND regexp_matches(t[j], '[A-Z]')""",
-        "insert_letter": f"""
-            SELECT id, t[:j-1] || chr(c::INTEGER) || t[j:{width - 1}]
-            FROM {source}, range(1, {width + 1}) s(j), range(65, 91) a(c)
-            WHERE len(t) >= {width - 1}""",
-    }
-    variants = " UNION ALL ".join(edits[edit] for edit in config.prefix_edits)
     return f"""
-        WITH variants AS ({variants})
+        WITH variants AS (
+            SELECT id, substr(t, j, {width}) AS x
+            FROM {source}, range(1, len(t)-{width - 2}) s(j)
+            UNION ALL
+            SELECT id, t[:j-1] || t[j+1:{width + 1}]
+            FROM {source}, range(1, {width + 1}) s(j) WHERE len(t) >= {width + 1}
+            UNION ALL
+            SELECT id, t[:j-1] || t[j+1] || t[j] || t[j+2:{width}]
+            FROM {source}, range(1, {width}) s(j) WHERE len(t) >= {width}
+        )
         SELECT DISTINCT id, {_h32("x")} AS k FROM variants
     """
 
@@ -358,6 +332,14 @@ def _scratch_directory() -> Iterator[Path]:
         yield Path(scratch)
 
 
+class _HybridBuild(TypedDict):
+    aliases: int
+    properties: int
+    property_type: str
+    components: dict[str, dict[str, object]]
+    build: dict[str, int | float]
+
+
 def _build_hybrid_index(
     con: DuckDBPyConnection,
     canonical: DuckDBPyRelation,
@@ -365,19 +347,9 @@ def _build_hybrid_index(
     scratch: Path,
     *,
     config: _HybridConfig = _HYBRID_CONFIG,
-    components: tuple[str, ...] = _COMPONENTS,
-    dictionary: Path | None = None,
     batch_size: int | None = None,
     shard_size: int | None = None,
-) -> dict[str, object]:
-    """Build the requested hybrid components into ``output``.
-
-    Bands reuse ``dictionary`` when it is not rebuilt.
-    """
-    if unknown := set(components) - set(_COMPONENTS):
-        raise ValueError(f"Unknown hybrid components: {sorted(unknown)}")
-    if "bands" in components and "dictionary" not in components and dictionary is None:
-        raise ValueError("Hybrid bands need a dictionary.")
+) -> _HybridBuild:
     source = canonical.project(f"ukam_address_id AS aid, unique_id AS u, {_TEXT} AS t")
     aid_type, id_type, _ = source.types
     if not _parquet_preserves_type(id_type) or aid_type.id not in {
@@ -408,8 +380,7 @@ def _build_hybrid_index(
     batches, shards = ceil(aliases / batch_size), ceil(aliases / shard_size)
     started = perf_counter()
     logger.info(
-        "Building hybrid %s: %s aliases, %s partitions, %s key shards",
-        "+".join(components),
+        "Building hybrid dictionary+prefix+bands: %s aliases, %s partitions, %s shards",
         aliases,
         batches,
         shards,
@@ -423,74 +394,66 @@ def _build_hybrid_index(
     )
     partitions = [sorted(p.glob("*.parquet")) for p in sorted(parts.glob("bucket=*"))]
     logger.info("Hybrid aliases partitioned: %.1f s", perf_counter() - started)
-    report: dict[str, dict[str, object]] = {}
-    if "dictionary" in components:
-        dictionary = output / _DICTIONARY_FILENAME
-        sample = (
-            f"hash(u, {config.df_sample_seed}) % {config.df_sample_modulus} = 0 "
-            f"AND len(t) >= {config.gram_length}"
-        )
-        partial_dfs = []
-        for i, paths in enumerate(partitions):
-            path = scratch / f"df-{i}.parquet"
-            # Sampling before gram expansion keeps the DF pass proportional to 1/16.
-            _copy(
-                con,
-                f"""
-                SELECT g, count(DISTINCT u) AS df
-                FROM (SELECT u, {_grams("t", config)} AS g
-                      FROM {_read(con, paths)} WHERE {sample})
-                GROUP BY g
-                """,
-                path,
-            )
-            partial_dfs.append(path)
-        gram_count = _copy(
+    dictionary = output / _DICTIONARY_FILENAME
+    sample = (
+        f"hash(u, {config.df_sample_seed}) % {config.df_sample_modulus} = 0 "
+        f"AND len(t) >= {config.gram_length}"
+    )
+    partial_dfs = []
+    for i, paths in enumerate(partitions):
+        path = scratch / f"df-{i}.parquet"
+        # Sampling before gram expansion keeps the DF pass proportional to 1/16.
+        _copy(
             con,
             f"""
-            SELECT g, least({config.maximum_df}, greatest({config.minimum_df},
-                sum(df) * {config.df_sample_modulus}))::USMALLINT AS v
-            FROM {_read(con, partial_dfs)} GROUP BY g ORDER BY g
+            SELECT g, count(DISTINCT u) AS df
+            FROM (SELECT u, {_grams("t", config)} AS g
+                  FROM {_read(con, paths)} WHERE {sample})
+            GROUP BY g
             """,
-            dictionary,
-            options="PARQUET_VERSION V2, COMPRESSION_LEVEL 9",
+            path,
         )
-        for path in partial_dfs:
-            path.unlink()
-        report["dictionary"] = {
+        partial_dfs.append(path)
+    gram_count = _copy(
+        con,
+        f"""
+        SELECT g, least({config.maximum_df}, greatest({config.minimum_df},
+            sum(df) * {config.df_sample_modulus}))::USMALLINT AS v
+        FROM {_read(con, partial_dfs)} GROUP BY g ORDER BY g
+        """,
+        dictionary,
+        options="PARQUET_VERSION V2, COMPRESSION_LEVEL 9",
+    )
+    for path in partial_dfs:
+        path.unlink()
+    report: dict[str, dict[str, object]] = {
+        "dictionary": {
             "grams": gram_count,
             "files": {dictionary.name: _file_entry(dictionary, gram_count)},
         }
-        logger.info(
-            "Hybrid gram dictionary ready: %s entries, %.1f s",
-            gram_count,
-            perf_counter() - started,
-        )
+    }
+    logger.info(
+        "Hybrid gram dictionary ready: %s entries, %.1f s",
+        gram_count,
+        perf_counter() - started,
+    )
 
-    channels = tuple(channel for channel in _CHANNELS if channel in components)
-    if channels:
-        with ExitStack() as workspace:
-            priorities = None
-            if "bands" in channels:
-                assert dictionary is not None
-                priorities = _cache_priorities(
-                    con,
-                    _HybridSidecar(
-                        con.read_parquet(str(dictionary)), None, source, config=config
-                    ),
-                    workspace,
-                ).priorities
-            report |= _build_postings(
-                con,
-                partitions,
-                output,
-                scratch,
-                config=config,
-                channels=channels,
-                priorities=priorities,
-                shards=shards,
-                started=started,
-            )
+    with ExitStack() as workspace:
+        sidecar = _cache_priorities(
+            con,
+            _HybridSidecar(con.read_parquet(str(dictionary)), None, None, config=config),
+            workspace,
+        )
+        report |= _build_postings(
+            con,
+            partitions,
+            output,
+            scratch,
+            config=config,
+            priorities=sidecar.priorities_sql,
+            shards=shards,
+            started=started,
+        )
     for paths in partitions:
         for path in paths:
             path.unlink(missing_ok=True)
@@ -520,8 +483,7 @@ def _build_postings(
     scratch: Path,
     *,
     config: _HybridConfig,
-    channels: tuple[str, ...],
-    priorities: str | None,
+    priorities: str,
     shards: int,
     started: float,
 ) -> dict[str, dict[str, object]]:
@@ -531,32 +493,25 @@ def _build_postings(
     }
     # Keeping cap + 1 distinct IDs per batch preserves the global oversize test.
     cap_probe = "CASE channel " + " ".join(
-        f"WHEN '{channel}' THEN {caps[channel] + 1}" for channel in channels
+        f"WHEN '{channel}' THEN {caps[channel] + 1}" for channel in _CHANNELS
     )
     cap_probe += " END"
     prefix_key = _h32(f"left(t, {config.prefix_length})")
+    band_keys = _band_keys_sql("aliases", priorities, query=False, config=config)
     memberships = []
     for i, paths in enumerate(partitions):
-        parts = []
-        if "prefix" in channels:
-            parts.append(
-                f"SELECT 'prefix' AS channel, {prefix_key} AS k, u FROM aliases "
-                f"WHERE len(t) >= {config.prefix_length}"
-            )
-        if "bands" in channels:
-            assert priorities is not None
-            band_keys = _band_keys_sql("aliases", priorities, query=False, config=config)
-            parts.append(
-                f"SELECT 'bands' AS channel, k, u FROM ({band_keys}) "
-                "JOIN aliases USING (id)"
-            )
         path = scratch / f"members-{i}.parquet"
         _copy(
             con,
             f"""
             WITH aliases AS MATERIALIZED (
                 SELECT row_number() OVER () AS id, u, t FROM {_read(con, paths)}
-            ), memberships AS ({" UNION ALL ".join(parts)})
+            ), memberships AS (
+                SELECT 'prefix' AS channel, {prefix_key} AS k, u FROM aliases
+                WHERE len(t) >= {config.prefix_length}
+                UNION ALL
+                SELECT 'bands' AS channel, k, u FROM ({band_keys}) JOIN aliases USING (id)
+            )
             SELECT channel, k, min(DISTINCT u, {cap_probe}) AS ids, k % {shards} AS bucket
             FROM memberships GROUP BY channel, k ORDER BY bucket
             """,
@@ -572,14 +527,18 @@ def _build_postings(
 
     retained = []
     source_members = _read(con, memberships)
-    oversized = dict.fromkeys(channels, 0)
-    expected = dict.fromkeys(channels, (0, 0))
+    oversized = dict.fromkeys(_CHANNELS, 0)
+    expected = dict.fromkeys(_CHANNELS, (0, 0))
     for shard in range(shards):
         path = scratch / f"retained-{shard}.parquet"
+        # A property belongs to only one partition; each partial list is distinct.
         capped = con.sql(f"""
-            SELECT channel, k, min(DISTINCT u, {cap_probe}) AS ids
-            FROM {source_members}, unnest(ids) AS p(u)
-            WHERE bucket = {shard} GROUP BY channel, k
+            SELECT channel, k, min(u, {cap_probe}) AS ids
+            FROM (
+                SELECT channel, k, unnest(ids) AS u
+                FROM {source_members} WHERE bucket = {shard}
+            )
+            GROUP BY channel, k
         """)
         name = f"__ukam_hybrid_cap_{_uid()}"
         try:
@@ -611,7 +570,7 @@ def _build_postings(
     logger.info("Hybrid caps applied: %.1f s", perf_counter() - started)
     unpacked = _read(con, retained)
     report: dict[str, dict[str, object]] = {}
-    for channel in channels:
+    for channel in _CHANNELS:
         files: dict[str, dict[str, int]] = {}
         keys = members = 0
         for shard in range(shards):
@@ -673,22 +632,11 @@ def _derive_hybrid(
         output = workspace.enter_context(_scratch_directory())
         scratch = output / "scratch"
         scratch.mkdir()
-        _build_hybrid_index(
-            con,
-            canonical,
-            output,
-            scratch,
-            config=config,
-            components=config.required,
-        )
-        postings = {
-            channel: con.read_parquet(str(output / f"{channel}-*.parquet"))
-            for channel in config.channels
-        }
+        _build_hybrid_index(con, canonical, output, scratch, config=config)
         sidecar = _HybridSidecar(
             con.read_parquet(str(output / _DICTIONARY_FILENAME)),
-            postings.get("prefix"),
-            postings.get("bands"),
+            con.read_parquet(str(output / "prefix-*.parquet")),
+            con.read_parquet(str(output / "bands-*.parquet")),
             config,
         )
         yield _cache_priorities(con, sidecar, workspace)
@@ -749,14 +697,12 @@ def _hybrid_new_blocked_pairs(
     hits = materialise("hits", f"SELECT 0::BIGINT AS q, u FROM {canonical_sql} LIMIT 0")
     size = con.table(queries).count("*").fetchall()[0][0]
     for channel, index, cap in (
-        ("prefix", sidecar.prefix, config.prefix_lookup_cap),
-        ("bands", sidecar.bands, config.band_lookup_cap),
+        ("prefix", sidecar.prefix, config.prefix_cap),
+        ("bands", sidecar.bands, config.band_cap),
     ):
         if index is None:
             continue
-        postings = f"({index.sql_query()})"
-        if cap is not None:
-            postings = f"(FROM {postings} WHERE len(ids) <= {cap})"
+        postings = f"(FROM ({index.sql_query()}) WHERE len(ids) <= {cap})"
         # Collect probes in bounded batches, then scan the national postings once.
         probes = materialise(
             f"{channel}_probes", "SELECT 0::BIGINT AS id, 0::UINTEGER AS k LIMIT 0"
@@ -780,26 +726,24 @@ def _hybrid_new_blocked_pairs(
             SELECT DISTINCT id AS q, unnest(ids) AS u
             FROM keys JOIN {probes} USING (k)
         """).fetchall()
+    aliases = materialise(
+        "eligible",
+        f"""
+        WITH properties AS (SELECT DISTINCT u FROM {hits})
+        SELECT aid, u, {_TEXT} AS t, regexp_extract(t, '[0-9]+') AS digits
+        FROM {canonical_sql} SEMI JOIN properties USING (u)
+        """,
+    )
     novel = materialise(
         "novel",
         f"""
         WITH known AS (
-            SELECT DISTINCT try_cast(split_part(join_key_r, '-__-', 2) AS BIGINT) AS q, u
-            FROM ({known_pairs.sql_query()}) b JOIN {canonical_sql} c
+            SELECT try_cast(split_part(join_key_r, '-__-', 2) AS BIGINT) AS q, u
+            FROM ({known_pairs.sql_query()}) b JOIN {aliases} c
                 ON c.aid = try_cast(split_part(join_key_l, '-__-', 2) AS BIGINT)
         )
         SELECT DISTINCT q, u FROM {hits} ANTI JOIN known USING (q, u)
     """,
-    )
-    aliases = materialise(
-        "eligible",
-        f"""
-        WITH eligible AS MATERIALIZED (
-            FROM {canonical_sql} SEMI JOIN {novel} USING (u)
-        )
-        SELECT aid, u, {_TEXT} AS t, regexp_extract(t, '[0-9]+') AS digits
-        FROM eligible
-        """,
     )
     return con.sql(f"""
         SELECT '99'::VARCHAR AS match_key,

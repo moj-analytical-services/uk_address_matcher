@@ -71,6 +71,8 @@ PREPARED_ADDRESSES_FILENAME = "ukam_canonical_addresses.parquet"
 PREPARED_ADDRESSES_CHUNK_DIRNAME = "ukam_canonical_addresses_chunks"
 PREPARED_TERM_FREQUENCIES_FILENAME = "ukam_term_frequencies.parquet"
 PREPARED_INVERTED_INDEX_FILENAME = "ukam_inverted_index.parquet"
+PREPARED_MINHASH_INDEX_FILENAME = "ukam_minhash_index.parquet"
+PREPARED_MINHASH_WORDS_FILENAME = "ukam_minhash_words.parquet"
 ROADLIKE_PLACES_FILENAME = "roadlike_places.parquet"
 DISTRICT_ENDINGS_FILENAME = "ukam_district_endings.parquet"
 MANIFEST_FILENAME = "ukam_manifest.json"
@@ -82,7 +84,7 @@ REQUIRED_FILES = [
     PREPARED_INVERTED_INDEX_FILENAME,
 ]
 # Word MinHash files written by earlier releases; overwrites still remove them.
-_LEGACY_MINHASH_FILES = ("ukam_minhash_index.parquet", "ukam_minhash_words.parquet")
+_LEGACY_MINHASH_FILES = (PREPARED_MINHASH_INDEX_FILENAME, PREPARED_MINHASH_WORDS_FILENAME)
 
 # All files managed by the preparation step (parquets + manifest + temps)
 _MANAGED_FILES = [
@@ -726,8 +728,11 @@ def prepare_canonical_folder(
         con: DuckDB connection.
         preparation_mode: Feature and retrieval profile used to build the folder.
             Defaults to ``"medium"``, which builds a prefix index capped at
-            24 postings and weighted character MinHash postings. ``"high"``
-            caps prefix postings at 96 instead, so it also serves medium.
+            24 postings and 3 bands of weighted character MinHash postings.
+            ``"high"`` writes 4 bands and caps both prefix and MinHash postings
+            at 96. High-prepared folders also serve Medium, which uses 3 bands
+            and caps prefix and MinHash postings at 24 and 48 respectively.
+            Keys whose postings exceed the cap are discarded, not truncated.
         cleaning_num_chunks: Number of processing chunks for cleaning and term
             frequency derivation, also used to batch postcode-local keys and road
             parsing. Postcode batches retain whole districts and road fallback
@@ -1463,20 +1468,8 @@ def _hybrid_identity(con: duckdb.DuckDBPyConnection, property_type: str) -> dict
     }
 
 
-def _reusable_hybrid_components(
-    con: duckdb.DuckDBPyConnection,
-    block: object,
-    property_type: str,
-    config: _HybridConfig = _HYBRID_CONFIG,
-) -> set[str]:
+def _reusable_hybrid_components(block: dict, config: _HybridConfig) -> set[str]:
     """Return stored components whose semantic policy still matches."""
-    if not isinstance(block, dict):
-        return set()
-    identity = _hybrid_identity(con, property_type)
-    if any(
-        block.get(key) != identity[key] for key in ("property_type", "hash_fingerprint")
-    ):
-        return set()
     stored = block.get("components")
     if not isinstance(stored, dict):
         return set()
@@ -1486,12 +1479,15 @@ def _reusable_hybrid_components(
         found = found.get("policy") if isinstance(found, dict) else None
         if not isinstance(found, dict):
             return False
-        # Lookups cap a larger stored prefix to reproduce a tighter build exactly.
-        if name == "prefix" and isinstance(found.get("cap"), int):
-            return (
-                found["cap"] >= policy["cap"] and found | {"cap": policy["cap"]} == policy
+        # Lookups discard longer posting lists and probe only the requested bands.
+        bounds = {"prefix": ("cap",), "bands": ("cap", "bands")}.get(name, ())
+        return (
+            all(
+                isinstance(found.get(key), int) and found[key] >= policy[key]
+                for key in bounds
             )
-        return found == policy
+            and found | {key: policy[key] for key in bounds} == policy
+        )
 
     reusable = {
         name for name, policy in config.components.items() if covers(name, policy)
@@ -1516,73 +1512,30 @@ def _write_hybrid_components(
     folder: str | Path,
     *,
     config: _HybridConfig = _HYBRID_CONFIG,
-    existing: dict | None = None,
-    batch_size: int | None = None,
-    shard_size: int | None = None,
 ) -> tuple[dict[str, object], list[str | Path]]:
-    """Stage hybrid components in a new versioned directory, reusing valid ones.
-
-    The caller publishes the returned manifest block after every file is in place.
-    """
+    """Write all hybrid components before the caller publishes the manifest."""
     remote = is_remote_folder_reference(folder)
     if isinstance(canonical, list):
         canonical = con.read_parquet(canonical)
-    property_type = str(canonical.select("unique_id").types[0])
-    required = config.required
-    reusable = set()
-    if existing is not None and not remote:
-        reusable = _reusable_hybrid_components(
-            con, existing, property_type, config
-        ).intersection(required)
-    missing = tuple(name for name in required if name not in reusable)
     directory = (
         f"{_HYBRID_DIRNAME}/{datetime.now(timezone.utc):%Y%m%dT%H%M%S}-{uuid4().hex[:8]}"
     )
-    components: dict[str, dict[str, object]] = {}
     with _scratch_directory() as staging:
         built = staging / "built"
         scratch = staging / "scratch"
         built.mkdir()
         scratch.mkdir()
-        old_files = {}
-        if reusable:
-            assert existing is not None
-            for name in reusable:
-                components[name] = existing["components"][name]
-                old_files |= {
-                    file: Path(path)
-                    for file, path in zip(
-                        sorted(existing["components"][name]["files"]),
-                        _hybrid_paths(folder, existing, name),
-                    )
-                }
-        dictionary = old_files.get(_DICTIONARY_FILENAME)
-        build = {}
-        if missing:
-            build = _build_hybrid_index(
-                con,
-                canonical,
-                built,
-                scratch,
-                config=config,
-                components=missing,
-                dictionary=dictionary,
-                batch_size=batch_size,
-                shard_size=shard_size,
-            )
-            policies = config.components
-            for name, report in build.pop("components").items():
-                components[name] = report | {"policy": policies[name]}
-        aliases, properties = canonical.aggregate(
-            "count(*), count(DISTINCT unique_id)"
-        ).fetchall()[0]
-        block = _hybrid_identity(con, property_type) | {
+        build = _build_hybrid_index(con, canonical, built, scratch, config=config)
+        policies = config.components
+        block = _hybrid_identity(con, build["property_type"]) | {
             "directory": directory,
-            "aliases": aliases,
-            "properties": properties,
-            "reused_components": sorted(reusable),
-            "build": build.get("build", {}),
-            "components": components,
+            "aliases": build["aliases"],
+            "properties": build["properties"],
+            "build": build["build"],
+            "components": {
+                name: report | {"policy": policies[name]}
+                for name, report in build["components"].items()
+            },
         }
         paths: list[str | Path] = []
         if remote:
@@ -1599,8 +1552,6 @@ def _write_hybrid_components(
             target = Path(folder) / directory
             target.mkdir(parents=True)
             try:
-                for name, source in old_files.items():
-                    shutil.copyfile(source, target / name)
                 for path in built.glob("*.parquet"):
                     shutil.move(path, target / path.name)
             except BaseException:
@@ -1608,84 +1559,6 @@ def _write_hybrid_components(
                 raise
             paths = sorted(target.glob("*.parquet"))
     return block, paths
-
-
-def _add_hybrid_components(
-    folder: str | Path,
-    con: duckdb.DuckDBPyConnection,
-    *,
-    batch_size: int | None = None,
-    shard_size: int | None = None,
-) -> dict[str, object]:
-    """Add or refresh hybrid components in an existing local prepared folder.
-
-    Compatible components are reused, the manifest is published last and the
-    previous component version is kept for rollback.
-    """
-    if is_remote_folder_reference(folder):
-        raise ValueError("Re-run prepare_canonical_folder() for remote folders.")
-    folder = Path(folder)
-    manifest = _read_manifest(folder, con)
-    existing = manifest.get("hybrid")
-    canonical = load_prepared_canonical_data(folder, con).addresses
-    property_type = str(canonical.select("unique_id").types[0])
-    if isinstance(existing, dict) and set(_HYBRID_COMPONENTS) <= (
-        _reusable_hybrid_components(con, existing, property_type)
-    ):
-        _load_hybrid_sidecar(folder, con)
-        return existing
-    block, paths = _write_hybrid_components(
-        con,
-        canonical,
-        folder,
-        existing=existing if isinstance(existing, dict) else None,
-        batch_size=batch_size,
-        shard_size=shard_size,
-    )
-    tmp = folder / f"{MANIFEST_FILENAME}.tmp"
-    try:
-        canonical_files = {}
-        for path in _resolve_canonical_parquet_paths(folder):
-            name = str(path.relative_to(folder))
-            meta = manifest.get("files", {}).get(name)
-            canonical_files[name] = (
-                meta.get("sha256") if isinstance(meta, dict) else None
-            ) or _sha256_file(path)
-        files = {
-            name: meta
-            for name, meta in manifest.get("files", {}).items()
-            if not name.startswith(f"{_HYBRID_DIRNAME}/")
-        }
-        for path in paths:
-            path = Path(path)
-            files[str(path.relative_to(folder))] = {
-                "size_bytes": path.stat().st_size,
-                "sha256": _sha256_file(path),
-                "columns": [],
-            }
-        for name, sha in canonical_files.items():
-            meta = files.get(name) if isinstance(files.get(name), dict) else {}
-            files[name] = meta | {
-                "size_bytes": (folder / name).stat().st_size,
-                "sha256": sha,
-            }
-        block["snapshot_sha256"] = canonical_files
-        manifest |= {"hybrid": block, "files": files}
-        tmp.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-        tmp.replace(folder / MANIFEST_FILENAME)
-    except BaseException:
-        # Unpublished versions are unreachable, so remove them with the temp manifest.
-        tmp.unlink(missing_ok=True)
-        shutil.rmtree(folder / str(block["directory"]), ignore_errors=True)
-        raise
-    keep = {block["directory"]}
-    if isinstance(existing, dict) and isinstance(existing.get("directory"), str):
-        keep.add(existing["directory"])
-    for version in (folder / _HYBRID_DIRNAME).iterdir():
-        if f"{_HYBRID_DIRNAME}/{version.name}" not in keep:
-            shutil.rmtree(version)
-    _load_hybrid_sidecar(folder, con)
-    return block
 
 
 def _missing_hybrid(
@@ -1722,11 +1595,7 @@ def _load_hybrid_sidecar(
             "incompatible with this UKAM or DuckDB version",
             config=config,
         )
-    required = config.required
-    stale = sorted(
-        set(required)
-        - _reusable_hybrid_components(con, block, str(property_type), config)
-    )
+    stale = sorted(set(_HYBRID_COMPONENTS) - _reusable_hybrid_components(block, config))
     if stale:
         raise _missing_hybrid(
             folder,
@@ -1752,7 +1621,7 @@ def _load_hybrid_sidecar(
     }
     relations = {}
     try:
-        for component in required:
+        for component in _HYBRID_COMPONENTS:
             stored = block["components"][component]["files"]
             paths = _hybrid_paths(folder, block, component)
             if not paths:
