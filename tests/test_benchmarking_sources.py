@@ -8,6 +8,8 @@ import pytest
 from benchmarking.config.datasets import _clean_output
 from benchmarking.config.sources import resolve_data_path
 
+pytestmark = pytest.mark.benchmarking
+
 
 def test_dataset_cleaning_retains_missing_postcodes() -> None:
     with duckdb.connect() as connection:

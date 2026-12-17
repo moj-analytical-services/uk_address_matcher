@@ -249,6 +249,13 @@ This is why the second pass is often helpful for same-street or same-building
 competitions where multiple candidates already look plausible under the main
 Splink model.
 
+The final reranker also checks whether a same-postcode shortlisted property is
+supported by an explicit annexe or caravan role, a named plot, or a name that a
+rival mentions only in access directions. The checks use cleaned text and
+postcode only, and leave the scores unchanged if they nominate different
+properties. They run for both Balanced and Precision without expanding the
+shortlist or bypassing acceptance thresholds.
+
 ## 4. Final best-match selection
 
 After the local re-ranking, [../../../post_linkage/analyse_results.py](../../../post_linkage/analyse_results.py) computes:

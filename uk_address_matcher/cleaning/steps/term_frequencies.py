@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from uk_address_matcher.cleaning.address_vocabulary import _FLOOR_TOKEN_ALIASES_SQL
 from uk_address_matcher.sql_pipeline.helpers import package_resource_read_sql
 from uk_address_matcher.sql_pipeline.steps import CTEStep, pipeline_stage
 
@@ -213,6 +214,15 @@ def _add_numeric_term_frequencies_using_registered_df():
     return steps
 
 
+def _global_common_end_tokens_sql() -> str:
+    source = package_resource_read_sql("uk_address_matcher.data", "common_end_tokens.csv")
+    return f"""
+        SELECT array_agg(token) AS end_tokens_to_remove
+        FROM ({source})
+        WHERE token_count > 3000
+    """
+
+
 @pipeline_stage(
     name="move_common_end_tokens_to_field",
     description=(
@@ -231,15 +241,6 @@ def _move_common_end_tokens_to_field():
     base_sql = """
     SELECT * FROM {input}
     """
-
-    read_common_tokens_sql = package_resource_read_sql(
-        "uk_address_matcher.data", "common_end_tokens.csv"
-    )
-    common_end_tokens_sql = f"""
-        select array_agg(token) as end_tokens_to_remove
-        from ({read_common_tokens_sql})
-        where token_count > 3000
-        """
 
     joined_sql = """
     SELECT *
@@ -276,13 +277,54 @@ def _move_common_end_tokens_to_field():
 
     steps = [
         CTEStep("base", base_sql),
-        CTEStep("common_end_tokens", common_end_tokens_sql),
+        CTEStep("common_end_tokens", _global_common_end_tokens_sql()),
         CTEStep("joined", joined_sql),
         CTEStep("end_tokens_included", end_tokens_included_sql),
         CTEStep("final", final_sql),
     ]
 
     return steps
+
+
+@pipeline_stage(
+    name="annotate_locality_endings",
+    description="Recognise literal trailing locality tokens without changing scoring",
+    tags="term_frequency_analysis",
+)
+def _annotate_locality_endings(
+    *, district_endings_sql: str | None, token_column: str
+) -> str:
+    if district_endings_sql is None:
+        district_endings_sql = """
+            SELECT NULL::VARCHAR AS district, NULL::VARCHAR[] AS endings WHERE false
+        """
+    tokens = (
+        "source.clean_full_address_tokens"
+        if token_column == "clean_full_address_tokens"
+        else "string_split(source.clean_full_address, ' ')"
+    )
+    return f"""
+        WITH source AS (
+            SELECT *, regexp_full_match(coalesce(postcode, ''),
+                '(?:GIR 0AA|[A-Z]{{1,2}}[0-9][A-Z0-9]? [0-9][A-Z]{{2}})'
+            ) AS has_full_postcode
+            FROM {{input}}
+        )
+        SELECT source.* EXCLUDE (has_full_postcode),
+            CASE WHEN has_full_postcode THEN
+                list_filter({tokens}[-2:],
+                    lambda token: list_contains(profile.endings, token))
+            ELSE
+                list_filter({tokens}[-3:],
+                    lambda token: list_contains(vocabulary.end_tokens_to_remove, token)
+                )
+            END AS locality_end_tokens
+        FROM source
+        LEFT JOIN ({district_endings_sql}) AS profile
+            ON has_full_postcode
+            AND split_part(source.postcode, ' ', 1) = profile.district
+        CROSS JOIN ({_global_common_end_tokens_sql()}) AS vocabulary
+    """
 
 
 @pipeline_stage(
@@ -392,21 +434,12 @@ def _separate_unusual_tokens():
 def _generalised_token_aliases():
     """Apply token aliasing/normalisation over distinguishing tokens."""
 
-    GENERALISED_TOKEN_ALIASES_CASE_STATEMENT = """
-        CASE
-            WHEN token in ('FIRST', 'SECOND', 'THIRD', 'TOP') THEN ['UPPERFLOOR', 'LEVEL']
-            WHEN token in ('GARDEN', 'GROUND') THEN ['GROUNDFLOOR', 'LEVEL']
-            WHEN token in ('BASEMENT') THEN ['LEVEL']
-            ELSE [TOKEN]
-        END
-    """
-
     sql = f"""
     SELECT
         *,
         flatten(
             list_transform(distinguishing_adj_start_tokens, lambda token:
-               {GENERALISED_TOKEN_ALIASES_CASE_STATEMENT}
+               {_FLOOR_TOKEN_ALIASES_SQL}
             )
         ) AS distinguishing_adj_token_aliases
     FROM {{input}}

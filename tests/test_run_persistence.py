@@ -26,6 +26,8 @@ from uk_address_matcher import SplinkStage
 from uk_address_matcher.linking_model.splink_model import _get_production_model_settings
 from uk_address_matcher.post_linkage.match_result.result import MatchResult
 
+pytestmark = pytest.mark.benchmarking
+
 
 @dataclass(frozen=True)
 class DummyStage:
@@ -80,10 +82,10 @@ def test_generate_benchmark_run_id_hashes_timestamp_seed() -> None:
 
 def test_splink_stage_definition_resolves_default_and_custom_settings() -> None:
     default_stage = _serialisable_stage(SplinkStage())
-    default_settings = default_stage["params"]["settings"]
+    default_settings = default_stage["params"]["custom_splink_settings"]
     custom_settings = _serialisable_stage(
-        SplinkStage(settings=_get_production_model_settings())
-    )["params"]["settings"]
+        SplinkStage(custom_splink_settings=_get_production_model_settings())
+    )["params"]["custom_splink_settings"]
 
     assert isinstance(default_settings, dict)
     assert default_settings == custom_settings
@@ -91,6 +93,7 @@ def test_splink_stage_definition_resolves_default_and_custom_settings() -> None:
     assert default_stage["params"]["acceptance_profile"] == "balanced"
     assert default_stage["params"]["minimum_match_weight"] == -20.0
     assert default_stage["params"]["minimum_distinguishability"] == 0.1
+    assert "numericless_acceptance" not in default_stage["params"]
     assert "final_match_weight_threshold" not in default_stage["params"]
     assert "final_distinguishability_threshold" not in default_stage["params"]
 

@@ -9,6 +9,7 @@ from unittest.mock import Mock
 import duckdb
 import pyarrow
 import pytest
+from splink import SettingsCreator
 
 from uk_address_matcher import (
     AddressMatcher,
@@ -19,6 +20,9 @@ from uk_address_matcher import (
     prepare_canonical_folder,
 )
 from uk_address_matcher.cleaning.pipelines import _register_inverted_index_table
+from uk_address_matcher.linking_model.splink_model import (
+    _get_production_model_settings,
+)
 from uk_address_matcher.post_linkage.match_result import MatchResult
 
 CANONICAL_RECORDS = [
@@ -112,6 +116,66 @@ def test_match_with_explicit_stages(con, canonical_data, messy_data):
     assert result.matches().count("*").fetchall()[0][0] > 0
 
 
+@pytest.mark.parametrize("reference", ["raw", "prepared", "legacy"])
+def test_source_locality_endings_use_canonical_district_or_global_fallback(
+    con, tmp_path, reference
+):
+    canonical = _make_addresses(
+        con,
+        [
+            {
+                "unique_id": f"C{index}",
+                "address_concat": f"{index} HIGH STREET CLUN PONTYCLUN",
+                "postcode": "CF72 8AA",
+            }
+            for index in range(100)
+        ],
+    )
+    if reference != "raw":
+        prepare_canonical_folder(canonical, output_folder=tmp_path, con=con)
+        if reference == "legacy":
+            (tmp_path / "ukam_district_endings.parquet").unlink()
+        canonical = tmp_path
+
+    result = AddressMatcher(
+        canonical_addresses=canonical,
+        addresses_to_match=[
+            {
+                "unique_id": "district",
+                "address_concat": "1 HIGH STREET CLUN PONTYCLUN",
+                "postcode": "cf728aa",
+            },
+            *(
+                {
+                    "unique_id": row_id,
+                    "address_concat": "86 BENLAND PETERBOROUGH",
+                    "postcode": postcode,
+                }
+                for row_id, postcode in [
+                    ("missing", None),
+                    ("partial", "CF72"),
+                    ("invalid", "NOT A POSTCODE"),
+                    ("wrong", "N1 1AA"),
+                    ("profiled", "CF72 8AA"),
+                ]
+            ),
+        ],
+        con=con,
+        stages=[ExactMatchStage()],
+    ).match()
+
+    assert result.matches(all_columns=True).select(
+        "address_id, locality_end_tokens, canonical_address_id"
+    ).order("address_id").fetchall() == [
+        ("district", [] if reference == "legacy" else ["CLUN", "PONTYCLUN"], "C1"),
+        ("invalid", ["PETERBOROUGH"], None),
+        ("missing", ["PETERBOROUGH"], None),
+        ("partial", ["PETERBOROUGH"], None),
+        ("profiled", [], None),
+        ("wrong", [], None),
+    ]
+
+
 @pytest.mark.parametrize("matching_num_chunks", [3, 32])
 def test_chunked_matching_preserves_all_rows(
     con, canonical_data, matching_num_chunks, caplog
@@ -173,6 +237,7 @@ def test_chunked_matching_preserves_all_rows(
     expected.close()
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("fail_on_second_chunk", [False, True])
 def test_chunked_splink_reuses_and_cleans_canonical_cache(
     con, canonical_data, tmp_path, monkeypatch, fail_on_second_chunk
@@ -191,6 +256,8 @@ def test_chunked_splink_reuses_and_cleans_canonical_cache(
         {**MESSY_RECORDS[index % len(MESSY_RECORDS)], "unique_id": f"M{index}"}
         for index in range(12)
     ]
+    settings = _get_production_model_settings().create_settings_dict("duckdb")
+    settings["additional_columns_to_retain"].extend(["cached_number", "cached_enum"])
     matcher = AddressMatcher(
         folder,
         _make_addresses(con, records).select(
@@ -199,7 +266,9 @@ def test_chunked_splink_reuses_and_cleans_canonical_cache(
         ),
         con=con,
         stages=[
-            SplinkStage(additional_columns_to_retain=["cached_number", "cached_enum"])
+            SplinkStage(
+                custom_splink_settings=SettingsCreator.from_path_or_dict(settings)
+            )
         ],
         show_progress="off",
     )
@@ -213,7 +282,7 @@ def test_chunked_splink_reuses_and_cleans_canonical_cache(
         ).fetchall() == [(int(matcher.matching_num_chunks == 1),)]
 
     monkeypatch.setattr(matcher, "_register_inverted_index", register_index)
-    expected = matcher.match()
+    expected = None if fail_on_second_chunk else matcher.match()
     cached_files = []
     original_get_linker = splink_model._get_linker
 
@@ -249,16 +318,15 @@ def test_chunked_splink_reuses_and_cleans_canonical_cache(
 
     monkeypatch.setattr(splink_model, "_get_linker", get_linker)
     matcher.matching_num_chunks = 3
-    if fail_on_second_chunk:
+    if expected is None:
         with pytest.raises(RuntimeError, match="stop on second chunk"):
             matcher.match()
     else:
-        actual = matcher.match()
-        stable_columns = "* EXCLUDE (ukam_address_id, canonical_ukam_address_id)"
-        assert actual.matches().select(stable_columns).order("ALL").fetchall() == (
-            expected.matches().select(stable_columns).order("ALL").fetchall()
-        )
-        actual.close()
+        with expected, matcher.match() as actual:
+            stable_columns = "* EXCLUDE (ukam_address_id, canonical_ukam_address_id)"
+            assert actual.matches().select(stable_columns).order("ALL").fetchall() == (
+                expected.matches().select(stable_columns).order("ALL").fetchall()
+            )
     assert len(cached_files) > 1
     assert len(set(cached_files)) == 1
     assert all(not path.exists() for path, _ in cached_files)
@@ -271,7 +339,6 @@ def test_chunked_splink_reuses_and_cleans_canonical_cache(
         ).fetchall()
         == []
     )
-    expected.close()
 
 
 def test_chunked_canonical_count_refreshes_between_matches(con, canonical_data):
@@ -301,6 +368,7 @@ def test_chunked_canonical_count_refreshes_between_matches(con, canonical_data):
         result.close()
 
 
+@pytest.mark.slow
 def test_chunked_matching_with_prepared_canonical(con, canonical_data, tmp_path):
     folder = tmp_path / "prepared"
     prepare_canonical_folder(
@@ -369,6 +437,7 @@ def test_matching_num_chunks_requires_positive_integer(
         AddressMatcher(canonical_data, messy_data, con=con, matching_num_chunks=value)
 
 
+@pytest.mark.slow
 def test_match_5000_rows_with_repeated_external_ids(
     con, canonical_data, tmp_path, record_property
 ):
@@ -692,6 +761,7 @@ def test_join_input_columns_lifetime_is_scoped_to_each_result(
     assert messy_data.count("*").fetchall()[0][0] == 2
 
 
+@pytest.mark.slow
 def test_lean_and_debug_prepared_canonical_matching_is_identical(
     con, canonical_data, messy_data, tmp_path
 ):
@@ -840,9 +910,7 @@ def test_v1_2_0_prepared_canonical_matches(con):
                 ExactMatchStage(),
                 PeeledAddressStage(),
                 SplinkStage(
-                    predict_threshold_match_weight=-20,
-                    final_match_weight_threshold=12,
-                    include_full_postcode_block=True,
+                    minimum_match_weight=12,
                     retain_intermediate_calculation_columns=True,
                 ),
             ],
@@ -921,6 +989,7 @@ def test_inferred_road_scoring_without_road_catalogue_still_matches(
     canonical_path.unlink()
     without_road_path.rename(canonical_path)
     (prepared_folder / "roadlike_places.parquet").unlink()
+    (prepared_folder / "ukam_district_endings.parquet").unlink()
 
     with caplog.at_level(logging.DEBUG, logger="uk_address_matcher"):
         result = AddressMatcher(
@@ -1086,9 +1155,8 @@ def test_match_with_custom_splink_stage(con, canonical_data, messy_data):
         stages=[
             ExactMatchStage(),
             SplinkStage(
-                final_match_weight_threshold=5.0,
+                minimum_match_weight=5.0,
                 retain_intermediate_calculation_columns=True,
-                use_relation_marker_reranker=True,
             ),
         ],
     )
@@ -1097,12 +1165,42 @@ def test_match_with_custom_splink_stage(con, canonical_data, messy_data):
     assert isinstance(result.matches(), duckdb.DuckDBPyRelation)
 
 
-def test_splink_reranker_defaults_align_thresholds_and_disable_relation_markers():
+@pytest.mark.parametrize("mode", ["low", "medium", "high"])
+def test_raw_matching_without_reranking(con, canonical_data, messy_data, mode):
+    stage = SplinkStage(rerank_candidates=False)
+    matcher = AddressMatcher(
+        canonical_addresses=canonical_data,
+        addresses_to_match=messy_data.project("""
+            * REPLACE (
+                replace(address_concat, 'manchester', 'manchestr') AS address_concat
+            )
+        """),
+        con=con,
+        stages=[ExactMatchStage(), PeeledAddressStage(), stage],
+        run_mode=mode,
+        show_progress="off",
+    )
+    with matcher.match() as result:
+        assert result.matches().project("address_id, canonical_address_id").order(
+            "address_id"
+        ).fetchall() == [("M1", "C1"), ("M2", "C2")]
+        raw = con.table(stage.predictions_table)
+        unadjusted = con.table(stage.improved_predictions_table)
+        columns = "ukam_address_id_l, ukam_address_id_r, match_weight"
+        assert raw.count("*").fetchall()[0][0] > 0
+        assert (
+            raw.project(columns).order(columns).fetchall()
+            == unadjusted.project(columns).order(columns).fetchall()
+        )
+        assert unadjusted.filter("mw_adjustment <> 0").fetchall() == []
+
+
+def test_splink_reranker_internal_defaults_are_stable():
     stage = SplinkStage()
 
-    assert stage.predict_threshold_match_weight == -20
-    assert stage.improve_threshold_match_weight == -20
-    assert stage.use_relation_marker_reranker is False
+    assert stage._predict_threshold_match_weight == -20
+    assert stage._improve_threshold_match_weight == -20
+    assert stage._use_relation_marker_reranker is False
 
 
 def test_sequential_matchers_share_connection_with_splink(
@@ -1183,7 +1281,7 @@ def test_splink_matching_preserves_user_tables_with_legacy_internal_names(
         canonical_addresses=canonical_data,
         addresses_to_match=messy_data,
         con=con,
-        stages=[SplinkStage(final_match_weight_threshold=-20.0)],
+        stages=[SplinkStage(minimum_match_weight=-20.0)],
     ).match()
 
     assert result.matches().count("*").fetchall()[0][0] == 2
@@ -1211,7 +1309,7 @@ def test_splink_stage_failure_restores_user_tables_and_leaves_no_leftovers(
         canonical_addresses=canonical_data,
         addresses_to_match=messy_data,
         con=con,
-        stages=[SplinkStage(final_match_weight_threshold=-20.0)],
+        stages=[SplinkStage(minimum_match_weight=-20.0)],
         matching_num_chunks=matching_num_chunks,
     )
     # Matcher input bindings remain available for retrying a failed run.
@@ -1235,7 +1333,7 @@ def test_splink_stage_failure_restores_user_tables_and_leaves_no_leftovers(
 
 def test_match_result_close_is_scoped_and_idempotent(con, canonical_data, messy_data):
     baseline = _catalogue_snapshot(con)
-    stages = [SplinkStage(final_match_weight_threshold=-20.0)]
+    stages = [SplinkStage(minimum_match_weight=-20.0)]
 
     first_result = AddressMatcher(
         canonical_addresses=canonical_data,
@@ -1310,7 +1408,7 @@ def test_file_backed_database_is_clean_after_close(canonical_data, con, tmp_path
             canonical_addresses=canonical,
             addresses_to_match=messy,
             con=file_con,
-            stages=[ExactMatchStage(), SplinkStage(final_match_weight_threshold=-20.0)],
+            stages=[ExactMatchStage(), SplinkStage(minimum_match_weight=-20.0)],
         )
         # Input registrations belong to the reusable matcher, not one result.
         baseline = _catalogue_snapshot(file_con)
@@ -1564,7 +1662,7 @@ def test_canonical_address_filter_applies_to_relation(con):
 def test_stage_repr_is_concise_and_informative():
     exact_repr = repr(ExactMatchStage())
     peeled_repr = repr(PeeledAddressStage())
-    splink_repr = repr(SplinkStage(final_match_weight_threshold=7.0))
+    splink_repr = repr(SplinkStage(minimum_match_weight=7.0))
     trigram_repr = repr(UniqueTrigramStage(min_unique_hits=2))
 
     assert exact_repr.startswith("ExactMatchStage()")

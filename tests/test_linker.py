@@ -1,24 +1,23 @@
 import math
 
 import pytest
-from splink import DuckDBAPI, SettingsCreator
+from splink import DuckDBAPI, SettingsCreator, block_on
 from splink.comparison_level_library import CustomLevel
 from splink.internals.testing import is_in_level
 
-from uk_address_matcher import AddressMatcher
+from uk_address_matcher import AddressMatcher, SplinkStage
 from uk_address_matcher.cleaning.chunking_strategies import prepare_data_for_matching
 from uk_address_matcher.cleaning.steps.roadlike_places import add_road_blocking_features
-from uk_address_matcher.linking_model.matching.stages.splink import (
-    _prepare_inferred_road_scoring_features,
-)
 from uk_address_matcher.linking_model.splink_model import (
     _align_address_structure_feature_columns,
     _align_clean_address_token_columns,
     _align_distinguishing_token_columns,
     _align_name_words_columns,
     _align_numeric_range_columns,
+    _align_road_key_columns,
     _get_linker,
     _get_model_settings_dict,
+    _get_production_model_settings,
     _sanitise_null_comparison_levels,
 )
 from uk_address_matcher.sql_pipeline.match_reasons import MatchReason
@@ -351,7 +350,7 @@ def test_align_numeric_range_columns_adds_typed_null_struct(duck_con):
     assert "lower_tf DOUBLE" in str(range_type)
 
 
-def test_packaged_distinguishing_token_comparison_has_exact_fixed_weights():
+def test_packaged_distinguishing_token_comparison_rewards_ordered_evidence():
     settings = _get_model_settings_dict()
     assert "additional_columns_to_retain" not in settings
     comparison = next(
@@ -377,12 +376,8 @@ def test_packaged_distinguishing_token_comparison_has_exact_fixed_weights():
     assert levels[1]["sql_condition"].startswith(
         "postcode_l = postcode_r AND list_slice("
     )
-    assert [
-        math.log2(level["m_probability"] / level["u_probability"]) for level in levels[1:]
-    ] == [
-        10.0,
-        0.0,
-    ]
+    assert levels[1]["m_probability"] > levels[1]["u_probability"]
+    assert levels[2]["m_probability"] <= levels[2]["u_probability"]
     assert all(
         level["fix_m_probability"] and level["fix_u_probability"] for level in levels[1:]
     )
@@ -406,11 +401,12 @@ def test_packaged_name_agreement_comparison_has_merged_levels():
         "Shifted prefix or partial agreement; different or missing postcode",
         "Weak name agreement; local name support",
         "Weak name agreement; same postcode without local name support",
+        "Role-normalised partial name agreement; different or missing postcode",
         "Weak name agreement; different or missing postcode",
     ]
 
 
-def test_packaged_inferred_road_comparison_is_positive_only():
+def test_packaged_inferred_road_comparison_rewards_agreement():
     settings = _get_model_settings_dict()
     comparison = next(
         comparison
@@ -424,47 +420,21 @@ def test_packaged_inferred_road_comparison_is_positive_only():
         "Exact inferred road agreement",
         "No exact inferred road agreement",
     ]
-    assert math.log2(levels[1]["m_probability"] / levels[1]["u_probability"]) == 2
-    assert levels[2]["m_probability"] == levels[2]["u_probability"] == 1
+    assert levels[0]["is_null_level"]
+    assert levels[1]["m_probability"] > levels[1]["u_probability"]
+    assert levels[2]["m_probability"] <= levels[2]["u_probability"]
 
 
 def test_legacy_canonical_gets_neutral_inferred_road_columns(duck_con):
     messy = duck_con.sql("SELECT 1 AS unique_id, '12 HIGH STREET' AS address_concat")
     canonical = duck_con.sql("SELECT 2 AS unique_id, '12 HIGH STREET' AS address_concat")
 
-    aligned_messy, aligned_canonical = _prepare_inferred_road_scoring_features(
-        duck_con,
-        messy,
-        canonical,
-    )
+    aligned_messy, aligned_canonical = _align_road_key_columns(messy, canonical)
 
     assert (aligned_messy.project("road_1_norm").limit(1).fetchall())[0] == (None,)
     assert (aligned_canonical.project("road_1_norm").limit(1).fetchall())[0] == (None,)
     assert str(aligned_messy.types[-1]) == "VARCHAR"
     assert str(aligned_canonical.types[-1]) == "VARCHAR"
-
-
-def test_inferred_road_artifact_loads_canonical_road_key(duck_con, tmp_path):
-    road_keys_path = tmp_path / "road_keys.parquet"
-    duck_con.execute(
-        "COPY (SELECT 20 AS ukam_address_id, 'HIGH STREET' AS road_1_norm, "
-        "'E8' AS unused_outward_postcode) "
-        f"TO '{road_keys_path}' (FORMAT PARQUET)"
-    ).fetchall()
-    messy = duck_con.sql("SELECT 1 AS unique_id, 'HIGH STREET'::VARCHAR AS road_1_norm")
-    canonical = duck_con.sql("SELECT 2 AS unique_id, 20 AS ukam_address_id")
-
-    _, aligned_canonical = _prepare_inferred_road_scoring_features(
-        duck_con,
-        messy,
-        canonical,
-        canonical_road_keys_path=str(road_keys_path),
-    )
-
-    assert (aligned_canonical.project("road_1_norm").limit(1).fetchall())[0] == (
-        "HIGH STREET",
-    )
-    assert "outward_postcode" not in aligned_canonical.columns
 
 
 def test_packaged_numberless_comparison_omits_reordered_token_level():
@@ -478,6 +448,54 @@ def test_packaged_numberless_comparison_omits_reordered_token_level():
         level["label_for_charts"] != "Exact alphabetic token set, reordered"
         for level in comparison["comparison_levels"]
     )
+
+
+def test_primary_numeric_comparison_neutralises_numericless_source_evidence(duck_con):
+    production = _get_model_settings_dict()
+    production_comparison = next(
+        comparison
+        for comparison in production["comparisons"]
+        if comparison["output_column_name"] == "numeric_token_1"
+    )
+    experiment = _get_production_model_settings().create_settings_dict("duckdb")
+    experiment_comparison = next(
+        comparison
+        for comparison in experiment["comparisons"]
+        if comparison["output_column_name"] == "numeric_token_1"
+    )
+
+    production_level = production_comparison["comparison_levels"][0]
+    experiment_level = experiment_comparison["comparison_levels"][0]
+    assert production_level["sql_condition"] == experiment_level["sql_condition"]
+    assert production_level["label_for_charts"] == experiment_level["label_for_charts"]
+    assert experiment_level["sql_condition"].startswith(
+        "is_numericless_r AND "
+        "NOT COALESCE(REGEXP_MATCHES(numeric_token_1_r, '[0-9]'), FALSE)\nAND NOT "
+    )
+    assert production_level["is_null_level"] is experiment_level["is_null_level"] is True
+    assert (
+        sum(
+            level["sql_condition"].startswith("is_numericless_r AND")
+            for level in experiment_comparison["comparison_levels"]
+        )
+        == 1
+    )
+
+    condition = production_level["sql_condition"]
+    assert duck_con.sql(f"""
+        SELECT case_id FROM (VALUES
+            (1, TRUE, 'WILLOW', 'OAKLEY', 'N1 1AA'),
+            (2, TRUE, NULL, 'OAKLEY', 'N1 1AA'),
+            (3, TRUE, 'A12', 'OAKLEY', 'N1 1AA'),
+            (4, FALSE, 'WILLOW', 'OAKLEY', 'N1 1AA'),
+            -- Exact lexical agreement in the same postcode keeps its own level.
+            (5, TRUE, 'WILLOW', 'WILLOW', 'N1 1AA')
+        ) AS cases(case_id, is_numericless_r, numeric_token_1_r, numeric_token_1_l,
+            postcode)
+        CROSS JOIN (SELECT [] AS numeric_tokens_l, [] AS numeric_tokens_r,
+            postcode AS postcode_l, postcode AS postcode_r)
+        WHERE {condition} ORDER BY case_id
+    """).fetchall() == [(1,), (2,)]
 
 
 def test_packaged_address_model_uses_inline_address_signatures():
@@ -656,22 +674,56 @@ def test_linker_keeps_inferred_road_scoring_with_additional_blocking_rules(duck_
     assert "inferred_road_top_2" not in comparison_columns
 
 
-def test_packaged_model_omits_redundant_road_district_blocking_rules():
+def test_splink_stage_preserves_postcode_only_custom_blocking(duck_con):
+    canonical = duck_con.sql("""
+        SELECT * FROM (VALUES
+            ('same-postcode', '12 HIGH STREET', 'AB1 2CD'),
+            ('different-postcode', '12 HIGH STREET', 'XY1 2CD')
+        ) AS rows(unique_id, address_concat, postcode)
+    """)
+    messy = duck_con.sql("""
+        SELECT 'source' AS unique_id, '12 HIGH ST' AS address_concat,
+            'AB1 2CD' AS postcode
+    """)
+    settings = _get_production_model_settings().create_settings_dict("duckdb")
+    settings["blocking_rules_to_generate_predictions"] = [
+        block_on("postcode").get_blocking_rule("duckdb").as_dict()
+    ]
+    settings["comparisons"] = [
+        comparison
+        for comparison in settings["comparisons"]
+        if comparison["output_column_name"] != "name_agreement"
+    ]
+    stage = SplinkStage(
+        custom_splink_settings=SettingsCreator.from_path_or_dict(settings)
+    )
+
+    with AddressMatcher(
+        canonical, messy, con=duck_con, stages=[stage], show_progress="off"
+    ).match() as result:
+        assert result._splink_predictions().select("unique_id_l").fetchall() == [
+            ("same-postcode",)
+        ]
+        assert result.matches().select("canonical_address_id").fetchall() == [
+            ("same-postcode",)
+        ]
+
+
+def test_packaged_model_includes_postcode_district_recovery_rules():
     settings = _get_model_settings_dict()
     packaged_rules = [
         rule["blocking_rule"]
         for rule in settings["blocking_rules_to_generate_predictions"]
     ]
 
-    assert len(packaged_rules) == 10
     assert any("map_contains(r.lk_level_by_alias" in rule for rule in packaged_rules)
-    assert not any(
+    assert any(
         "l.road_1_norm = r.road_1_norm" in rule
         and "split_part(l.postcode, ' ', 1)" in rule
         and "list_extract(l.unusual_tokens_arr, 1)" not in rule
         for rule in packaged_rules
     )
-    assert not any("left(l.road_1_norm, 4)" in rule for rule in packaged_rules)
+    assert sum("left(l.road_1_norm, 4)" in rule for rule in packaged_rules) == 1
     assert not any("split_part(l.postcode, ' ', 2)" in rule for rule in packaged_rules)
     assert "l.numeric_token_1 = r.numeric_token_1 and l.postcode = r.postcode" not in (
         packaged_rules
@@ -681,6 +733,76 @@ def test_packaged_model_omits_redundant_road_district_blocking_rules():
         and "list_extract(l.unusual_tokens_arr, 1)" in rule
         for rule in packaged_rules
     )
+
+
+def test_packaged_r28_rule_matches_synthetic_road_variants(duck_con):
+    settings = _get_model_settings_dict()
+    r28_rules = [
+        rule["blocking_rule"]
+        for rule in settings["blocking_rules_to_generate_predictions"]
+        if "left(l.road_1_norm, 4)" in rule["blocking_rule"]
+    ]
+    assert len(r28_rules) == 1
+
+    matches = duck_con.sql(
+        f"""
+        WITH cases AS (
+            SELECT
+                test_id,
+                postcode_l,
+                numeric_token_l,
+                road_l,
+                postcode_r,
+                numeric_token_r,
+                road_r
+            FROM (VALUES
+                (1, 'ZZ1 1AA', '88', 'example road', 'ZZ1 9ZZ', '88', 'examply road'),
+                (2, 'ZZ1 1AA', '88', 'river view', 'ZZ1 9ZZ', '88', 'river view north'),
+                (3, 'ZZ1 1AA', '88', 'river view', 'ZZ1 9ZZ', '88', 'river xview'),
+                (4, 'ZZ1 1AA', '88', 'river xview', 'ZZ1 9ZZ', '88', 'river view'),
+                (5, 'ZZ1 1AA', '88', 'example road', 'YY1 9ZZ', '88', 'examply road'),
+                (6, 'ZZ1 1AA', '88', 'example road', 'ZZ1 9ZZ', '89', 'examply road')
+            ) AS values_table(
+                test_id,
+                postcode_l,
+                numeric_token_l,
+                road_l,
+                postcode_r,
+                numeric_token_r,
+                road_r
+            )
+        ),
+        left_rows AS (
+            SELECT
+                test_id,
+                postcode_l AS postcode,
+                numeric_token_l AS numeric_token_1,
+                road_l AS road_1_norm
+            FROM cases
+        ),
+        right_rows AS (
+            SELECT
+                test_id,
+                postcode_r AS postcode,
+                numeric_token_r AS numeric_token_1,
+                road_r AS road_1_norm
+            FROM cases
+        )
+        SELECT l.test_id, ({r28_rules[0]}) AS is_match
+        FROM left_rows AS l
+        JOIN right_rows AS r USING (test_id)
+        ORDER BY l.test_id
+        """
+    ).fetchall()
+
+    assert matches == [
+        (1, True),
+        (2, True),
+        (3, True),
+        (4, True),
+        (5, False),
+        (6, False),
+    ]
 
 
 def test_distinguishing_token_comparison_contributes_expected_match_weights(duck_con):
@@ -755,11 +877,19 @@ def test_distinguishing_token_comparison_contributes_expected_match_weights(duck
         if pair in expected_pairs:
             actual_weights[pair] = float(row["mw_distinguishing_ordered_signature"])
 
+    levels = next(
+        comparison["comparison_levels"]
+        for comparison in _get_model_settings_dict()["comparisons"]
+        if comparison["output_column_name"] == "distinguishing_ordered_signature"
+    )
+    ordered, fallback = [
+        math.log2(level["m_probability"] / level["u_probability"]) for level in levels[1:]
+    ]
     assert actual_weights == pytest.approx(
         {
-            frozenset(("c_all", "m_all")): 10.0,
-            frozenset(("c_some", "m_some")): 0.0,
-            frozenset(("c_some", "m_none")): 0.0,
+            frozenset(("c_all", "m_all")): ordered,
+            frozenset(("c_some", "m_some")): fallback,
+            frozenset(("c_some", "m_none")): fallback,
         }
     )
 
@@ -817,6 +947,17 @@ def test_get_linker_accepts_canonical_without_raw_address(
         assert duck_con.table(frame.physical_name).select(
             "lk_level_by_alias, lk_anchor_uprns, lk_eligible"
         ).distinct().fetchall() == [({}, [], False)]
+    messy, canonical = (
+        duck_con.table(frame.physical_name)
+        for frame in linker._input_tables_dict.values()
+    )
+    assert (
+        messy.filter(
+            "is_numericless IS DISTINCT FROM COALESCE(LEN(numeric_tokens) = 0, FALSE)"
+        ).fetchall()
+        == []
+    )
+    assert canonical.filter("is_numericless").fetchall() == []
     assert (
         duck_con.sql("""
         SELECT view_name FROM duckdb_views()

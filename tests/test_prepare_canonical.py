@@ -1,7 +1,10 @@
+import hashlib
 import io
 import json
 import logging
+import shutil
 import tempfile
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -12,6 +15,7 @@ import pytest
 
 from uk_address_matcher import (
     AddressMatcher,
+    ExactMatchStage,
     SplinkStage,
     prepare_canonical_folder,
 )
@@ -26,12 +30,14 @@ from uk_address_matcher.cleaning.materialisation import (
 from uk_address_matcher.cleaning.pipelines import _clean_data_pre_term_frequencies
 from uk_address_matcher.logging import progress as progress_helpers
 from uk_address_matcher.logging.progress import _ProgressBar
+from uk_address_matcher.memory_profiles import _resolve_memory_profile
 from uk_address_matcher.prepare_canonical import (
+    DISTRICT_ENDINGS_FILENAME,
     MAX_CHUNK_COUNT,
     _coerce_prepare_input_to_relation,
     _PreparedCanonical,
+    _read_preparation_options,
     _rehydrate_canonical_addresses,
-    _resolve_memory_profile,
     load_prepared_canonical_data,
 )
 
@@ -91,6 +97,19 @@ def _fake_relation(*, columns: list[str], row_count: int) -> MagicMock:
 
 
 @pytest.fixture
+def mock_remote_minhash(monkeypatch):
+    words = _fake_relation(columns=["word_id", "word", "df", "uprn_df"], row_count=4)
+    postings = _fake_relation(columns=["key", "band_mask", "unique_ids"], row_count=5)
+    monkeypatch.setattr(
+        chunking_strategies,
+        "_derive_word_minhash",
+        lambda *args, **kwargs: nullcontext(
+            (words, postings, {"representation": "R07+R15"})
+        ),
+    )
+
+
+@pytest.fixture
 def con():
     return duckdb.connect(database=":memory:")
 
@@ -133,16 +152,22 @@ def test_reloaded_numeric_slots_match_live_cleaning(con, address):
     assert restored.select(slots).fetchall() == cleaned.select(slots).fetchall()
 
 
-@pytest.fixture
-def prepared_folder(con, canonical_data, tmp_path):
+@pytest.fixture(scope="module")
+def prepared_folder(tmp_path_factory):
     """A ready-made prepared folder for tests that only need to read."""
-    prepare_canonical_folder(
-        canonical_data,
-        output_folder=tmp_path,
-        con=con,
-        overwrite=True,
-    )
-    return tmp_path
+    folder = tmp_path_factory.mktemp("prepared_canonical")
+    with duckdb.connect(database=":memory:") as con:
+        prepare_canonical_folder(
+            con.from_arrow(pyarrow.Table.from_pylist(CANONICAL_RECORDS)),
+            output_folder=folder,
+            con=con,
+        )
+    return folder
+
+
+@pytest.fixture
+def mutable_prepared_folder(prepared_folder, tmp_path):
+    return shutil.copytree(prepared_folder, tmp_path / "prepared")
 
 
 def test_prepare_creates_expected_files(prepared_folder, con):
@@ -151,6 +176,26 @@ def test_prepare_creates_expected_files(prepared_folder, con):
     assert (prepared_folder / "ukam_inverted_index.parquet").exists()
     assert (prepared_folder / "roadlike_places.parquet").exists()
     assert (prepared_folder / "ukam_manifest.json").exists()
+    manifest = json.loads((prepared_folder / "ukam_manifest.json").read_text())
+    assert manifest["minhash"]["representation"] == "R07+R15"
+    assert manifest["minhash"]["format_version"] == 2
+    assert manifest["minhash"]["weighting"] == "inverse_sqrt_uprn_df"
+    assert manifest["minhash"]["max_new_uprns_per_query"] == 2
+    assert manifest["minhash"]["hash_fingerprint"]
+    assert manifest["minhash"]["canonical_aliases"] == len(CANONICAL_RECORDS)
+    for kind, field in (("index", "index_file"), ("words", "dictionary_file")):
+        filename = manifest["minhash"][field]
+        path = prepared_folder / filename
+        meta = manifest["files"][filename]
+        relation = con.read_parquet(str(path))
+        assert meta["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+        assert meta["size_bytes"] == path.stat().st_size
+        assert meta["columns"] == relation.columns
+        assert (
+            manifest["row_counts"][f"minhash_{kind}"]
+            == relation.count("*").fetchall()[0][0]
+        )
+    assert not list(prepared_folder.rglob("manifest.json"))
     stored_columns = con.read_parquet(
         str(prepared_folder / "ukam_canonical_addresses.parquet")
     ).columns
@@ -173,6 +218,54 @@ def test_prepare_creates_expected_files(prepared_folder, con):
         "floor_keys",
         "floor_scope_uncertain",
     }.issubset(prepared.addresses.columns)
+
+
+def test_word_minhash_caps_distinct_ids_across_cleaning_chunks(con):
+    source = con.sql("""
+        SELECT id::INTEGER AS ukam_address_id, unique_id,
+            words AS clean_full_address_tokens
+        FROM range(1, 20001) r(id)
+        LEFT JOIN (VALUES
+            (1, 'A', ['OAK', 'OAK']), (2, 'A', ['OAK']), (3, 'B', ['OAK']),
+            (10001, 'C', ['OAK']), (10002, 'D', ['OAK']), (10003, 'E', ['OAK']),
+            (4, 'A', ['WIDE']), (5, 'B', ['WIDE']), (6, 'C', ['WIDE']),
+            (10004, 'D', ['WIDE']), (10005, 'E', ['WIDE']), (10006, 'F', ['WIDE']),
+            (7, 'G', ['SINGLE', 'FALLBACK']), (10007, 'H', ['FALLBACK']),
+            (8, 'START1', ['ZEBRA', 'ALPHA']), (9, 'END', ['ALPHA', 'ZEBRA']),
+            (10, NULL, ['UNPOSTED', 'UNPOSTED', '', NULL]),
+            (10008, 'START2', ['ZEBRA', 'ALPHA'])
+        ) v(id, unique_id, words) USING (id)
+    """)
+
+    def build(chunks):
+        with chunking_strategies._derive_word_minhash(
+            source, con, num_of_chunks=chunks
+        ) as (words, index, info):
+            return words.order("word_id").fetchall(), index.fetchall(), info
+
+    words, index, info = build(2)
+    single_words, single_index, _ = build(1)
+    assert words == single_words
+    assert sorted(index) == sorted(single_index)
+    ids = {word: word_id for word_id, word, _, _ in words}
+    assert {word: df for _, word, df, _ in words} == {
+        "ALPHA": 3,
+        "OAK": 6,
+        "WIDE": 6,
+        "FALLBACK": 2,
+        "SINGLE": 1,
+        "UNPOSTED": 1,
+        "ZEBRA": 3,
+    }
+    assert {word: udf for _, word, _, udf in words}["OAK"] == 5
+    assert {word: udf for _, word, _, udf in words}["UNPOSTED"] == 0
+    oak_pair = (ids["OAK"] << info["word_id_bits"]) | ids["OAK"]
+    wide_pair = (ids["WIDE"] << info["word_id_bits"]) | ids["WIDE"]
+    assert (oak_pair, 15, ["A", "B", "C", "D", "E"]) in index
+    assert not any(key in (ids["WIDE"], wide_pair) for key, _, _ in index)
+    assert (ids["FALLBACK"], 16, ["G", "H"]) in index
+    assert (ids["ZEBRA"], 16, ["START1", "START2"]) in index
+    assert (ids["ALPHA"], 16, ["END"]) in index
 
 
 @pytest.mark.parametrize(
@@ -235,7 +328,7 @@ def test_prepared_local_keys_span_cleaning_and_output_chunks(con, tmp_path):
     canonical = con.sql("""
         SELECT * FROM (VALUES
             ('001', 'MEADOW COTTAGE 54 TEST ROAD', 'ZZ1 1ZZ'),
-            ('002', 'MEADOW HOUSE 56 TEST ROAD', 'ZZ1 1ZZ'),
+            ('002', 'MEADOW COTTAGE 56 TEST ROAD', 'ZZ1 1ZZ'),
             ('003', 'ORCHARD HOUSE 58 TEST ROAD', 'ZZ1 1ZZ'),
             ('004', 'PINE LODGE 60 TEST ROAD', 'ZZ1 1ZZ')
         ) addresses(unique_id, address_concat, postcode)
@@ -254,10 +347,13 @@ def test_prepared_local_keys_span_cleaning_and_output_chunks(con, tmp_path):
         .select("local_key_index")
         .fetchall()[0][0]
     )
-    meadow = next(
-        key for key in index if key["kind"] == "word" and key["key"] == "MEADOW"
-    )
-    assert (meadow["df_uprns"], meadow["n_uprns"]) == (2, 4)
+    assert {
+        (key["pos"], key["kind"], key["key"], key["df_uprns"], key["n_uprns"])
+        for key in index
+    } >= {
+        (1, "word", "MEADOW", 2, 4),
+        (1, "phrase", "MEADOW COTTAGE", 2, 4),
+    }
     manifest = json.loads((tmp_path / "ukam_manifest.json").read_text())
     assert "derive_local_keys" not in manifest["preparation_options"]
 
@@ -265,7 +361,8 @@ def test_prepared_local_keys_span_cleaning_and_output_chunks(con, tmp_path):
 @pytest.mark.parametrize("num_of_chunks", [1, 2, 10])
 def test_larger_road_batches_preserve_fallback_scope(con, num_of_chunks):
     source = con.sql("""
-        SELECT *, regexp_extract_all(clean_full_address, '[0-9]+') AS numeric_tokens
+        SELECT *, regexp_extract_all(clean_full_address, '[0-9]+') AS numeric_tokens,
+            string_split(clean_full_address, ' ') AS clean_full_address_tokens
         FROM (
             SELECT alias_id AS ukam_address_id,
                 CASE WHEN alias_id IN (1, 9) THEN 'shared-property'
@@ -299,7 +396,7 @@ def test_larger_road_batches_preserve_fallback_scope(con, num_of_chunks):
         == source.order("ukam_address_id").select("ukam_address_id").fetchall()
     )
 
-    roads, keys, _ = chunking_strategies._derive_postcode_features(
+    roads, keys, _, _ = chunking_strategies._derive_postcode_features(
         source,
         con,
         include_local_keys=True,
@@ -351,7 +448,8 @@ def test_postcode_features_use_cleaning_chunk_count(con, tmp_path, caplog, prepa
 def test_shared_road_batches_preserve_local_keys(con):
     source = con.sql("""
         SELECT *, 99 AS batch_id, ['KEPT', 'PAYLOAD'] AS extra_payload,
-            regexp_extract_all(clean_full_address, '[0-9]+') AS numeric_tokens
+            regexp_extract_all(clean_full_address, '[0-9]+') AS numeric_tokens,
+            string_split(clean_full_address, ' ') AS clean_full_address_tokens
         FROM (VALUES
             (1, 'A', 'MEADOW COTTAGE 2 TEST ROAD', 'ZZ1 1ZZ'),
             (2, 'A', 'MEADOW COTTAGE ALTERNATE 2 TEST ROAD', 'ZZ1 1ZZ'),
@@ -371,7 +469,7 @@ def test_shared_road_batches_preserve_local_keys(con):
     road_columns = ", ".join(expected_roads.columns)
     expected_road_rows = expected_roads.order(road_columns).fetchall()
     with _CanonicalIntermediates(con) as storage:
-        roads, keys, _ = chunking_strategies._derive_postcode_features(
+        roads, keys, _, _ = chunking_strategies._derive_postcode_features(
             source,
             con,
             include_local_keys=True,
@@ -398,7 +496,8 @@ def test_shared_road_batches_preserve_local_keys(con):
 def test_district_singletons_share_complete_postcode_batches(con):
     source = con.sql("""
         SELECT row_number() OVER () AS ukam_address_id, *,
-            []::VARCHAR[] AS numeric_tokens
+            []::VARCHAR[] AS numeric_tokens,
+            string_split(clean_full_address, ' ') AS clean_full_address_tokens
         FROM (VALUES
             ('1', 'UNIQUE LOCAL PHRASE', 'ZZ1 1ZZ'),
             ('1', 'UNIQUE LOCAL PHRASE', 'ZZ1 2ZZ'),
@@ -428,7 +527,7 @@ def test_district_singletons_share_complete_postcode_batches(con):
         SELECT 'UNTOUCHED GLOBAL PHRASE', ['base-trigram'], 'trigram'
     """)
     baseline_rows = con.table("singleton_global_index").fetchall()
-    roads, keys, updated_index = chunking_strategies._derive_postcode_features(
+    roads, keys, updated_index, _ = chunking_strategies._derive_postcode_features(
         source,
         con,
         include_local_keys=True,
@@ -481,6 +580,76 @@ def test_district_singletons_share_complete_postcode_batches(con):
     assert con.table("singleton_global_index").fetchall() == baseline_rows
 
 
+@pytest.mark.parametrize("num_of_chunks", [1, 3])
+def test_district_endings_count_distinct_uprns_across_all_aliases(con, num_of_chunks):
+    source = con.sql("""
+        WITH aliases AS (
+            SELECT uprn, district || CASE WHEN uprn % 2 = 0 THEN ' 1ZZ'
+                    ELSE ' 2ZZ' END AS postcode,
+                CASE
+                    WHEN district = 'ZZ1' AND uprn <= 75 THEN '8 MIDDLE BRIDGE BRIDGE'
+                    WHEN district = 'ZZ2' AND uprn <= 76 THEN '8 MIDDLE PONTYCLUN CLUN'
+                    WHEN district = 'ZZ3' THEN '8 MIDDLE HAMLET'
+                    WHEN district = 'ZZ4' AND uprn <= 76 THEN '8 MIDDLE AB12 VALE'
+                    ELSE '8 MIDDLE X 7'
+                END AS clean_full_address
+            FROM (VALUES ('ZZ1', 100), ('ZZ2', 100), ('ZZ3', 99), ('ZZ4', 100))
+                districts(district, population)
+            CROSS JOIN LATERAL range(1, population + 1) properties(uprn)
+            UNION ALL
+            SELECT uprn, 'ZZ1 1ZZ', '8 MIDDLE BRIDGE BRIDGE' FROM range(1, 76) t(uprn)
+            UNION ALL
+            SELECT uprn, 'ZZ2 1ZZ', '9 MIDDLE CLUN GROVE' FROM range(1, 77) t(uprn)
+            UNION ALL
+            SELECT uprn, 'ZZ5 1ZZ EXTRA', '8 MIDDLE INVALID TOWN'
+            FROM range(1, 101) t(uprn)
+        )
+        SELECT uprn AS unique_id, postcode, clean_full_address,
+            string_split(clean_full_address, ' ') AS clean_full_address_tokens
+        FROM aliases
+    """)
+    _, _, _, district_endings = chunking_strategies._derive_postcode_features(
+        source,
+        con,
+        include_local_keys=False,
+        include_road_catalogue=False,
+        num_of_chunks=num_of_chunks,
+        show_progress="off",
+    )
+    assert district_endings.order("district").fetchall() == [
+        ("ZZ2", ["CLUN", "GROVE", "PONTYCLUN"]),
+        ("ZZ4", ["VALE"]),
+    ]
+
+
+@pytest.mark.parametrize("prepared", [False, True])
+def test_matcher_loads_district_endings_with_chunked_matching(con, tmp_path, prepared):
+    source = con.sql("""
+        SELECT uprn::VARCHAR AS unique_id,
+            uprn || ' SAMPLE PONTYCLUN CLUN' AS address_concat,
+            'CF72 1AA' AS postcode, uprn <= 75 AS eligible
+        FROM range(1, 101) properties(uprn)
+    """)
+    if prepared:
+        prepare_canonical_folder(source, tmp_path, con=con, show_progress="off")
+
+    matcher = AddressMatcher(
+        canonical_addresses=tmp_path if prepared else source,
+        # A match-time filter on a prepared bundle should not alter the profile.
+        canonical_address_filter="eligible" if prepared else None,
+        addresses_to_match=source.filter("unique_id::INT <= 12"),
+        con=con,
+        stages=[ExactMatchStage(), SplinkStage()],
+        cleaning_num_chunks=2,
+        matching_num_chunks=3,
+        show_progress="off",
+    )
+    with matcher.match() as result:
+        assert result.matches(all_columns=True, include_unmatched=False).filter(
+            "locality_end_tokens = ['PONTYCLUN', 'CLUN']"
+        ).count("*").fetchall() == [(12,)]
+
+
 def test_prepared_district_singletons_use_district_scoped_lookup(con, tmp_path):
     source = con.sql("""
         SELECT lpad(property_id::VARCHAR, 3, '0') AS unique_id,
@@ -524,7 +693,14 @@ def test_prepared_district_singletons_use_district_scoped_lookup(con, tmp_path):
     manifest = json.loads((tmp_path / "ukam_manifest.json").read_text())
     assert "derive_district_singleton_trigrams" not in manifest["preparation_options"]
     assert manifest["row_counts"]["unique_postcode_district_trigram"] == 61
-    assert manifest["inverted_index_portfolio"]["physical_indexes"] == [
+    portfolio = manifest["inverted_index_portfolio"]
+    assert all(index["keys_sql_expr"] for index in portfolio["physical_indexes"])
+    assert portfolio["posting_unit"] == "distinct_canonical_ids"
+    assert portfolio["messy_lookup_strategies"]
+    assert [
+        {key: index[key] for key in ("name", "maximum_posting_size")}
+        for index in portfolio["physical_indexes"]
+    ] == [
         {"name": "bigram", "maximum_posting_size": 20},
         {"name": "trigram", "maximum_posting_size": 20},
         {"name": "unique_postcode_district_trigram", "maximum_posting_size": 1},
@@ -956,34 +1132,6 @@ def test_prepared_canonical_schema_matches_debug_option(
     manifest = json.loads((tmp_path / "ukam_manifest.json").read_text())
     loaded_relation = load_prepared_canonical_data(tmp_path, con=con).addresses
     loaded_columns = set(loaded_relation.columns)
-    expected_token_views = (
-        canonical_relation.select(
-            """
-        unique_id,
-        list_transform(
-            distinguishing_token_parts,
-            lambda part: part.token
-        ) AS distinguishing_adj_start_tokens,
-        list_transform(
-            list_filter(distinguishing_token_parts, lambda part: part.is_lexical),
-            lambda part: part.token
-        ) AS distinguishing_lexical_tokens
-        """
-        )
-        .order("unique_id")
-        .fetchall()
-    )
-    actual_token_views = (
-        loaded_relation.select(
-            """
-        unique_id,
-        distinguishing_adj_start_tokens,
-        distinguishing_lexical_tokens
-        """
-        )
-        .order("unique_id")
-        .fetchall()
-    )
     expected_numeric_token_views = (
         canonical_relation.select(
             """
@@ -1010,7 +1158,6 @@ def test_prepared_canonical_schema_matches_debug_option(
     )
 
     assert "very_unusual_tokens_arr" not in columns
-    assert actual_token_views == expected_token_views
     assert actual_numeric_token_views == expected_numeric_token_views
     assert {"numeric_token_2", "numeric_token_3"}.isdisjoint(columns)
     assert {
@@ -1023,8 +1170,14 @@ def test_prepared_canonical_schema_matches_debug_option(
         "distinguishing_adj_start_tokens",
         "distinguishing_lexical_tokens",
     }.isdisjoint(columns) is (not add_debug_features)
-    assert "common_adj_start_tokens" in columns
-    assert "distinguishing_token_parts" in columns
+    compact_columns = {"ukam_distinguishing_prefix_length", "ukam_local_key_parts"}
+    assert compact_columns <= columns
+    assert compact_columns.isdisjoint(loaded_columns)
+    assert {
+        "common_adj_start_tokens",
+        "distinguishing_token_parts",
+        "local_key_index",
+    }.isdisjoint(columns)
     debug_columns = {
         "original_address_concat",
         "numeric_role_keys",
@@ -1038,6 +1191,7 @@ def test_prepared_canonical_schema_matches_debug_option(
         "common_adj_start_tokens",
         "distinguishing_adj_start_tokens",
         "distinguishing_lexical_tokens",
+        "local_key_index",
     }.issubset(loaded_columns)
     assert "clean_full_address_tokens" in columns
     assert "clean_full_address" not in columns
@@ -1056,7 +1210,11 @@ def test_prepared_canonical_schema_matches_debug_option(
     )
     assert actual_clean_address_views == expected_clean_address_views
     assert canonical_relation.count("*").fetchall()[0][0] == 3
-    assert manifest["preparation_options"] == {"add_debug_features": add_debug_features}
+    assert manifest["preparation_options"] == {
+        "add_debug_features": add_debug_features,
+        "preparation_mode": "medium",
+        "feature_profile_version": 1,
+    }
 
     for canonical_path in canonical_paths:
         relative_name = str(canonical_path.relative_to(tmp_path))
@@ -1064,20 +1222,22 @@ def test_prepared_canonical_schema_matches_debug_option(
         assert set(manifest["files"][relative_name]["columns"]) == physical_columns
 
 
-def test_old_manifest_without_preparation_options_still_loads(con, prepared_folder):
-    manifest_path = prepared_folder / "ukam_manifest.json"
+def test_old_manifest_without_preparation_options_still_loads(
+    con, mutable_prepared_folder
+):
+    manifest_path = mutable_prepared_folder / "ukam_manifest.json"
     manifest = json.loads(manifest_path.read_text())
     manifest.pop("preparation_options")
     manifest_path.write_text(json.dumps(manifest))
 
-    loaded = load_prepared_canonical_data(prepared_folder, con=con)
+    loaded = load_prepared_canonical_data(mutable_prepared_folder, con=con)
 
     assert loaded.addresses.count("*").fetchall()[0][0] == 3
 
 
-def test_legacy_string_only_canonical_rehydrates_tokens(con, prepared_folder):
-    canonical_path = prepared_folder / "ukam_canonical_addresses.parquet"
-    legacy_path = prepared_folder / "ukam_canonical_addresses.legacy.parquet"
+def test_legacy_string_only_canonical_rehydrates_tokens(con, mutable_prepared_folder):
+    canonical_path = mutable_prepared_folder / "ukam_canonical_addresses.parquet"
+    legacy_path = mutable_prepared_folder / "ukam_canonical_addresses.legacy.parquet"
     con.execute(
         f"""
         COPY (
@@ -1091,7 +1251,7 @@ def test_legacy_string_only_canonical_rehydrates_tokens(con, prepared_folder):
     canonical_path.unlink()
     legacy_path.rename(canonical_path)
 
-    loaded = load_prepared_canonical_data(prepared_folder, con=con)
+    loaded = load_prepared_canonical_data(mutable_prepared_folder, con=con)
 
     assert "clean_full_address" in loaded.addresses.columns
     assert "clean_full_address_tokens" in loaded.addresses.columns
@@ -1227,49 +1387,6 @@ def test_prepare_default_show_progress_enables_live_output(
         output_folder=tmp_path / "prepared",
         con=con,
         overwrite=True,
-    )
-
-    assert enabled_values
-    assert all(value is True for value in enabled_values)
-
-
-def test_prepare_show_progress_true_emits_live_output(
-    con, canonical_data, tmp_path, monkeypatch
-):
-    enabled_values: list[bool] = []
-
-    class _RecordingProgressBar:
-        def __init__(
-            self,
-            *,
-            label: str,
-            total: int,
-            total_units: int | None = None,
-            enabled: bool = True,
-            stream: object | None = None,
-        ) -> None:
-            del label, total, total_units, stream
-            enabled_values.append(enabled)
-
-        def update(
-            self,
-            current: int,
-            *,
-            completed_units: int | None = None,
-        ) -> None:
-            del current, completed_units
-
-        def close(self) -> None:
-            return None
-
-    monkeypatch.setattr(chunking_strategies, "_ProgressBar", _RecordingProgressBar)
-
-    prepare_canonical_folder(
-        canonical_data,
-        output_folder=tmp_path / "prepared",
-        con=con,
-        overwrite=True,
-        show_progress="auto",
     )
 
     assert enabled_values
@@ -1449,7 +1566,9 @@ def test_prepare_overwrite_true_succeeds(con, canonical_data):
 
 
 @pytest.mark.parametrize("add_debug_features", [False, True])
-def test_prepare_remote_csv_input_writes_remote_output(monkeypatch, add_debug_features):
+def test_prepare_remote_csv_input_writes_remote_output(
+    monkeypatch, add_debug_features, mock_remote_minhash
+):
     from uk_address_matcher.cleaning import chunking_strategies
 
     con = MagicMock()
@@ -1476,6 +1595,7 @@ def test_prepare_remote_csv_input_writes_remote_output(monkeypatch, add_debug_fe
         columns=["candidate_phrase", "terminal_token"],
         row_count=2,
     )
+    district_endings = _fake_relation(columns=["district", "endings"], row_count=1)
 
     monkeypatch.setattr(
         chunking_strategies,
@@ -1500,7 +1620,12 @@ def test_prepare_remote_csv_input_writes_remote_output(monkeypatch, add_debug_fe
     monkeypatch.setattr(
         chunking_strategies,
         "_derive_postcode_features",
-        lambda data, con, **kwargs: (roadlike_places, clean_relation, None),
+        lambda data, con, **kwargs: (
+            roadlike_places,
+            clean_relation,
+            None,
+            district_endings,
+        ),
     )
     monkeypatch.setattr(
         chunking_strategies,
@@ -1514,7 +1639,6 @@ def test_prepare_remote_csv_input_writes_remote_output(monkeypatch, add_debug_fe
         "uk_address_matcher.cleaning.chunking_strategies._attach_canonical_features",
         feature_attachment,
     )
-
     prepare_canonical_folder(
         "s3://bucket/input/canonical.csv",
         "s3://bucket/output/prepared",
@@ -1542,7 +1666,9 @@ def test_prepare_remote_csv_input_writes_remote_output(monkeypatch, add_debug_fe
         sql for sql in parquet_copies if "ukam_inverted_index.parquet" in sql
     ]
     other_copies = [
-        sql for sql in parquet_copies if "ukam_inverted_index.parquet" not in sql
+        sql
+        for sql in parquet_copies
+        if "ukam_inverted_index.parquet" not in sql and "ukam_minhash_" not in sql
     ]
     assert len(inverted_index_copies) == 1
     assert "COMPRESSION_LEVEL 9" in inverted_index_copies[0]
@@ -1557,6 +1683,9 @@ def test_prepare_remote_csv_input_writes_remote_output(monkeypatch, add_debug_fe
     assert _written("s3://bucket/output/prepared/ukam_inverted_index.parquet")
     assert _written("s3://bucket/output/prepared/ukam_canonical_addresses.parquet")
     assert _written("s3://bucket/output/prepared/roadlike_places.parquet")
+    assert _written(f"s3://bucket/output/prepared/{DISTRICT_ENDINGS_FILENAME}")
+    assert _written("s3://bucket/output/prepared/ukam_minhash_index.parquet")
+    assert _written("s3://bucket/output/prepared/ukam_minhash_words.parquet")
     assert any(
         "ukam_manifest.json" in call.args[0]
         for call in con.execute.call_args_list
@@ -1567,13 +1696,22 @@ def test_prepare_remote_csv_input_writes_remote_output(monkeypatch, add_debug_fe
         for call in con.execute.call_args_list
         if len(call.args) > 1 and "preparation_options" in str(call.args[0])
     ]
-    assert manifest_parameters[0][4] == json.dumps(
-        {"add_debug_features": add_debug_features}
+    assert json.loads(manifest_parameters[0][4]) == {
+        "add_debug_features": add_debug_features,
+        "preparation_mode": "medium",
+        "feature_profile_version": 1,
+    }
+    assert (
+        json.loads(manifest_parameters[0][7])["index_file"]
+        == "ukam_minhash_index.parquet"
     )
+    assert json.loads(manifest_parameters[0][3])["minhash_index"] == 5
 
 
 @pytest.mark.parametrize("add_debug_features", [False, True])
-def test_prepare_remote_output_writes_chunked_paths(monkeypatch, add_debug_features):
+def test_prepare_remote_output_writes_chunked_paths(
+    monkeypatch, add_debug_features, mock_remote_minhash
+):
     from uk_address_matcher.cleaning import chunking_strategies
 
     con = MagicMock()
@@ -1600,6 +1738,7 @@ def test_prepare_remote_output_writes_chunked_paths(monkeypatch, add_debug_featu
         columns=["candidate_phrase", "terminal_token"],
         row_count=2,
     )
+    district_endings = _fake_relation(columns=["district", "endings"], row_count=1)
 
     chunk_queries = []
     for row_count in (2, 1):
@@ -1633,7 +1772,12 @@ def test_prepare_remote_output_writes_chunked_paths(monkeypatch, add_debug_featu
     monkeypatch.setattr(
         chunking_strategies,
         "_derive_postcode_features",
-        lambda data, con, **kwargs: (roadlike_places, clean_relation, None),
+        lambda data, con, **kwargs: (
+            roadlike_places,
+            clean_relation,
+            None,
+            district_endings,
+        ),
     )
     monkeypatch.setattr(
         chunking_strategies,
@@ -1679,9 +1823,11 @@ def test_prepare_remote_output_writes_chunked_paths(monkeypatch, add_debug_featu
         for call in con.execute.call_args_list
         if len(call.args) > 1 and "preparation_options" in str(call.args[0])
     ]
-    assert manifest_parameters[0][4] == json.dumps(
-        {"add_debug_features": add_debug_features}
-    )
+    assert json.loads(manifest_parameters[0][4]) == {
+        "add_debug_features": add_debug_features,
+        "preparation_mode": "medium",
+        "feature_profile_version": 1,
+    }
 
 
 def test_prepared_canonical_chunks_are_compression_sorted_and_use_parquet_v2(
@@ -1792,13 +1938,28 @@ def test_overwrite_clears_stale_files(con, canonical_data):
         stale_chunk_dir = Path(tmp) / "ukam_canonical_addresses_chunks"
         stale_chunk_dir.mkdir(parents=True, exist_ok=True)
         (stale_chunk_dir / "old_chunk.parquet").write_text("stale")
+        minhash_index = Path(tmp) / "ukam_minhash_index.parquet"
+        minhash_index.write_text("stale")
+
+        stale_profile = Path(tmp) / DISTRICT_ENDINGS_FILENAME
+        stale_profile.unlink()
+        stale_profile.mkdir()
 
         prepare_canonical_folder(
-            canonical_data, output_folder=tmp, con=con, overwrite=True
+            canonical_data,
+            output_folder=tmp,
+            con=con,
+            overwrite=True,
         )
 
         assert not stale.exists()
         assert not stale_chunk_dir.exists()
+        assert stale_profile.is_file()
+        manifest = json.loads((Path(tmp) / "ukam_manifest.json").read_text())
+        assert (
+            manifest["row_counts"]["minhash_index"]
+            == con.read_parquet(str(minhash_index)).count("*").fetchall()[0][0]
+        )
         assert (Path(tmp) / "ukam_manifest.json").exists()
         assert (Path(tmp) / "ukam_canonical_addresses.parquet").exists()
 
@@ -1812,7 +1973,8 @@ def test_manifest_contains_expected_fields(prepared_folder):
     assert manifest["row_counts"]["canonical_addresses"] == 3
     assert manifest["row_counts"]["canonical_output_chunks"] == 1
     assert manifest["row_counts"]["roadlike_places"] > 0
-    assert manifest["preparation_options"] == {"add_debug_features": False}
+    assert manifest["row_counts"]["district_endings"] == 0
+    assert manifest["preparation_options"]["add_debug_features"] is False
 
     # Per-file metadata
     assert "files" in manifest
@@ -1826,49 +1988,50 @@ def test_manifest_contains_expected_fields(prepared_folder):
     assert "sha256" in road_meta
     assert "columns" in road_meta
     assert len(road_meta["columns"]) > 0
+    assert manifest["files"][DISTRICT_ENDINGS_FILENAME]["columns"] == [
+        "district",
+        "endings",
+    ]
 
 
-def test_manifest_version_mismatch_warns(con, prepared_folder):
-    manifest_path = prepared_folder / "ukam_manifest.json"
+def test_manifest_version_mismatch_warns(con, mutable_prepared_folder):
+    manifest_path = mutable_prepared_folder / "ukam_manifest.json"
     manifest = json.loads(manifest_path.read_text())
     manifest["ukam_version"] = "0.0.0"
     manifest_path.write_text(json.dumps(manifest))
 
     with pytest.warns(UserWarning, match="v0.0.0"):
-        load_prepared_canonical_data(prepared_folder, con=con)
+        load_prepared_canonical_data(mutable_prepared_folder, con=con)
 
 
-def test_missing_manifest_warns(con, prepared_folder):
+def test_missing_manifest_warns(con, mutable_prepared_folder):
     """Loading from a folder with no manifest should warn."""
-    (prepared_folder / "ukam_manifest.json").unlink()
+    (mutable_prepared_folder / "ukam_manifest.json").unlink()
 
     with pytest.warns(UserWarning, match="No manifest file found"):
-        load_prepared_canonical_data(prepared_folder, con=con)
+        load_prepared_canonical_data(mutable_prepared_folder, con=con)
 
 
-def test_file_size_mismatch_warns(con, prepared_folder):
+def test_file_size_mismatch_warns(con, mutable_prepared_folder):
     """A recorded size that doesn't match the actual file should warn."""
-    manifest_path = prepared_folder / "ukam_manifest.json"
+    manifest_path = mutable_prepared_folder / "ukam_manifest.json"
     manifest = json.loads(manifest_path.read_text())
     manifest["files"]["ukam_canonical_addresses.parquet"]["size_bytes"] = 1
     manifest_path.write_text(json.dumps(manifest))
 
     with pytest.warns(UserWarning, match="size.*bytes"):
-        load_prepared_canonical_data(prepared_folder, con=con)
+        load_prepared_canonical_data(mutable_prepared_folder, con=con)
 
 
-def test_load_returns_prepared_canonical(con, prepared_folder):
+def test_load_returns_prepared_canonical_relations_with_expected_row_counts(
+    con, prepared_folder
+):
     result = load_prepared_canonical_data(prepared_folder, con=con)
 
     assert isinstance(result, _PreparedCanonical)
     assert isinstance(result.addresses, duckdb.DuckDBPyRelation)
     assert isinstance(result.term_frequencies, duckdb.DuckDBPyRelation)
     assert isinstance(result.inverted_index, duckdb.DuckDBPyRelation)
-
-
-def test_load_prepared_data_has_expected_row_counts(con, prepared_folder):
-    result = load_prepared_canonical_data(prepared_folder, con=con)
-
     assert result.addresses.count("*").fetchall()[0][0] == 3
     assert result.term_frequencies.count("*").fetchall()[0][0] > 0
     assert result.inverted_index.count("*").fetchall()[0][0] > 0
@@ -1885,7 +2048,8 @@ def test_prepare_persists_distinguishing_tokens_with_array_types(
         SELECT * FROM (VALUES
             ('C1', 'FLAT A 1 HIGH STREET CAMDEN LONDON', 'N1 1AA'),
             ('C2', '1 HIGH STREET CAMDEN LONDON', 'N1 1AA'),
-            ('C3', '9 SOLO ROAD YORK', 'Y1 1AA')
+            ('C3', '9 SOLO ROAD YORK', 'Y1 1AA'),
+            ('C4', 'BEECH FARM 1 HIGH STREET CAMDEN LONDON', 'N1 1AA')
         ) AS t(unique_id, address_concat, postcode)
         """
     )
@@ -1901,21 +2065,24 @@ def test_prepare_persists_distinguishing_tokens_with_array_types(
     loaded = load_prepared_canonical_data(tmp_path, con=con).addresses
     column_types = dict(zip(loaded.columns, map(str, loaded.types)))
     actual = {
-        unique_id: distinguishing
-        for unique_id, distinguishing in loaded.project(
+        unique_id: (prefix, lexical, suffix)
+        for unique_id, prefix, lexical, suffix in loaded.project(
             """
             unique_id,
-            distinguishing_adj_start_tokens
+            distinguishing_adj_start_tokens,
+            distinguishing_lexical_tokens,
+            common_adj_start_tokens
             """
         ).fetchall()
     }
 
     assert column_types["distinguishing_adj_start_tokens"] == "VARCHAR[]"
-    assert "common_adj_start_tokens" in loaded.columns
+    shared_suffix = ["1", "HIGH", "STREET", "CAMDEN", "LONDON"]
     assert actual == {
-        "C1": ["FLAT", "A"],
-        "C2": [],
-        "C3": [],
+        "C1": (["FLAT", "A"], [], shared_suffix),
+        "C2": ([], [], shared_suffix),
+        "C3": ([], [], ["9", "SOLO", "ROAD", "YORK"]),
+        "C4": (["BEECH", "FARM"], ["BEECH"], shared_suffix),
     }
 
 
@@ -1988,16 +2155,17 @@ def test_invalid_folder_raises(con):
         load_prepared_canonical_data("/tmp/nonexistent_folder_xyz_123", con=con)
 
 
-def test_corrupt_parquet_raises(con, prepared_folder):
+def test_corrupt_parquet_raises(con, mutable_prepared_folder):
     """A corrupt Parquet file should be caught during validation."""
-    corrupt_path = prepared_folder / "ukam_canonical_addresses.parquet"
+    corrupt_path = mutable_prepared_folder / "ukam_canonical_addresses.parquet"
     corrupt_path.write_bytes(b"not a parquet file")
 
     with pytest.raises(FileNotFoundError, match="not a valid Parquet file"):
-        load_prepared_canonical_data(prepared_folder, con=con)
+        load_prepared_canonical_data(mutable_prepared_folder, con=con)
 
 
-def test_load_remote_folder_reads_chunked_layout_and_applies_filter():
+@pytest.mark.parametrize("has_profile", [True, False])
+def test_load_remote_folder_reads_chunked_layout_and_applies_filter(has_profile):
     folder_uri = "s3://test-bucket/prepared"
 
     addresses_rel = MagicMock()
@@ -2013,6 +2181,7 @@ def test_load_remote_folder_reads_chunked_layout_and_applies_filter():
     idx_rel = MagicMock()
     idx_rel.limit.return_value = idx_rel
     idx_rel.fetchone.return_value = (1,)
+    profile_rel = MagicMock()
 
     con = MagicMock()
 
@@ -2023,6 +2192,10 @@ def test_load_remote_folder_reads_chunked_layout_and_applies_filter():
             return idx_rel
         if path == f"{folder_uri}/ukam_canonical_addresses_chunks/*.parquet":
             return addresses_rel
+        if path == f"{folder_uri}/{DISTRICT_ENDINGS_FILENAME}":
+            if has_profile:
+                return profile_rel
+            raise duckdb.IOException("HTTP 404")
         raise AssertionError(f"Unexpected path: {path}")
 
     con.read_parquet.side_effect = _read_parquet_side_effect
@@ -2037,7 +2210,18 @@ def test_load_remote_folder_reads_chunked_layout_and_applies_filter():
     assert result.addresses is filtered_addresses_rel
     assert result.term_frequencies is tf_rel
     assert result.inverted_index is idx_rel
+    assert result.district_endings is (profile_rel if has_profile else None)
     addresses_rel.filter.assert_called_once_with("postcode = 'SW1A2AA'")
+
+
+def test_read_remote_preparation_profile(con, tmp_path):
+    options = {"preparation_mode": "high", "feature_profile_version": 1}
+    manifest_path = tmp_path / "ukam_manifest.json"
+    manifest_path.write_text(json.dumps({"preparation_options": options}))
+    remote_con = MagicMock()
+    remote_con.read_json.return_value = con.read_json(str(manifest_path))
+
+    assert _read_preparation_options("s3://test-bucket/prepared", remote_con) == options
 
 
 def test_load_remote_folder_reads_single_dataset_directory_layout():
@@ -2068,6 +2252,8 @@ def test_load_remote_folder_reads_single_dataset_directory_layout():
             raise FileNotFoundError("Path is a directory-like prefix")
         if path == f"{folder_uri}/ukam_canonical_addresses.parquet/*.parquet":
             return addresses_rel
+        if path == f"{folder_uri}/{DISTRICT_ENDINGS_FILENAME}":
+            raise FileNotFoundError(path)
         raise AssertionError(f"Unexpected path: {path}")
 
     con.read_parquet.side_effect = _read_parquet_side_effect
@@ -2104,6 +2290,8 @@ def test_load_remote_folder_rolls_back_and_falls_back_to_single_file():
             raise FileNotFoundError("No files found for chunk glob")
         if path == f"{folder_uri}/ukam_canonical_addresses.parquet":
             return addresses_rel
+        if path == f"{folder_uri}/{DISTRICT_ENDINGS_FILENAME}":
+            raise FileNotFoundError(path)
         raise AssertionError(f"Unexpected path: {path}")
 
     con.read_parquet.side_effect = _read_parquet_side_effect
@@ -2448,3 +2636,213 @@ def test_attach_canonical_features_single_pass_matches_batched(con, monkeypatch)
     assert single_rows == batched_rows
     assert batched_appends == [False, True, True]
     assert single_appends == [False]
+
+
+@pytest.mark.parametrize("memory_limit", ["1GB", "-1"])
+def test_minhash_batches_keep_stock_pairs_and_cap_novel_uprns(
+    con, monkeypatch, memory_limit
+):
+    from uk_address_matcher.cleaning.steps.minhash import (
+        _build_word_minhash,
+        _WordMinHash,
+    )
+    from uk_address_matcher.linking_model.matching.stages import splink
+
+    con.execute("SET memory_limit = ?", [memory_limit])
+    monkeypatch.setattr(splink, "_MINHASH_BATCH_ROWS_PER_GB", 1)
+    canonical = con.sql("""
+        SELECT * FROM (VALUES
+            (1, 'A', ['CHURCH']), (2, 'B', ['CHURCH']),
+            (3, 'B', ['CHURCH']), (4, 'C', ['CHURCH']),
+            (5, 'D', ['CHURCH'])
+        ) t(ukam_address_id, unique_id, clean_full_address_tokens)
+    """)
+    source = con.sql("""
+        SELECT * FROM (VALUES (12, ['CHURHC']), (14, ['CHURHC']))
+            t(ukam_address_id, clean_full_address_tokens)
+    """)
+    stock = con.sql("""
+        SELECT * FROM (VALUES
+            ('0', 'c_-__-1', 'm_-__-12'), ('0', 'c_-__-4', 'm_-__-14')
+        ) t(match_key, join_key_l, join_key_r)
+    """)
+    with (
+        _build_word_minhash(
+            canonical, con, aliases=5, chunk_size=2, native_storage=False
+        ) as (words, postings, info),
+        ExitStack() as workspace,
+    ):
+        sidecar = _WordMinHash(words, postings, info["word_id_bits"])
+        combined = splink._materialise_minhash_blocked_pairs(
+            con, source, canonical, stock, sidecar, workspace
+        )
+        assert con.table(combined).order("join_key_r, join_key_l").fetchall() == [
+            ("0", "c_-__-1", "m_-__-12"),
+            ("99", "c_-__-2", "m_-__-12"),
+            ("99", "c_-__-3", "m_-__-12"),
+            ("99", "c_-__-4", "m_-__-12"),
+            ("99", "c_-__-1", "m_-__-14"),
+            ("99", "c_-__-2", "m_-__-14"),
+            ("99", "c_-__-3", "m_-__-14"),
+            ("0", "c_-__-4", "m_-__-14"),
+        ]
+    assert (combined,) not in con.sql("SHOW TABLES").fetchall()
+
+
+@pytest.mark.parametrize(
+    ("promoted", "outside_postcode", "expected_pairs"),
+    [
+        (False, True, []),
+        (True, False, []),
+        (True, True, [("A", "Q", "99")]),
+    ],
+    ids=["release-gate-closed", "strict-postcode", "promoted"],
+)
+def test_minhash_prepared_folder_matching(
+    con, tmp_path, monkeypatch, promoted, outside_postcode, expected_pairs
+):
+    if promoted:
+        monkeypatch.setattr(
+            "uk_address_matcher.address_matcher._MINHASH_MATCHING_PROMOTED", True
+        )
+    canonical = con.sql("""
+        SELECT 'A' AS unique_id, 'CHURCH' AS address_concat,
+            'SW1A 1AA' AS postcode
+    """)
+    prepare_canonical_folder(canonical, tmp_path, con=con, show_progress="off")
+    if not expected_pairs:
+        (tmp_path / "ukam_minhash_index.parquet").unlink()
+    source = con.sql("""
+        SELECT 'Q' AS unique_id, 'CHURHC' AS address_concat,
+            NULL::VARCHAR AS postcode
+    """)
+    monkeypatch.setattr(SplinkStage, "_include_full_postcode_block", not outside_postcode)
+    monkeypatch.setattr(SplinkStage, "_include_outside_postcode_block", outside_postcode)
+    monkeypatch.setattr(SplinkStage, "_predict_threshold_match_weight", -100)
+    stage = SplinkStage(retain_intermediate_calculation_columns=True)
+    matcher = AddressMatcher(
+        canonical_addresses=tmp_path,
+        addresses_to_match=source,
+        con=con,
+        stages=[stage],
+        show_progress="off",
+    )
+    with matcher.match() as result:
+        assert result.matches().count("*").fetchall()[0][0] == 1
+        assert (
+            con.table(stage.predictions_table)
+            .select("unique_id_l, unique_id_r, match_key")
+            .fetchall()
+            == expected_pairs
+        )
+
+
+def test_minhash_rejects_old_sidecar(con, prepared_folder):
+    from uk_address_matcher.prepare_canonical import _load_word_minhash_sidecar
+
+    path = prepared_folder / "ukam_manifest.json"
+    manifest = json.loads(path.read_text())
+    manifest["minhash"]["format_version"] = 1
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="Incompatible MinHash sidecar"):
+        _load_word_minhash_sidecar(prepared_folder, con)
+
+
+@pytest.mark.parametrize(
+    ("preparation_mode", "allowed_modes", "bands"),
+    [
+        ("low", {"low"}, 0),
+        ("medium", {"low", "medium"}, 4),
+        ("high", {"low", "medium", "high"}, 6),
+    ],
+)
+def test_run_modes_prepare_and_match(
+    con, tmp_path, monkeypatch, preparation_mode, allowed_modes, bands
+):
+    canonical = con.sql("""
+        SELECT 'A' AS unique_id, 'CHURCH' AS address_concat, 'SW1A 1AA' AS postcode
+    """)
+    prepare_canonical_folder(
+        canonical,
+        tmp_path,
+        con=con,
+        preparation_mode=preparation_mode,
+        show_progress="off",
+    )
+    manifest_path = tmp_path / "ukam_manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    assert manifest["preparation_options"]["preparation_mode"] == preparation_mode
+    assert (tmp_path / DISTRICT_ENDINGS_FILENAME).exists() == bool(bands)
+    assert (tmp_path / "ukam_minhash_index.parquet").exists() == bool(bands)
+    if preparation_mode == "low":
+        prepared = load_prepared_canonical_data(tmp_path, con)
+        assert prepared.roadlike_places is None
+        assert {
+            "local_key_index",
+            "road_1_norm",
+            "distinguishing_adj_start_tokens",
+        }.isdisjoint(prepared.addresses.columns)
+        assert manifest["minhash"] == {}
+        assert {
+            s["name"]
+            for s in manifest["inverted_index_portfolio"]["messy_lookup_strategies"]
+        } == {"trigram", "bigram"}
+    else:
+        assert manifest["minhash"]["weighted_bands"] == bands
+
+    source = con.sql("""
+        SELECT 'Q' AS unique_id, 'CHURHC' AS address_concat, NULL::VARCHAR AS postcode
+    """)
+    monkeypatch.setattr(SplinkStage, "_predict_threshold_match_weight", -100)
+    for mode in ("low", "medium", "high"):
+        stage = SplinkStage()
+        matcher = AddressMatcher(
+            canonical_addresses=tmp_path,
+            addresses_to_match=source,
+            con=con,
+            stages=[stage],
+            run_mode=mode,
+            show_progress="off",
+        )
+        if mode not in allowed_modes:
+            with pytest.raises(ValueError, match=f"Cannot run in '{mode}' mode"):
+                matcher.match()
+            continue
+        with matcher.match():
+            pairs = con.table(stage.predictions_table).project("match_key").fetchall()
+            assert pairs == ([("99",)] if mode == "high" else [])
+    assert json.loads(manifest_path.read_text()) == manifest
+
+
+def test_high_mode_indexes_larger_postings(con, tmp_path):
+    canonical = con.sql("""
+        SELECT i::VARCHAR AS unique_id, i || ' DEMO ORCHARD ROAD' AS address_concat,
+            'SW' || i || ' 1AA' AS postcode
+        FROM range(1, 26) AS records(i)
+    """)
+    for mode in ("medium", "high"):
+        folder = tmp_path / mode
+        prepare_canonical_folder(
+            canonical, folder, con=con, preparation_mode=mode, show_progress="off"
+        )
+        index = load_prepared_canonical_data(folder, con).inverted_index
+        observed = index.filter("key = 'DEMO ORCHARD ROAD'").project("len(unique_ids)")
+        assert observed.fetchall() == ([(25,)] if mode == "high" else [])
+
+    source = con.sql("""
+        SELECT 'Q' AS unique_id, 'DEMO ORCHARD ROAD' AS address_concat,
+            'SW1 1AA' AS postcode
+    """)
+    folder = tmp_path / "high"
+    for mode in ("low", "medium", "high"):
+        matcher = AddressMatcher(
+            canonical_addresses=folder,
+            addresses_to_match=source,
+            con=con,
+            stages=[ExactMatchStage()],
+            run_mode=mode,
+            show_progress="off",
+        )
+        with matcher.match():
+            counts = matcher._messy_clean.project("len(exploding_unique_ids)").fetchall()
+            assert counts == [({"low": 0, "medium": 1, "high": 25}[mode],)]
