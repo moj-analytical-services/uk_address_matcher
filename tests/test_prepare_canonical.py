@@ -33,7 +33,7 @@ from uk_address_matcher.prepare_canonical import (
     MAX_CHUNK_COUNT,
     _coerce_prepare_input_to_relation,
     _PreparedCanonical,
-    _read_preparation_options,
+    _read_manifest,
     _rehydrate_canonical_addresses,
     load_prepared_canonical_data,
 )
@@ -2139,14 +2139,18 @@ def test_load_remote_folder_reads_chunked_layout_and_applies_filter(has_profile)
     addresses_rel.filter.assert_called_once_with("postcode = 'SW1A2AA'")
 
 
-def test_read_remote_preparation_profile(con, tmp_path):
+@pytest.mark.parametrize("has_manifest", [True, False])
+def test_read_remote_preparation_profile(con, tmp_path, monkeypatch, has_manifest):
     options = {"preparation_mode": "high", "feature_profile_version": 1}
     manifest_path = tmp_path / "ukam_manifest.json"
-    manifest_path.write_text(json.dumps({"preparation_options": options}))
-    remote_con = MagicMock()
-    remote_con.read_json.return_value = con.read_json(str(manifest_path))
-
-    assert _read_preparation_options("s3://test-bucket/prepared", remote_con) == options
+    expected = {"preparation_options": options} if has_manifest else {}
+    if has_manifest:
+        manifest_path.write_text(json.dumps(expected))
+    monkeypatch.setattr(
+        "uk_address_matcher.prepare_canonical.join_remote_path",
+        lambda folder, name: str(tmp_path / name),
+    )
+    assert _read_manifest("s3://test-bucket/prepared", con) == expected
 
 
 def test_load_remote_folder_reads_single_dataset_directory_layout():

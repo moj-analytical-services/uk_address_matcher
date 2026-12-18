@@ -55,6 +55,7 @@ from uk_address_matcher.logging.progress import (
 from uk_address_matcher.post_linkage.match_result import MatchResult
 from uk_address_matcher.prepare_canonical import (
     _load_hybrid_sidecar,
+    _read_manifest,
     _read_preparation_options,
     load_prepared_canonical_data,
 )
@@ -308,16 +309,17 @@ class AddressMatcher:
         for stage in splink_stages:
             stage._hybrid_sidecar = None
 
+        manifest: dict[str, object] = {}
         if isinstance(self._raw_canonical, (str, Path)):
-            _validate_preparation_mode(
-                profile, _read_preparation_options(self._raw_canonical, self.con)
-            )
+            manifest = _read_manifest(self._raw_canonical, self.con)
+            _validate_preparation_mode(profile, _read_preparation_options(manifest))
             logger.debug("Loading prepared canonical data from '%s'", self._raw_canonical)
             prepared = load_prepared_canonical_data(
                 self._raw_canonical,
                 self.con,
                 canonical_address_filter=self.canonical_address_filter,
                 _include_postcode_features=profile.postcode_features,
+                _manifest=manifest,
             )
             self._canonical_clean = prepared.addresses
             disabled_columns = set()
@@ -415,10 +417,13 @@ class AddressMatcher:
             )
             self._register_inverted_index(inverted_index)
 
-        self._attach_retrieval(splink_stages, workspace)
+        self._attach_retrieval(splink_stages, workspace, manifest)
 
     def _attach_retrieval(
-        self, splink_stages: list[SplinkStage], workspace: ExitStack | None
+        self,
+        splink_stages: list[SplinkStage],
+        workspace: ExitStack | None,
+        manifest: dict[str, object],
     ) -> None:
         """Attach character retrieval to eligible Splink stages."""
         profile = self._profile
@@ -427,13 +432,17 @@ class AddressMatcher:
         stages = [
             stage
             for stage in splink_stages
-            if stage._include_outside_postcode_block and profile.hybrid_retrieval
+            if profile.hybrid_retrieval
+            and stage._include_outside_postcode_block
+            and stage.custom_splink_settings is None
         ]
         if not stages:
             return
         config = _profile_hybrid_config(profile)
         if isinstance(self._raw_canonical, (str, Path)):
-            hybrid = _load_hybrid_sidecar(self._raw_canonical, self.con, config=config)
+            hybrid = _load_hybrid_sidecar(
+                self._raw_canonical, self.con, config=config, manifest=manifest
+            )
             if workspace is not None:
                 hybrid = _cache_priorities(self.con, hybrid, workspace)
         elif workspace is not None:

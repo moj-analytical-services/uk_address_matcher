@@ -381,15 +381,24 @@ def test_mode_specific_hybrid_recovers_a_pair_through_splink(
         if name.startswith("ukam_hybrid/")
     )
     band_calls = []
+    manifest_reads = []
+    read_text = Path.read_text
 
     def record_band_keys(source, priorities, *, query, config):
         if query:
             band_calls.append(config.bands)
         return _band_keys_sql(source, priorities, query=query, config=config)
 
+    def record_manifest_read(path, *args, **kwargs):
+        if path == folder / "ukam_manifest.json":
+            manifest_reads.append(path)
+        return read_text(path, *args, **kwargs)
+
     monkeypatch.setattr(hybrid_blocking, "_band_keys_sql", record_band_keys)
+    monkeypatch.setattr(Path, "read_text", record_manifest_read)
     for run_mode in ("medium", "high"):
         band_calls.clear()
+        manifest_reads.clear()
         stage = SplinkStage(retain_intermediate_calculation_columns=True)
         stage._predict_threshold_match_weight = -100
         if preparation_mode == "medium" and run_mode == "high":
@@ -403,6 +412,7 @@ def test_mode_specific_hybrid_recovers_a_pair_through_splink(
             ).count("*").fetchall() == [(1,)]
         # A High folder serves Medium by probing only its first three bands.
         assert set(band_calls) == {3 if run_mode == "medium" else 4}
+        assert len(manifest_reads) == 1
         assert stage._hybrid_sidecar is None
 
 
@@ -419,6 +429,9 @@ def test_low_and_restricted_paths_skip_hybrid(con, prepared, tmp_path, monkeypat
     )
     assert _manifest(low)["hybrid"] is None
     assert not (low / "ukam_hybrid").exists()
+    legacy = _manifest(low)
+    legacy["preparation_options"]["feature_profile_version"] = 1
+    (low / "ukam_manifest.json").write_text(json.dumps(legacy))
     for folder in (low, prepared):
         stage = SplinkStage()
         with _run(con, folder, stage, run_mode="low"):
@@ -467,7 +480,7 @@ def test_hybrid_loader_rejects_missing_or_incompatible_components(con, prepared)
         _run(con, prepared, SplinkStage())
 
 
-def test_remote_manifest_round_trip(con, tmp_path, monkeypatch):
+def test_remote_overwrite_reuses_sidecar_paths(con, tmp_path, monkeypatch):
     import uk_address_matcher.prepare_canonical as prepare_canonical
 
     remote = tmp_path / "bucket"
@@ -483,17 +496,35 @@ def test_remote_manifest_round_trip(con, tmp_path, monkeypatch):
     monkeypatch.setattr(prepare_canonical, "is_remote_folder_reference", is_remote)
     monkeypatch.setattr(prepare_canonical, "join_remote_path", join)
     local = tmp_path / "local"
+    canonical = con.sql(_CANONICAL)
     prepare_canonical_folder(
-        con.sql(_CANONICAL), local, con=con, preparation_mode="high", show_progress="off"
+        canonical, local, con=con, preparation_mode="high", show_progress="off"
     )
-    block, paths = prepare_canonical._write_hybrid_components(
-        con, prepare_canonical.load_prepared_canonical_data(local, con).addresses, remote
-    )
-    assert all(str(path).startswith(str(remote)) for path in paths)
-    (remote / "ukam_manifest.json").write_text(
-        json.dumps(_manifest(local) | {"hybrid": block})
-    )
-    loaded = _load_hybrid_sidecar(str(remote), con)
     expected = _load_hybrid_sidecar(local, con)
+    monkeypatch.setenv("UKAM_HYBRID_BUILD_SHARD_ALIASES", "1")
+    prepare_canonical_folder(
+        canonical, str(remote), con=con, preparation_mode="high", show_progress="off"
+    )
+    assert _manifest(remote)["hybrid"]["build"]["shards"] == 2
+    loaded = _load_hybrid_sidecar(str(remote), con)
+    assert _same_rows(con, _postings(con, loaded), _postings(con, expected))
+    monkeypatch.delenv("UKAM_HYBRID_BUILD_SHARD_ALIASES")
+    prepare_canonical_folder(
+        canonical,
+        str(remote),
+        con=con,
+        preparation_mode="high",
+        overwrite=True,
+        show_progress="off",
+    )
+    assert {
+        p.relative_to(remote).as_posix()
+        for p in (remote / "ukam_hybrid").rglob("*.parquet")
+    } == {
+        "ukam_hybrid/dictionary.parquet",
+        "ukam_hybrid/prefix.parquet",
+        "ukam_hybrid/bands.parquet",
+    }
+    loaded = _load_hybrid_sidecar(str(remote), con)
     assert _same_rows(con, loaded.grams, expected.grams)
     assert _same_rows(con, _postings(con, loaded), _postings(con, expected))

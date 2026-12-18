@@ -674,7 +674,8 @@ def test_linker_keeps_inferred_road_scoring_with_additional_blocking_rules(duck_
     assert "inferred_road_top_2" not in comparison_columns
 
 
-def test_splink_stage_preserves_postcode_only_custom_blocking(duck_con):
+@pytest.mark.parametrize("run_mode", ["medium", "high"])
+def test_splink_stage_preserves_postcode_only_custom_blocking(duck_con, run_mode):
     canonical = duck_con.sql("""
         SELECT * FROM (VALUES
             ('same-postcode', '12 HIGH STREET', 'AB1 2CD'),
@@ -698,7 +699,7 @@ def test_splink_stage_preserves_postcode_only_custom_blocking(duck_con):
         messy,
         con=duck_con,
         stages=[stage],
-        run_mode="low",
+        run_mode=run_mode,
         show_progress="off",
     ).match() as result:
         assert result._splink_predictions().select("unique_id_l").fetchall() == [

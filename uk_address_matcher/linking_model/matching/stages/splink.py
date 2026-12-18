@@ -94,8 +94,9 @@ class SplinkStage(MatchingStage):
         minimum_distinguishability: Minimum distinguishability required after
             reranking. Use ``None`` to disable this minimum. When there is no
             runner-up, this minimum does not apply.
-        custom_splink_settings: Optional custom Splink settings. Use ``None``
-            for the bundled model.
+        custom_splink_settings: Optional custom Splink settings. Character
+            retrieval is disabled so the custom blocking rules are respected.
+            Use ``None`` for the bundled model.
         retain_intermediate_calculation_columns: Retain Splink comparison
             columns needed for debugging and waterfall charts.
         rerank_candidates: Apply candidate-level reranking to the Splink scores.

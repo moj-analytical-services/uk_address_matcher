@@ -743,9 +743,10 @@ def prepare_canonical_folder(
             `ukam_canonical_addresses_chunks/`.
         derive_distinguishing_wrt_adjacent_records: Whether to derive canonical
             leading tokens that distinguish suffix-similar nearby records.
-        overwrite: Whether to overwrite existing files in the folder. When
-            `True`, all known artefacts are removed before writing to ensure
-            the folder ends up in a consistent state.
+        overwrite: Whether to overwrite existing files in the folder. Local
+            writes remove known artefacts first. Remote writes replace the
+            objects being published and do not delete other objects. Do not
+            match against a folder while it is being overwritten.
         add_debug_features: Retain additional canonical fields used for
             enriched result inspection and debugging, including the original
             uncleaned canonical address. Enabling this produces a larger
@@ -1232,7 +1233,7 @@ def _write_manifest_remote(
     logger.debug("Manifest written to '%s'", manifest_uri)
 
 
-def _check_manifest(folder: Path) -> None:
+def _check_manifest(folder: Path, manifest: dict[str, object] | None = None) -> None:
     """Check manifest for version mismatches and file integrity.
 
     Warns if:
@@ -1253,15 +1254,16 @@ def _check_manifest(folder: Path) -> None:
 
     from uk_address_matcher import __version__
 
-    try:
-        manifest = json.loads(manifest_path.read_text())
-    except (json.JSONDecodeError, OSError):
-        warnings.warn(
-            f"Could not read manifest in '{folder}'. "
-            f"Consider re-running prepare_canonical_folder().",
-            stacklevel=3,
-        )
-        return
+    if manifest is None:
+        try:
+            manifest = _parse_manifest(manifest_path.read_text(encoding="utf-8"))
+        except (ValueError, OSError):
+            warnings.warn(
+                f"Could not read manifest in '{folder}'. "
+                f"Consider re-running prepare_canonical_folder().",
+                stacklevel=3,
+            )
+            return
 
     prepared_version = manifest.get("ukam_version")
     if prepared_version and prepared_version != __version__:
@@ -1275,6 +1277,9 @@ def _check_manifest(folder: Path) -> None:
 
     # Check file sizes match recorded values
     files_meta = manifest.get("files", {})
+    if not isinstance(files_meta, dict):
+        warnings.warn(f"Invalid manifest file metadata in '{folder}'.", stacklevel=3)
+        return
     for name, meta in files_meta.items():
         p = folder / name
         if p.exists() and "size_bytes" in meta:
@@ -1348,6 +1353,7 @@ def load_prepared_canonical_data(
     canonical_address_filter: str | None = None,
     *,
     _include_postcode_features: bool = True,
+    _manifest: dict[str, object] | None = None,
 ) -> _PreparedCanonical:
     """Load prepared canonical artefacts from a folder.
 
@@ -1370,7 +1376,7 @@ def load_prepared_canonical_data(
         )
 
     layout = _validate_prepared_folder(folder, con=con)
-    _check_manifest(layout.folder)
+    _check_manifest(layout.folder, _manifest)
 
     addresses = con.read_parquet([str(path) for path in layout.canonical_paths])
     term_frequencies = con.read_parquet(
@@ -1409,20 +1415,22 @@ def load_prepared_canonical_data(
     )
 
 
-def _read_preparation_options(
+def _parse_manifest(text: str) -> dict[str, object]:
+    manifest = json.loads(text)
+    if not isinstance(manifest, dict):
+        raise ValueError("Invalid prepared manifest; rebuild the prepared folder.")
+    return manifest
+
+
+def _read_manifest(
     folder: str | Path, con: duckdb.DuckDBPyConnection
 ) -> dict[str, object]:
     if is_remote_folder_reference(folder):
         path = join_remote_path(str(folder), MANIFEST_FILENAME)
         try:
-            manifest = con.read_json(path)
-            if "preparation_options" not in manifest.columns:
-                return {}
-            options = json.loads(
-                manifest.select(
-                    "coalesce(to_json(preparation_options), '{}')"
-                ).fetchall()[0][0]
-            )
+            rows = con.sql(
+                f"SELECT content FROM read_text('{_escape_sql_string(path)}')"
+            ).fetchall()
         except (FileNotFoundError, IOException) as exc:
             _rollback_if_needed(con)
             if not isinstance(exc, FileNotFoundError) and not any(
@@ -1431,31 +1439,22 @@ def _read_preparation_options(
             ):
                 raise
             return {}
-    else:
-        path = Path(folder) / MANIFEST_FILENAME
-        if not path.exists():
-            return {}
-        options = json.loads(path.read_text()).get("preparation_options", {})
+        return _parse_manifest(rows[0][0]) if rows else {}
+    try:
+        text = (Path(folder) / MANIFEST_FILENAME).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    return _parse_manifest(text)
+
+
+def _read_preparation_options(manifest: dict[str, object]) -> dict[str, object]:
+    options = manifest.get("preparation_options", {})
     if not isinstance(options, dict):
         raise ValueError("Invalid canonical preparation options; rebuild the folder.")
     return options
 
 
 _HYBRID_PROPERTY_COLUMNS = {"dictionary": ["g", "v"], "prefix": ["ids", "ks"]}
-
-
-def _read_manifest(folder: str | Path, con: duckdb.DuckDBPyConnection) -> dict:
-    if is_remote_folder_reference(folder):
-        path = join_remote_path(str(folder), MANIFEST_FILENAME)
-        text = con.sql(
-            f"SELECT content FROM read_text('{_escape_sql_string(path)}')"
-        ).fetchall()[0][0]
-    else:
-        text = (Path(folder) / MANIFEST_FILENAME).read_text(encoding="utf-8")
-    manifest = json.loads(text)
-    if not isinstance(manifest, dict):
-        raise ValueError("Invalid prepared manifest; rebuild the prepared folder.")
-    return manifest
 
 
 def _hybrid_identity(con: duckdb.DuckDBPyConnection, property_type: str) -> dict:
@@ -1517,36 +1516,33 @@ def _write_hybrid_components(
     remote = is_remote_folder_reference(folder)
     if isinstance(canonical, list):
         canonical = con.read_parquet(canonical)
-    directory = (
-        f"{_HYBRID_DIRNAME}/{datetime.now(timezone.utc):%Y%m%dT%H%M%S}-{uuid4().hex[:8]}"
-    )
+    directory = _HYBRID_DIRNAME
+    if not remote:
+        directory += f"/{datetime.now(timezone.utc):%Y%m%dT%H%M%S}-{uuid4().hex[:8]}"
     with _scratch_directory() as staging:
         built = staging / "built"
         scratch = staging / "scratch"
         built.mkdir()
         scratch.mkdir()
         build = _build_hybrid_index(con, canonical, built, scratch, config=config)
-        policies = config.components
-        block = _hybrid_identity(con, build["property_type"]) | {
-            "directory": directory,
-            "aliases": build["aliases"],
-            "properties": build["properties"],
-            "build": build["build"],
-            "components": {
-                name: report | {"policy": policies[name]}
-                for name, report in build["components"].items()
-            },
-        }
         paths: list[str | Path] = []
         if remote:
-            for path in sorted(built.glob("*.parquet")):
-                target = join_remote_path(str(folder), f"{directory}/{path.name}")
-                level = 9 if path.name == _DICTIONARY_FILENAME else 3
-                con.execute(
-                    f"COPY (FROM read_parquet('{_escape_sql_string(str(path))}')) "
+            for name in _HYBRID_COMPONENTS:
+                filename = f"{name}.parquet"
+                shards = (
+                    [built / _DICTIONARY_FILENAME]
+                    if name == "dictionary"
+                    else sorted(built.glob(f"{name}-*.parquet"))
+                )
+                relation = con.read_parquet([str(shard) for shard in shards])
+                target = join_remote_path(str(folder), f"{directory}/{filename}")
+                level = 9 if name == "dictionary" else 3
+                rows = con.execute(
+                    f"COPY ({relation.sql_query()}) "
                     f"TO '{_escape_sql_string(target)}' (FORMAT PARQUET, "
                     f"COMPRESSION ZSTD, COMPRESSION_LEVEL {level})"
-                ).fetchall()
+                ).fetchall()[0][0]
+                build["components"][name]["files"] = {filename: {"rows": rows}}
                 paths.append(target)
         else:
             target = Path(folder) / directory
@@ -1558,6 +1554,17 @@ def _write_hybrid_components(
                 shutil.rmtree(target, ignore_errors=True)
                 raise
             paths = sorted(target.glob("*.parquet"))
+    policies = config.components
+    block = _hybrid_identity(con, build["property_type"]) | {
+        "directory": directory,
+        "aliases": build["aliases"],
+        "properties": build["properties"],
+        "build": build["build"],
+        "components": {
+            name: report | {"policy": policies[name]}
+            for name, report in build["components"].items()
+        },
+    }
     return block, paths
 
 
@@ -1578,12 +1585,14 @@ def _load_hybrid_sidecar(
     con: duckdb.DuckDBPyConnection,
     *,
     config: _HybridConfig = _HYBRID_CONFIG,
+    manifest: dict[str, object] | None = None,
 ) -> _HybridSidecar:
     """Load and validate the hybrid components recorded in a prepared manifest."""
-    try:
-        manifest = _read_manifest(folder, con)
-    except (OSError, DuckDBError, ValueError) as exc:
-        raise _missing_hybrid(folder, "unreadable", config=config) from exc
+    if manifest is None:
+        try:
+            manifest = _read_manifest(folder, con)
+        except (OSError, DuckDBError, ValueError) as exc:
+            raise _missing_hybrid(folder, "unreadable", config=config) from exc
     block = manifest.get("hybrid")
     if not isinstance(block, dict):
         raise _missing_hybrid(folder, "missing", config=config)
@@ -1605,10 +1614,16 @@ def _load_hybrid_sidecar(
     row_counts = manifest.get("row_counts", {})
     files_meta = manifest.get("files", {})
     snapshot = block.get("snapshot_sha256", {})
-    if block.get("aliases") != row_counts.get("canonical_addresses") or any(
-        files_meta.get(name, {}).get("sha256") != sha
-        for name, sha in snapshot.items()
-        if sha is not None
+    if (
+        not isinstance(row_counts, dict)
+        or not isinstance(files_meta, dict)
+        or not isinstance(snapshot, dict)
+        or block.get("aliases") != row_counts.get("canonical_addresses")
+        or any(
+            files_meta.get(name, {}).get("sha256") != sha
+            for name, sha in snapshot.items()
+            if sha is not None
+        )
     ):
         raise _missing_hybrid(
             folder,

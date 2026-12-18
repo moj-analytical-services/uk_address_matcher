@@ -58,7 +58,11 @@ def _run_profile(mode: object) -> _RunProfile:
 
 def _validate_preparation_mode(profile: _RunProfile, options: dict[str, object]) -> None:
     if "preparation_mode" in options:
-        if options.get("feature_profile_version") != _DEFAULTS.feature_profile_version:
+        # Version 2 changes the retrieval sidecars, which are validated separately.
+        if options.get("feature_profile_version") not in (
+            1,
+            _DEFAULTS.feature_profile_version,
+        ):
             raise ValueError(
                 "Unsupported preparation profile version; rebuild the folder."
             )
