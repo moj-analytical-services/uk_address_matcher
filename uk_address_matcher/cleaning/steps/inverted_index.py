@@ -312,7 +312,7 @@ def _derive_district_singleton_trigrams():
                 "phrases",
                 f"""
                 SELECT unique_id, district,
-                    unnest(list_distinct({ADJACENT_TRIGRAM_KEYS.keys_sql_expr})) AS phrase
+                    unnest({ADJACENT_TRIGRAM_KEYS.keys_sql_expr}) AS phrase
                 FROM {{tokenised}}
                 """,
             ),
@@ -322,7 +322,7 @@ def _derive_district_singleton_trigrams():
                 SELECT district, phrase, min(unique_id) AS unique_id
                 FROM {phrases}
                 GROUP BY district, phrase
-                HAVING count(DISTINCT unique_id) = 1
+                HAVING min(unique_id) = max(unique_id)
                 """,
             ),
         ]
