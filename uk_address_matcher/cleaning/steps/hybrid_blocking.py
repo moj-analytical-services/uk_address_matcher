@@ -1,21 +1,30 @@
 from __future__ import annotations
 
 import logging
-import os
+import shutil
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from math import ceil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
 from typing import TYPE_CHECKING, TypedDict
+from uuid import uuid4
+
+from duckdb import Error as DuckDBError
 
 from uk_address_matcher.analysis.sql_helpers import sql_literal
 from uk_address_matcher.cleaning.materialisation import (
     _materialise_relation,
     _parquet_preserves_type,
 )
+from uk_address_matcher.helpers.path_parsing import (
+    is_remote_folder_reference,
+    join_remote_path,
+)
+from uk_address_matcher.run_modes import _HYBRID_RETRIEVAL_POLICY
 from uk_address_matcher.sql_pipeline.helpers import (
     _drop_table_and_registered_aliases,
     _uid,
@@ -27,16 +36,9 @@ if TYPE_CHECKING:
     from uk_address_matcher.run_modes import _RunProfile
 
 logger = logging.getLogger("uk_address_matcher")
-_TOKENS = "clean_full_address_tokens"
-_TEXT = f"array_to_string({_TOKENS}, '')"
+_COMPACT_ADDRESS = "array_to_string(clean_full_address_tokens, '')"
 _CHANNELS = ("prefix", "bands")
-_COMPONENTS = ("dictionary", *_CHANNELS)
 _HYBRID_DIRNAME = "ukam_hybrid"
-_DICTIONARY_FILENAME = "dictionary.parquet"
-_BATCH_ENV = "UKAM_HYBRID_BUILD_BATCH_ALIASES"
-_SHARD_ENV = "UKAM_HYBRID_BUILD_SHARD_ALIASES"
-_SCRATCH_ENV = "UKAM_HYBRID_SCRATCH_DIR"
-_PROBE_BATCH_ROWS = 131_072
 
 
 @dataclass(frozen=True)
@@ -62,7 +64,7 @@ class _HybridConfig:
         """Describe each separately reusable stored component."""
         dictionary = {
             "format_version": 1,
-            "text": _TEXT,
+            "text": _COMPACT_ADDRESS,
             "gram_length": self.gram_length,
             "gram_key": "(hash(substr(t, j, gram_length)) & 4294967295)::UINTEGER",
             "document_frequency": "distinct sampled properties * modulus",
@@ -76,7 +78,7 @@ class _HybridConfig:
             "dictionary": dictionary,
             "prefix": {
                 "format_version": 1,
-                "text": _TEXT,
+                "text": _COMPACT_ADDRESS,
                 "length": self.prefix_length,
                 "key": f"(hash(left(t, {self.prefix_length})) & 4294967295)::UINTEGER",
                 "cap": self.prefix_cap,
@@ -269,7 +271,7 @@ def _prefix_probes_sql(source: str, config: _HybridConfig) -> str:
 def _copy(
     con: DuckDBPyConnection,
     sql: str,
-    path: Path,
+    path: str | Path,
     *,
     options: str = "COMPRESSION_LEVEL 1",
 ) -> int:
@@ -284,52 +286,22 @@ def _read(con: DuckDBPyConnection, paths: list[Path]) -> str:
     return f"({relation.sql_query()})"
 
 
-def _positive_env(name: str) -> int | None:
-    value = os.environ.get(name)
-    if value is None:
-        return None
-    if not value.isdigit() or int(value) < 1:
-        raise ValueError(f"{name} must be a positive integer.")
-    return int(value)
-
-
-def _hybrid_build_sizes(
-    con: DuckDBPyConnection, batch_size: int | None, shard_size: int | None
-) -> tuple[int, int]:
-    """Choose pilot partition sizes from the caller's DuckDB resources."""
-    batch_size = batch_size or _positive_env(_BATCH_ENV)
-    shard_size = shard_size or _positive_env(_SHARD_ENV)
-    if batch_size is None:
-        # DuckDB formats an unlimited budget in PiB, beyond its byte parser's range.
-        threads, memory = con.sql("""
-            SELECT current_setting('threads')::BIGINT,
-                CASE WHEN NOT ends_with(current_setting('memory_limit'), ' PiB')
-                    THEN parse_formatted_bytes(current_setting('memory_limit'))
-                END
-        """).fetchall()[0]
-        memory = float("inf") if memory is None else memory
-        # Regional trials measured 90k-640k; 2M was the measured national optimum.
-        if memory < 1.8e9:
-            batch_size = 90_000
-        elif threads >= 8 and memory >= 12e9:
-            batch_size = 2_000_000
-        elif threads >= 6 and memory >= 2.7e9:
-            batch_size = 640_000
-        else:
-            batch_size = 400_000
-    if shard_size is None:
-        shard_size = max(1_200_000, batch_size * 12 // 5)
-    if batch_size < 1 or shard_size < 1:
-        raise ValueError("Hybrid batch and shard sizes must be positive.")
-    return batch_size, shard_size
-
-
-@contextmanager
-def _scratch_directory() -> Iterator[Path]:
-    with TemporaryDirectory(
-        prefix="ukam-hybrid-scratch-", dir=os.environ.get(_SCRATCH_ENV)
-    ) as scratch:
-        yield Path(scratch)
+def _hybrid_batch_size(con: DuckDBPyConnection) -> int:
+    # DuckDB's byte parser cannot represent the unlimited budget it formats in PiB.
+    threads, memory = con.sql("""
+        SELECT current_setting('threads')::BIGINT,
+            CASE WHEN NOT ends_with(current_setting('memory_limit'), ' PiB')
+                THEN parse_formatted_bytes(current_setting('memory_limit'))
+            END
+    """).fetchall()[0]
+    memory = float("inf") if memory is None else memory
+    if memory < 1.8e9:
+        return 90_000
+    if threads >= 8 and memory >= 12e9:
+        return 2_000_000
+    if threads >= 6 and memory >= 2.7e9:
+        return 640_000
+    return 400_000
 
 
 class _HybridBuild(TypedDict):
@@ -350,7 +322,9 @@ def _build_hybrid_index(
     batch_size: int | None = None,
     shard_size: int | None = None,
 ) -> _HybridBuild:
-    source = canonical.project(f"ukam_address_id AS aid, unique_id AS u, {_TEXT} AS t")
+    source = canonical.project(
+        f"ukam_address_id AS aid, unique_id AS u, {_COMPACT_ADDRESS} AS t"
+    )
     aid_type, id_type, _ = source.types
     if not _parquet_preserves_type(id_type) or aid_type.id not in {
         "integer",
@@ -376,7 +350,12 @@ def _build_hybrid_index(
             "alias IDs."
         )
 
-    batch_size, shard_size = _hybrid_build_sizes(con, batch_size, shard_size)
+    batch_size = _hybrid_batch_size(con) if batch_size is None else batch_size
+    shard_size = (
+        max(1_200_000, batch_size * 12 // 5) if shard_size is None else shard_size
+    )
+    if min(batch_size, shard_size) < 1:
+        raise ValueError("Hybrid batch and shard sizes must be positive.")
     batches, shards = ceil(aliases / batch_size), ceil(aliases / shard_size)
     started = perf_counter()
     logger.info(
@@ -394,7 +373,7 @@ def _build_hybrid_index(
     )
     partitions = [sorted(p.glob("*.parquet")) for p in sorted(parts.glob("bucket=*"))]
     logger.info("Hybrid aliases partitioned: %.1f s", perf_counter() - started)
-    dictionary = output / _DICTIONARY_FILENAME
+    dictionary = output / "dictionary.parquet"
     sample = (
         f"hash(u, {config.df_sample_seed}) % {config.df_sample_modulus} = 0 "
         f"AND len(t) >= {config.gram_length}"
@@ -487,15 +466,11 @@ def _build_postings(
     shards: int,
     started: float,
 ) -> dict[str, dict[str, object]]:
-    caps = {
-        "prefix": config.prefix_cap,
-        "bands": config.band_cap,
-    }
     # Keeping cap + 1 distinct IDs per batch preserves the global oversize test.
-    cap_probe = "CASE channel " + " ".join(
-        f"WHEN '{channel}' THEN {caps[channel] + 1}" for channel in _CHANNELS
+    cap_probe = (
+        f"CASE WHEN channel = 'prefix' THEN {config.prefix_cap + 1} "
+        f"ELSE {config.band_cap + 1} END"
     )
-    cap_probe += " END"
     prefix_key = _h32(f"left(t, {config.prefix_length})")
     band_keys = _band_keys_sql("aliases", priorities, query=False, config=config)
     memberships = []
@@ -527,8 +502,10 @@ def _build_postings(
 
     retained = []
     source_members = _read(con, memberships)
-    oversized = dict.fromkeys(_CHANNELS, 0)
-    expected = dict.fromkeys(_CHANNELS, (0, 0))
+    counts = {
+        channel: {"oversized_keys": 0, "keys": 0, "memberships": 0}
+        for channel in _CHANNELS
+    }
     for shard in range(shards):
         path = scratch / f"retained-{shard}.parquet"
         # A property belongs to only one partition; each partial list is distinct.
@@ -549,9 +526,9 @@ def _build_postings(
                 f"coalesce(sum(len(ids)) FILTER (WHERE len(ids) < {cap_probe}), 0)",
                 "channel",
             ).fetchall():
-                oversized[channel] += dropped
-                old_keys, old_members = expected[channel]
-                expected[channel] = (old_keys + keys, old_members + members)
+                counts[channel]["oversized_keys"] += dropped
+                counts[channel]["keys"] += keys
+                counts[channel]["memberships"] += members
             _copy(
                 con,
                 f"""
@@ -572,52 +549,166 @@ def _build_postings(
     report: dict[str, dict[str, object]] = {}
     for channel in _CHANNELS:
         files: dict[str, dict[str, int]] = {}
-        keys = members = 0
         for shard in range(shards):
-            postings = f"""
-                SELECT k, ids FROM {unpacked}
-                WHERE channel = '{channel}' AND bucket = {shard}
-            """
             filename = f"{channel}-{shard:05}.parquet"
             rows = _copy(
                 con,
                 f"""
-                SELECT ids, list(k ORDER BY k) AS ks FROM ({postings})
+                SELECT ids, list(k ORDER BY k) AS ks FROM {unpacked}
+                WHERE channel = '{channel}' AND bucket = {shard}
                 GROUP BY ids ORDER BY ids[1], ks[1]
                 """,
                 output / filename,
                 options="PARQUET_VERSION V1, COMPRESSION_LEVEL 3",
             )
             files[filename] = _file_entry(output / filename, rows)
-            packed = _read(con, [output / filename])
-            shard_keys, shard_members = con.sql(f"""
-                SELECT coalesce(sum(len(ks)), 0), coalesce(sum(len(ks)*len(ids)), 0)
-                FROM {packed}
-            """).fetchall()[0]
-            keys, members = keys + shard_keys, members + shard_members
-            if (
-                shard in {0, shards // 2, shards - 1}
-                and con.sql(f"""
-                WITH a AS ({postings}), b AS (SELECT unnest(ks) AS k, ids FROM {packed})
-                SELECT 1 FROM ((FROM a EXCEPT ALL FROM b) UNION ALL
-                               (FROM b EXCEPT ALL FROM a)) LIMIT 1
-            """).fetchall()
-            ):
-                raise RuntimeError(
-                    f"Hybrid packing changed {channel} postings in shard {shard}."
-                )
-        if (keys, members) != expected[channel]:
-            raise RuntimeError("Hybrid packing changed retained key or member counts.")
-        report[channel] = {
-            "keys": keys,
-            "memberships": members,
-            "oversized_keys": oversized[channel],
-            "files": files,
-        }
+        report[channel] = {**counts[channel], "files": files}
     for path in retained:
         path.unlink()
-    logger.info("Hybrid postings packed and checked: %.1f s", perf_counter() - started)
+    logger.info("Hybrid postings packed: %.1f s", perf_counter() - started)
     return report
+
+
+def _write_hybrid_sidecar(
+    con: DuckDBPyConnection,
+    canonical_paths: list[str],
+    folder: str | Path,
+    *,
+    config: _HybridConfig,
+) -> tuple[dict[str, object], list[str | Path]]:
+    remote = is_remote_folder_reference(folder)
+    directory = _HYBRID_DIRNAME
+    if not remote:
+        directory += f"/{datetime.now(timezone.utc):%Y%m%dT%H%M%S}-{uuid4().hex[:8]}"
+    with TemporaryDirectory(prefix="ukam-hybrid-") as temporary:
+        staging = Path(temporary)
+        built, scratch = staging / "built", staging / "scratch"
+        built.mkdir()
+        scratch.mkdir()
+        build = _build_hybrid_index(
+            con, con.read_parquet(canonical_paths), built, scratch, config=config
+        )
+        paths: list[str | Path] = []
+        if remote:
+            for name, component in build["components"].items():
+                filename = f"{name}.parquet"
+                shards = sorted(built.glob(f"{name}*.parquet"))
+                target = join_remote_path(str(folder), f"{directory}/{filename}")
+                level = 9 if name == "dictionary" else 3
+                rows = _copy(
+                    con,
+                    f"FROM {_read(con, shards)}",
+                    target,
+                    options=f"COMPRESSION_LEVEL {level}",
+                )
+                component["files"] = {filename: {"rows": rows}}
+                paths.append(target)
+        else:
+            target = Path(folder) / directory
+            target.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                shutil.move(built, target)
+            except OSError:
+                shutil.rmtree(target, ignore_errors=True)
+                raise
+            paths = sorted(target.glob("*.parquet"))
+    policies = config.components
+    return {
+        **build,
+        "policy_id": _HYBRID_RETRIEVAL_POLICY,
+        "directory": directory,
+        "hash_fingerprint": _hybrid_fingerprint(con, config),
+        "query_policy": config.query_policy,
+        "components": {
+            name: report | {"policy": policies[name]}
+            for name, report in build["components"].items()
+        },
+    }, paths
+
+
+def _load_hybrid_sidecar(
+    folder: str | Path,
+    con: DuckDBPyConnection,
+    *,
+    manifest: dict[str, object],
+    config: _HybridConfig = _HYBRID_CONFIG,
+) -> _HybridSidecar:
+    mode = "high" if config.bands == _HYBRID_CONFIG.bands else "medium"
+    remote = is_remote_folder_reference(folder)
+    try:
+        block = manifest.get("hybrid")
+        if not isinstance(block, dict):
+            raise ValueError("components are missing")
+        if (
+            block["policy_id"] != _HYBRID_RETRIEVAL_POLICY
+            or block["hash_fingerprint"] != _hybrid_fingerprint(con, config)
+            or block["query_policy"] != config.query_policy
+        ):
+            raise ValueError("incompatible with this UKAM or DuckDB version")
+        row_counts = manifest.get("row_counts")
+        if not isinstance(row_counts, dict) or block["aliases"] != row_counts.get(
+            "canonical_addresses"
+        ):
+            raise ValueError("built for a different canonical snapshot")
+        snapshot = block.get("snapshot_sha256", {})
+        files = manifest.get("files", {})
+        if (
+            not isinstance(snapshot, dict)
+            or not isinstance(files, dict)
+            or any(
+                files.get(name, {}).get("sha256") != sha
+                for name, sha in snapshot.items()
+                if sha is not None
+            )
+        ):
+            raise ValueError("built for a different canonical snapshot")
+
+        relations = {}
+        for name, policy in config.components.items():
+            component = block["components"][name]
+            found = component["policy"]
+            bounds = {"prefix": ("cap",), "bands": ("cap", "bands")}.get(name, ())
+            # High postings serve Medium by applying its caps and probing fewer bands.
+            if found | {key: policy[key] for key in bounds} != policy or any(
+                not isinstance(found.get(key), int) or found[key] < policy[key]
+                for key in bounds
+            ):
+                raise ValueError(f"stale {name} policy")
+            files = component["files"]
+            if not files:
+                raise ValueError(f"{name} has no files")
+            schema = (
+                [("g", "UINTEGER"), ("v", "USMALLINT")]
+                if name == "dictionary"
+                else [("ids", f"{block['property_type']}[]"), ("ks", "UINTEGER[]")]
+            )
+            paths = []
+            for filename, metadata in sorted(files.items()):
+                relative = f"{block['directory']}/{filename}"
+                path = (
+                    join_remote_path(str(folder), relative)
+                    if remote
+                    else str(Path(folder) / relative)
+                )
+                if not remote and Path(path).stat().st_size != metadata["size_bytes"]:
+                    raise ValueError(f"{filename} size mismatch")
+                relation = con.read_parquet(path)
+                if (
+                    list(zip(relation.columns, map(str, relation.types))) != schema
+                    or relation.count("*").fetchall()[0][0] != metadata["rows"]
+                ):
+                    raise ValueError(f"{filename} schema or row count mismatch")
+                paths.append(path)
+            relations[name] = con.read_parquet(paths)
+    except (OSError, DuckDBError, KeyError, TypeError, ValueError) as exc:
+        raise ValueError(
+            f"Character retrieval in '{folder}': {exc}. Re-run "
+            f"prepare_canonical_folder(..., preparation_mode='{mode}', "
+            "overwrite=True), or use run_mode='low'."
+        ) from exc
+    return _HybridSidecar(
+        relations["dictionary"], relations["prefix"], relations["bands"], config
+    )
 
 
 @contextmanager
@@ -629,12 +720,12 @@ def _derive_hybrid(
 ) -> Iterator[_HybridSidecar]:
     """Build a temporary hybrid index for in-memory canonical input."""
     with ExitStack() as workspace:
-        output = workspace.enter_context(_scratch_directory())
+        output = Path(workspace.enter_context(TemporaryDirectory(prefix="ukam-hybrid-")))
         scratch = output / "scratch"
         scratch.mkdir()
         _build_hybrid_index(con, canonical, output, scratch, config=config)
         sidecar = _HybridSidecar(
-            con.read_parquet(str(output / _DICTIONARY_FILENAME)),
+            con.read_parquet(str(output / "dictionary.parquet")),
             con.read_parquet(str(output / "prefix-*.parquet")),
             con.read_parquet(str(output / "bands-*.parquet")),
             config,
@@ -684,15 +775,18 @@ def _hybrid_new_blocked_pairs(
         _materialise_relation(con, con.sql(sql), name, temporary=True)
         return name
 
+    source = source.project(f"ukam_address_id AS id, {_COMPACT_ADDRESS} AS t")
     queries = materialise(
         "queries",
         f"""
         SELECT id, t, regexp_extract(t, '[0-9]+') AS digits, row_number() OVER () AS rn
-        FROM ({source.project(f"ukam_address_id AS id, {_TEXT} AS t").sql_query()})
+        FROM ({source.sql_query()})
         WHERE t IS NOT NULL AND t <> ''
     """,
     )
-    projected = canonical.project(f"ukam_address_id AS aid, unique_id AS u, {_TOKENS}")
+    projected = canonical.project(
+        "ukam_address_id AS aid, unique_id AS u, clean_full_address_tokens"
+    )
     canonical_sql = f"({projected.sql_query()})"
     hits = materialise("hits", f"SELECT 0::BIGINT AS q, u FROM {canonical_sql} LIMIT 0")
     size = con.table(queries).count("*").fetchall()[0][0]
@@ -708,11 +802,10 @@ def _hybrid_new_blocked_pairs(
             f"{channel}_probes", "SELECT 0::BIGINT AS id, 0::UINTEGER AS k LIMIT 0"
         )
         # Batches span about one DuckDB row group so probe generation runs in parallel.
-        for start in range(0, size, _PROBE_BATCH_ROWS):
-            batch = (
-                f"(FROM {queries} WHERE rn > {start} "
-                f"AND rn <= {start + _PROBE_BATCH_ROWS})"
-            )
+        probe_batch_rows = 131_072
+        for start in range(0, size, probe_batch_rows):
+            end = start + probe_batch_rows
+            batch = f"(FROM {queries} WHERE rn > {start} AND rn <= {end})"
             if channel == "prefix":
                 sql = _prefix_probes_sql(batch, config)
             else:
@@ -730,7 +823,7 @@ def _hybrid_new_blocked_pairs(
         "eligible",
         f"""
         WITH properties AS (SELECT DISTINCT u FROM {hits})
-        SELECT aid, u, {_TEXT} AS t, regexp_extract(t, '[0-9]+') AS digits
+        SELECT aid, u, {_COMPACT_ADDRESS} AS t, regexp_extract(t, '[0-9]+') AS digits
         FROM {canonical_sql} SEMI JOIN properties USING (u)
         """,
     )

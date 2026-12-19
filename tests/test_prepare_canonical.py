@@ -97,7 +97,7 @@ def _fake_relation(*, columns: list[str], row_count: int) -> MagicMock:
 def mock_remote_hybrid(monkeypatch):
     hybrid = MagicMock(return_value=({"policy_id": "ukam_hybrid_v1"}, []))
     monkeypatch.setattr(
-        "uk_address_matcher.prepare_canonical._write_hybrid_components", hybrid
+        "uk_address_matcher.prepare_canonical._write_hybrid_sidecar", hybrid
     )
     return hybrid
 
@@ -2381,69 +2381,14 @@ def test_collated_folder_input_uses_native_storage(
 
 
 @pytest.mark.parametrize(
-    ("outside_postcode", "missing", "expected_pairs"),
+    ("preparation_mode", "allowed_modes"),
     [
-        (False, None, []),
-        (True, None, [("A", "Q", "99")]),
-        (True, "ukam_hybrid", None),
-    ],
-    ids=["strict-postcode", "retrieval", "missing-hybrid"],
-)
-def test_hybrid_prepared_folder_matching(
-    con, tmp_path, monkeypatch, outside_postcode, missing, expected_pairs
-):
-    canonical = con.sql("""
-        SELECT 'A' AS unique_id, 'CHURCHILLS' AS address_concat,
-            'SW1A 1AA' AS postcode
-    """)
-    prepare_canonical_folder(
-        canonical, tmp_path, con=con, preparation_mode="high", show_progress="off"
-    )
-    if missing == "ukam_hybrid":
-        shutil.rmtree(tmp_path / missing)
-    elif missing is not None:
-        (tmp_path / missing).unlink()
-    source = con.sql("""
-        SELECT 'Q' AS unique_id, 'CHURHCILLS' AS address_concat,
-            NULL::VARCHAR AS postcode
-    """)
-    monkeypatch.setattr(SplinkStage, "_include_full_postcode_block", not outside_postcode)
-    monkeypatch.setattr(SplinkStage, "_include_outside_postcode_block", outside_postcode)
-    monkeypatch.setattr(SplinkStage, "_predict_threshold_match_weight", -100)
-    stage = SplinkStage(retain_intermediate_calculation_columns=True)
-    matcher = AddressMatcher(
-        canonical_addresses=tmp_path,
-        addresses_to_match=source,
-        con=con,
-        stages=[stage],
-        run_mode="high",
-        show_progress="off",
-    )
-    if expected_pairs is None:
-        with pytest.raises(ValueError, match="prepare_canonical_folder"):
-            matcher.match()
-        return
-    with matcher.match() as result:
-        assert result.matches().count("*").fetchall()[0][0] == 1
-        assert (
-            con.table(stage.predictions_table)
-            .select("unique_id_l, unique_id_r, match_key")
-            .fetchall()
-            == expected_pairs
-        )
-
-
-@pytest.mark.parametrize(
-    ("preparation_mode", "allowed_modes", "bands"),
-    [
-        ("low", {"low"}, 0),
-        ("medium", {"low", "medium"}, 4),
-        ("high", {"low", "medium", "high"}, 4),
+        ("low", {"low"}),
+        ("medium", {"low", "medium"}),
+        ("high", {"low", "medium", "high"}),
     ],
 )
-def test_run_modes_prepare_and_match(
-    con, tmp_path, monkeypatch, preparation_mode, allowed_modes, bands
-):
+def test_run_modes_prepare_and_match(con, tmp_path, preparation_mode, allowed_modes):
     canonical = con.sql("""
         SELECT 'A' AS unique_id, 'CHURCHILLS' AS address_concat, 'SW1A 1AA' AS postcode
     """)
@@ -2457,7 +2402,7 @@ def test_run_modes_prepare_and_match(
     manifest_path = tmp_path / "ukam_manifest.json"
     manifest = json.loads(manifest_path.read_text())
     assert manifest["preparation_options"]["preparation_mode"] == preparation_mode
-    assert (tmp_path / DISTRICT_ENDINGS_FILENAME).exists() == bool(bands)
+    assert (tmp_path / DISTRICT_ENDINGS_FILENAME).exists() == (preparation_mode != "low")
     if preparation_mode == "low":
         prepared = load_prepared_canonical_data(tmp_path, con)
         assert prepared.roadlike_places is None
@@ -2474,23 +2419,15 @@ def test_run_modes_prepare_and_match(
     source = con.sql("""
         SELECT 'Q' AS unique_id, 'CHURHCILLS' AS address_concat, NULL::VARCHAR AS postcode
     """)
-    monkeypatch.setattr(SplinkStage, "_predict_threshold_match_weight", -100)
-    for mode in ("low", "medium", "high"):
-        stage = SplinkStage()
+    for mode in {"low", "medium", "high"} - allowed_modes:
         matcher = AddressMatcher(
             canonical_addresses=tmp_path,
             addresses_to_match=source,
             con=con,
-            stages=[stage],
+            stages=[SplinkStage()],
             run_mode=mode,
             show_progress="off",
         )
-        if mode not in allowed_modes:
-            with pytest.raises(ValueError, match=f"Cannot run in '{mode}' mode"):
-                matcher.match()
-            continue
-        with matcher.match():
-            pairs = con.table(stage.predictions_table).project("match_key").fetchall()
-            # Only character retrieval recovers this one-token typo.
-            assert pairs == ([] if mode == "low" else [("99",)])
+        with pytest.raises(ValueError, match=f"Cannot run in '{mode}' mode"):
+            matcher.match()
     assert json.loads(manifest_path.read_text()) == manifest

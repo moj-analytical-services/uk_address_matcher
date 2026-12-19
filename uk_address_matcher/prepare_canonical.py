@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from duckdb import Error as DuckDBError, IOException
+from duckdb import IOException
 
 from uk_address_matcher._typing import PrepareCanonicalInput
 from uk_address_matcher.cleaning.materialisation import (
@@ -25,16 +25,9 @@ from uk_address_matcher.cleaning.rehydration.token_views import (
     _ensure_sub_premise_views,
 )
 from uk_address_matcher.cleaning.steps.hybrid_blocking import (
-    _COMPONENTS as _HYBRID_COMPONENTS,
-    _DICTIONARY_FILENAME,
-    _HYBRID_CONFIG,
     _HYBRID_DIRNAME,
-    _build_hybrid_index,
-    _hybrid_fingerprint,
-    _HybridConfig,
-    _HybridSidecar,
     _profile_hybrid_config,
-    _scratch_directory,
+    _write_hybrid_sidecar,
 )
 from uk_address_matcher.cleaning.steps.inverted_index import (
     BASE_INDEX_PORTFOLIO,
@@ -55,7 +48,6 @@ from uk_address_matcher.helpers.path_parsing import (
 )
 from uk_address_matcher.logging.progress import ShowProgress, resolve_progress_mode
 from uk_address_matcher.run_modes import (
-    _HYBRID_RETRIEVAL_POLICY,
     RunMode,
     _run_profile,
     _RunProfile,
@@ -715,7 +707,7 @@ def prepare_canonical_folder(
     - `roadlike_places.parquet` — catalogue of road phrases (medium and high)
     - `ukam_district_endings.parquet` — common ending tokens by postcode district
       (medium and high)
-    - `ukam_hybrid/` — character retrieval indexes (medium and high)
+    - `ukam_hybrid/` — gram dictionary and prefix and MinHash postings (medium and high)
     - `ukam_manifest.json` — provenance metadata (version, row counts, hashes)
 
     The prepared-data loader reconstructs adjacent tokens and local-key text
@@ -1094,10 +1086,10 @@ def _prepare_canonical_folder(
     hybrid = None
     if profile.hybrid_retrieval:
         logger.info("Building canonical character retrieval indexes (%s)", profile.mode)
-        hybrid, hybrid_paths = _write_hybrid_components(
+        hybrid, hybrid_paths = _write_hybrid_sidecar(
             con,
             [str(path) for path in canonical_paths],
-            output_folder_uri if output_is_remote else output_folder_path,
+            output_folder,
             config=_profile_hybrid_config(profile),
         )
         artefact_paths.extend(hybrid_paths)
@@ -1452,215 +1444,3 @@ def _read_preparation_options(manifest: dict[str, object]) -> dict[str, object]:
     if not isinstance(options, dict):
         raise ValueError("Invalid canonical preparation options; rebuild the folder.")
     return options
-
-
-_HYBRID_PROPERTY_COLUMNS = {"dictionary": ["g", "v"], "prefix": ["ids", "ks"]}
-
-
-def _hybrid_identity(con: duckdb.DuckDBPyConnection, property_type: str) -> dict:
-    config = _HYBRID_CONFIG
-    return {
-        "policy_id": _HYBRID_RETRIEVAL_POLICY,
-        "property_type": property_type,
-        "hash_fingerprint": _hybrid_fingerprint(con, config),
-        "query_policy": config.query_policy,
-    }
-
-
-def _reusable_hybrid_components(block: dict, config: _HybridConfig) -> set[str]:
-    """Return stored components whose semantic policy still matches."""
-    stored = block.get("components")
-    if not isinstance(stored, dict):
-        return set()
-
-    def covers(name: str, policy: dict[str, object]) -> bool:
-        found = stored.get(name)
-        found = found.get("policy") if isinstance(found, dict) else None
-        if not isinstance(found, dict):
-            return False
-        # Lookups discard longer posting lists and probe only the requested bands.
-        bounds = {"prefix": ("cap",), "bands": ("cap", "bands")}.get(name, ())
-        return (
-            all(
-                isinstance(found.get(key), int) and found[key] >= policy[key]
-                for key in bounds
-            )
-            and found | {key: policy[key] for key in bounds} == policy
-        )
-
-    reusable = {
-        name for name, policy in config.components.items() if covers(name, policy)
-    }
-    # A new dictionary changes band keys, so they cannot outlive it.
-    if "dictionary" not in reusable:
-        reusable.discard("bands")
-    return reusable
-
-
-def _hybrid_paths(folder: str | Path, block: dict, component: str) -> list[str]:
-    directory = block["directory"]
-    names = sorted(block["components"][component]["files"])
-    if is_remote_folder_reference(folder):
-        return [join_remote_path(str(folder), f"{directory}/{name}") for name in names]
-    return [str(Path(folder) / directory / name) for name in names]
-
-
-def _write_hybrid_components(
-    con: duckdb.DuckDBPyConnection,
-    canonical: duckdb.DuckDBPyRelation | list[str],
-    folder: str | Path,
-    *,
-    config: _HybridConfig = _HYBRID_CONFIG,
-) -> tuple[dict[str, object], list[str | Path]]:
-    """Write all hybrid components before the caller publishes the manifest."""
-    remote = is_remote_folder_reference(folder)
-    if isinstance(canonical, list):
-        canonical = con.read_parquet(canonical)
-    directory = _HYBRID_DIRNAME
-    if not remote:
-        directory += f"/{datetime.now(timezone.utc):%Y%m%dT%H%M%S}-{uuid4().hex[:8]}"
-    with _scratch_directory() as staging:
-        built = staging / "built"
-        scratch = staging / "scratch"
-        built.mkdir()
-        scratch.mkdir()
-        build = _build_hybrid_index(con, canonical, built, scratch, config=config)
-        paths: list[str | Path] = []
-        if remote:
-            for name in _HYBRID_COMPONENTS:
-                filename = f"{name}.parquet"
-                shards = (
-                    [built / _DICTIONARY_FILENAME]
-                    if name == "dictionary"
-                    else sorted(built.glob(f"{name}-*.parquet"))
-                )
-                relation = con.read_parquet([str(shard) for shard in shards])
-                target = join_remote_path(str(folder), f"{directory}/{filename}")
-                level = 9 if name == "dictionary" else 3
-                rows = con.execute(
-                    f"COPY ({relation.sql_query()}) "
-                    f"TO '{_escape_sql_string(target)}' (FORMAT PARQUET, "
-                    f"COMPRESSION ZSTD, COMPRESSION_LEVEL {level})"
-                ).fetchall()[0][0]
-                build["components"][name]["files"] = {filename: {"rows": rows}}
-                paths.append(target)
-        else:
-            target = Path(folder) / directory
-            target.mkdir(parents=True)
-            try:
-                for path in built.glob("*.parquet"):
-                    shutil.move(path, target / path.name)
-            except BaseException:
-                shutil.rmtree(target, ignore_errors=True)
-                raise
-            paths = sorted(target.glob("*.parquet"))
-    policies = config.components
-    block = _hybrid_identity(con, build["property_type"]) | {
-        "directory": directory,
-        "aliases": build["aliases"],
-        "properties": build["properties"],
-        "build": build["build"],
-        "components": {
-            name: report | {"policy": policies[name]}
-            for name, report in build["components"].items()
-        },
-    }
-    return block, paths
-
-
-def _missing_hybrid(
-    folder: str | Path, detail: str, *, config: _HybridConfig
-) -> ValueError:
-    mode = "high" if config.prefix_cap >= _HYBRID_CONFIG.prefix_cap else "medium"
-    return ValueError(
-        f"Character retrieval needs prepared components in '{folder}', but they are "
-        f"{detail}. Re-run prepare_canonical_folder(..., preparation_mode='{mode}', "
-        "overwrite=True), "
-        "or use run_mode='low'."
-    )
-
-
-def _load_hybrid_sidecar(
-    folder: str | Path,
-    con: duckdb.DuckDBPyConnection,
-    *,
-    config: _HybridConfig = _HYBRID_CONFIG,
-    manifest: dict[str, object] | None = None,
-) -> _HybridSidecar:
-    """Load and validate the hybrid components recorded in a prepared manifest."""
-    if manifest is None:
-        try:
-            manifest = _read_manifest(folder, con)
-        except (OSError, DuckDBError, ValueError) as exc:
-            raise _missing_hybrid(folder, "unreadable", config=config) from exc
-    block = manifest.get("hybrid")
-    if not isinstance(block, dict):
-        raise _missing_hybrid(folder, "missing", config=config)
-    property_type = block.get("property_type")
-    identity = _hybrid_identity(con, str(property_type))
-    if any(block.get(key) != value for key, value in identity.items()):
-        raise _missing_hybrid(
-            folder,
-            "incompatible with this UKAM or DuckDB version",
-            config=config,
-        )
-    stale = sorted(set(_HYBRID_COMPONENTS) - _reusable_hybrid_components(block, config))
-    if stale:
-        raise _missing_hybrid(
-            folder,
-            f"missing or stale: {', '.join(stale)}",
-            config=config,
-        )
-    row_counts = manifest.get("row_counts", {})
-    files_meta = manifest.get("files", {})
-    snapshot = block.get("snapshot_sha256", {})
-    if (
-        not isinstance(row_counts, dict)
-        or not isinstance(files_meta, dict)
-        or not isinstance(snapshot, dict)
-        or block.get("aliases") != row_counts.get("canonical_addresses")
-        or any(
-            files_meta.get(name, {}).get("sha256") != sha
-            for name, sha in snapshot.items()
-            if sha is not None
-        )
-    ):
-        raise _missing_hybrid(
-            folder,
-            "built for a different canonical snapshot",
-            config=config,
-        )
-    expected_types = {
-        "dictionary": ["UINTEGER", "USMALLINT"],
-        "prefix": [f"{property_type}[]", "UINTEGER[]"],
-    }
-    relations = {}
-    try:
-        for component in _HYBRID_COMPONENTS:
-            stored = block["components"][component]["files"]
-            paths = _hybrid_paths(folder, block, component)
-            if not paths:
-                raise ValueError(f"{component} has no files")
-            columns = _HYBRID_PROPERTY_COLUMNS.get(component, ["ids", "ks"])
-            types = expected_types.get(component, expected_types["prefix"])
-            for name, path in zip(sorted(stored), paths):
-                if not is_remote_folder_reference(folder) and (
-                    Path(path).stat().st_size != stored[name]["size_bytes"]
-                ):
-                    raise ValueError(f"{name} size mismatch")
-                relation = con.read_parquet(path)
-                if (
-                    relation.columns != columns
-                    or list(map(str, relation.types)) != types
-                    or relation.count("*").fetchall()[0][0] != stored[name]["rows"]
-                ):
-                    raise ValueError(f"{name} schema or row count mismatch")
-            relations[component] = con.read_parquet(paths)
-    except (OSError, DuckDBError, KeyError, TypeError, ValueError) as exc:
-        raise _missing_hybrid(folder, f"invalid ({exc})", config=config) from exc
-    return _HybridSidecar(
-        relations["dictionary"],
-        relations.get("prefix"),
-        relations.get("bands"),
-        config,
-    )

@@ -24,6 +24,7 @@ from uk_address_matcher.cleaning.materialisation import _parquet_preserves_type
 from uk_address_matcher.cleaning.steps.hybrid_blocking import (
     _cache_priorities,
     _derive_hybrid,
+    _load_hybrid_sidecar,
     _profile_hybrid_config,
 )
 from uk_address_matcher.cleaning.steps.inverted_index import _physical_indexes
@@ -54,7 +55,6 @@ from uk_address_matcher.logging.progress import (
 )
 from uk_address_matcher.post_linkage.match_result import MatchResult
 from uk_address_matcher.prepare_canonical import (
-    _load_hybrid_sidecar,
     _read_manifest,
     _read_preparation_options,
     load_prepared_canonical_data,

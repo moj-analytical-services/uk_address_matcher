@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from contextlib import ExitStack
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 
 import duckdb
@@ -17,11 +18,9 @@ from uk_address_matcher.cleaning.steps.hybrid_blocking import (
     _cache_priorities,
     _hybrid_new_blocked_pairs,
     _HybridSidecar,
+    _load_hybrid_sidecar,
     _prefix_probes_sql,
     _shortlist_sql,
-)
-from uk_address_matcher.prepare_canonical import (
-    _load_hybrid_sidecar,
 )
 
 
@@ -102,12 +101,14 @@ def test_band_keys_match_release_oracle_at_edge_lengths(con):
             _HybridSidecar(con.table("dictionary"), None, None),
             workspace,
         )
-        for priorities in (sidecar.priorities, sidecar.priorities_sql):
-            assert priorities is not None
-            query = con.sql(_band_keys_sql("docs", priorities, query=True))
-            actual = query.order("id, k").fetchall()
-            assert actual == expected
-        index = con.sql(_band_keys_sql("docs", sidecar.priorities, query=False))
+        priorities = sidecar.priorities_sql
+        assert (
+            con.sql(_band_keys_sql("docs", priorities, query=True))
+            .order("id, k")
+            .fetchall()
+            == expected
+        )
+        index = con.sql(_band_keys_sql("docs", priorities, query=False))
         winners = index.fetchall()
     uncached = _HybridSidecar(con.table("dictionary"), None, None).priorities_sql
     assert (
@@ -447,22 +448,23 @@ def test_low_and_restricted_paths_skip_hybrid(con, prepared, tmp_path, monkeypat
 
 
 def test_hybrid_loader_rejects_missing_or_incompatible_components(con, prepared):
-    _load_hybrid_sidecar(prepared, con)
     path = prepared / "ukam_manifest.json"
     manifest = _manifest(prepared)
+    _load_hybrid_sidecar(prepared, con, manifest=manifest)
     block = manifest["hybrid"]
     directory = prepared / block["directory"]
     bands = sorted(directory.glob("bands-*.parquet"))[0]
     moved = bands.with_suffix(".saved")
     bands.rename(moved)
     with pytest.raises(ValueError, match="preparation_mode='high', overwrite=True"):
-        _load_hybrid_sidecar(prepared, con)
+        _load_hybrid_sidecar(prepared, con, manifest=manifest)
     moved.rename(bands)
     fingerprint = [*block["hash_fingerprint"][:-1], "stale"]
     for change in (
         {"hash_fingerprint": fingerprint},
         {"policy_id": "ukam_hybrid_v0"},
         {"aliases": block["aliases"] + 1},
+        {"snapshot_sha256": {"ukam_canonical_addresses.parquet": "wrong"}},
         {"components": block["components"] | {"prefix": {"policy": {}}}},
         {
             "components": block["components"]
@@ -472,9 +474,10 @@ def test_hybrid_loader_rejects_missing_or_incompatible_components(con, prepared)
             }
         },
     ):
-        path.write_text(json.dumps(manifest | {"hybrid": block | change}))
         with pytest.raises(ValueError, match="prepare_canonical_folder"):
-            _load_hybrid_sidecar(prepared, con)
+            _load_hybrid_sidecar(
+                prepared, con, manifest=manifest | {"hybrid": block | change}
+            )
     path.write_text(json.dumps(manifest | {"hybrid": None}))
     with pytest.raises(ValueError, match="are missing"):
         _run(con, prepared, SplinkStage())
@@ -495,20 +498,27 @@ def test_remote_overwrite_reuses_sidecar_paths(con, tmp_path, monkeypatch):
 
     monkeypatch.setattr(prepare_canonical, "is_remote_folder_reference", is_remote)
     monkeypatch.setattr(prepare_canonical, "join_remote_path", join)
+    monkeypatch.setattr(hybrid_blocking, "is_remote_folder_reference", is_remote)
+    monkeypatch.setattr(hybrid_blocking, "join_remote_path", join)
     local = tmp_path / "local"
     canonical = con.sql(_CANONICAL)
     prepare_canonical_folder(
         canonical, local, con=con, preparation_mode="high", show_progress="off"
     )
-    expected = _load_hybrid_sidecar(local, con)
-    monkeypatch.setenv("UKAM_HYBRID_BUILD_SHARD_ALIASES", "1")
-    prepare_canonical_folder(
-        canonical, str(remote), con=con, preparation_mode="high", show_progress="off"
-    )
-    assert _manifest(remote)["hybrid"]["build"]["shards"] == 2
-    loaded = _load_hybrid_sidecar(str(remote), con)
+    expected = _load_hybrid_sidecar(local, con, manifest=_manifest(local))
+    with monkeypatch.context() as patches:
+        patches.setattr(
+            hybrid_blocking,
+            "_build_hybrid_index",
+            partial(_build_hybrid_index, shard_size=1),
+        )
+        prepare_canonical_folder(
+            canonical, str(remote), con=con, preparation_mode="high", show_progress="off"
+        )
+    manifest = _manifest(remote)
+    assert manifest["hybrid"]["build"]["shards"] == 2
+    loaded = _load_hybrid_sidecar(str(remote), con, manifest=manifest)
     assert _same_rows(con, _postings(con, loaded), _postings(con, expected))
-    monkeypatch.delenv("UKAM_HYBRID_BUILD_SHARD_ALIASES")
     prepare_canonical_folder(
         canonical,
         str(remote),
@@ -525,6 +535,6 @@ def test_remote_overwrite_reuses_sidecar_paths(con, tmp_path, monkeypatch):
         "ukam_hybrid/prefix.parquet",
         "ukam_hybrid/bands.parquet",
     }
-    loaded = _load_hybrid_sidecar(str(remote), con)
+    loaded = _load_hybrid_sidecar(str(remote), con, manifest=_manifest(remote))
     assert _same_rows(con, loaded.grams, expected.grams)
     assert _same_rows(con, _postings(con, loaded), _postings(con, expected))
