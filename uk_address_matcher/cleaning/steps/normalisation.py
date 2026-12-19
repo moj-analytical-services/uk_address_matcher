@@ -9,7 +9,6 @@ from uk_address_matcher.cleaning.steps.regexes import (
     merge_split_flat_number,
     move_flat_block_letter_before_number,
     move_flat_to_front,
-    normalise_preschool_spelling,
     normalise_spelled_flat_numbers,
     remove_apostrophes,
     remove_brackets,
@@ -210,7 +209,6 @@ def _clean_address_string_first_pass() -> str:
     fn_call = construct_nested_call(
         "clean_full_address",
         [
-            normalise_preschool_spelling,
             strip_latin_accents,
             expand_ground_floor_shorthand,
             normalise_spelled_flat_numbers,

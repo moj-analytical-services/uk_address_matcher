@@ -28,11 +28,6 @@ def normalise_spelled_flat_numbers(input: str):
     return rf"regexp_replace({one}, '{two_pattern}', '\1 2 \2', 'g')"
 
 
-def normalise_preschool_spelling(input: str) -> str:
-    pattern = r"\bPRE[\s-]+SCHOOL\b"
-    return f"regexp_replace({input}, '{pattern}', 'PRESCHOOL', 'g')"
-
-
 def remove_apostrophes(input: str):
     return f"regexp_replace({input}, e'\\'', '', 'g')"
 
