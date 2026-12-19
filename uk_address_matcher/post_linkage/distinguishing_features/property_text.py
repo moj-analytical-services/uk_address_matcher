@@ -31,6 +31,12 @@ _GENERIC = vocab.sql_values(
         "directions",
     )
 )
+_ROAD_SUFFIXES = vocab.alternation("road_suffixes")
+_NUMBERED_SITE = (
+    r"^([A-Z]+(?: [A-Z]+)*) ([0-9]+[A-Z]?) "
+    rf"([A-Z]+(?: [A-Z]+){{0,5}} (?:{_ROAD_SUFFIXES}))(?: |$)"
+)
+_VENUE_WORDS = "'NURSERY', 'SCHOOL', 'CHURCH', 'CENTRE', 'CLUB', 'HALL'"
 
 
 def _meaningful(words: str) -> str:
@@ -183,4 +189,79 @@ def promote_named_properties(
         LEFT JOIN adjustments
             ON adjustments.r = predictions.ukam_address_id_r
             AND adjustments.alias = predictions.ukam_address_id_l
+    """)
+
+
+def _rerank_guarded_initials(
+    con: DuckDBPyConnection,
+    predictions: DuckDBPyRelation,
+    source: DuckDBPyRelation,
+) -> DuckDBPyRelation:
+    """Reward an unambiguous venue initialism when the numbered site agrees."""
+    road_words = vocab.sql_values("road_suffixes")
+    return con.sql(rf"""
+        WITH predictions AS MATERIALIZED (SELECT * FROM ({predictions.sql_query()})),
+        parsed_sources AS (
+            SELECT ukam_address_id AS ukam_address_id_r, postcode,
+                unusual_tokens_arr, extremely_unusual_tokens_arr,
+                regexp_extract(clean_full_address, '{_NUMBERED_SITE}',
+                    ['name', 'number', 'road']) AS site
+            FROM ({source.sql_query()}) AS source
+            WHERE regexp_matches(clean_full_address, '^[A-Z]{{3,5}} ')
+                AND postcode <> ''
+        ),
+        source_initials AS (
+            SELECT ukam_address_id_r, postcode, site.number AS civic,
+                site.road AS road, initials,
+                list_filter(words, lambda word, i:
+                    i > 1 AND word IN ({_VENUE_WORDS})
+                    AND coalesce(words[i + 1] NOT IN ({road_words}), TRUE)
+                ) AS venue_words
+            FROM parsed_sources
+            CROSS JOIN LATERAL (SELECT string_split(site.name, ' ') AS words)
+            CROSS JOIN LATERAL (SELECT words[1] AS initials)
+            WHERE site.road <> '' AND len(venue_words) > 0
+                AND initials NOT IN ({_GENERIC}, 'SAINT')
+                AND (list_contains(unusual_tokens_arr, initials)
+                    OR list_contains(extremely_unusual_tokens_arr, initials))
+        ),
+        candidates AS (
+            SELECT p.ukam_address_id_r, p.ukam_address_id_l, p.unique_id_l,
+                p.postcode_l, p.match_weight, s.postcode, s.civic, s.road,
+                s.initials, s.venue_words,
+                max(p.match_weight) OVER (PARTITION BY p.ukam_address_id_r) AS top,
+                regexp_extract(p.clean_full_address_l, '{_NUMBERED_SITE}',
+                    ['name', 'number', 'road']) AS site
+            FROM predictions p JOIN source_initials s USING (ukam_address_id_r)
+            QUALIFY top - p.match_weight <= 2
+        ),
+        evidence AS (
+            SELECT ukam_address_id_r, ukam_address_id_l, unique_id_l, match_weight, top
+            FROM candidates
+            CROSS JOIN LATERAL (SELECT string_split(site.name, ' ') AS words)
+            WHERE postcode_l = postcode AND site.number = civic AND site.road = road
+                AND nullif(trim(unique_id_l::VARCHAR), '') IS NOT NULL
+                AND EXISTS (
+                    SELECT 1 FROM range(len(initials), len(words) + 1) AS span(last)
+                    WHERE list_contains(venue_words, words[last])
+                      AND coalesce(words[last + 1] NOT IN ({road_words}), TRUE)
+                      AND array_to_string(list_transform(
+                          words[last - len(initials) + 1:last],
+                          lambda word: left(word, 1)), '') = initials
+                )
+        ),
+        supported AS (
+            SELECT ukam_address_id_r,
+                first(ukam_address_id_l ORDER BY match_weight DESC, ukam_address_id_l)
+                    AS ukam_address_id_l
+            FROM evidence
+            GROUP BY ukam_address_id_r
+            HAVING count(DISTINCT unique_id_l) = 1 AND max(match_weight) < max(top)
+        )
+        SELECT p.* REPLACE (
+            CASE WHEN s.ukam_address_id_r IS NOT NULL THEN p.match_weight + 1.0
+                 ELSE p.match_weight END AS match_weight
+        )
+        FROM predictions p LEFT JOIN supported s
+            USING (ukam_address_id_r, ukam_address_id_l)
     """)
