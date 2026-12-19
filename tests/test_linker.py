@@ -894,7 +894,7 @@ def test_distinguishing_token_comparison_contributes_expected_match_weights(duck
     )
 
 
-def test_splink_scores_shared_semantic_types_without_reranking(duck_con):
+def test_splink_scores_shared_semantic_types_independently_of_postcode(duck_con):
     addresses = duck_con.sql("""
         SELECT * FROM (VALUES
             ('c1', 'ACORN SCHOOL',   'ZZ1 1AA'),
@@ -905,7 +905,8 @@ def test_splink_scores_shared_semantic_types_without_reranking(duck_con):
             ('m3', 'ALDER CHAPEL',   'ZZ1 1AA'),
             ('m4', '18 CHURCH ROAD', 'ZZ1 1AA'),
             ('m5', 'ACORN SCHOOL',   'ZZ1 1AB'),
-            ('m6', 'SCHOOLHOUSE',    'ZZ1 1AA')
+            ('m6', 'SCHOOLHOUSE',    'ZZ1 1AA'),
+            ('m7', 'ALDER HOSPITAL', NULL)
         ) AS t(unique_id, address_concat, postcode)
     """)
     messy, canonical = (
@@ -935,11 +936,19 @@ def test_splink_scores_shared_semantic_types_without_reranking(duck_con):
             "unique_id_l, unique_id_r, mw_address_semantic_types"
         ).fetchall()
     }
-    assert len(weights) == 18
+    assert len(weights) == 21
     uplift = math.log2(1.5)
     assert {
         pair: weight for pair, weight in weights.items() if weight != 0.0
-    } == pytest.approx({("c1", "m1"): uplift, ("c2", "m2"): uplift, ("c3", "m3"): uplift})
+    } == pytest.approx(
+        {
+            ("c1", "m1"): uplift,
+            ("c1", "m5"): uplift,
+            ("c2", "m2"): uplift,
+            ("c2", "m7"): uplift,
+            ("c3", "m3"): uplift,
+        }
+    )
 
 
 def test_address_matcher_derives_distinguishing_tokens_only_for_canonical(duck_con):

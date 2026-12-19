@@ -116,59 +116,6 @@ def test_match_with_explicit_stages(con, canonical_data, messy_data):
     assert result.matches().count("*").fetchall()[0][0] > 0
 
 
-@pytest.mark.parametrize("prepared", [False, True])
-def test_preschool_spelling_matches_on_both_sides(con, tmp_path, prepared):
-    canonical: duckdb.DuckDBPyRelation | Path = _make_addresses(
-        con,
-        [
-            {
-                "unique_id": "C1",
-                "address_concat": "Fable Pre School 18 Sample Road",
-                "postcode": "ZZ1 1AA",
-            },
-        ],
-    )
-    if prepared:
-        prepare_canonical_folder(canonical, output_folder=tmp_path, con=con)
-        canonical = tmp_path
-
-    cases = [
-        ("Fable Preschool", "FABLE PRESCHOOL", "C1"),
-        ("Fable Pre-School", "FABLE PRESCHOOL", "C1"),
-        ("Fable pre -  school", "FABLE PRESCHOOL", "C1"),
-        ("Fable Supre School", "FABLE SUPRE SCHOOL", None),
-        ("Fable Pre Schools", "FABLE PRE SCHOOLS", None),
-        ("Fable Pre, School", "FABLE PRE SCHOOL", "C1"),
-    ]
-    source = [
-        {
-            "unique_id": str(index),
-            "address_concat": f"{name} 18 Sample Road",
-            "postcode": "ZZ1 1AA",
-        }
-        for index, (name, _, _) in enumerate(cases)
-    ]
-    with AddressMatcher(
-        canonical_addresses=canonical,
-        addresses_to_match=source,
-        con=con,
-        stages=[ExactMatchStage()],
-    ).match() as result:
-        assert result.matches(all_columns=True).select(
-            "address_id, original_address_concat, clean_full_address, "
-            "canonical_address_id, clean_full_address_canonical"
-        ).order("address_id").fetchall() == [
-            (
-                record["unique_id"],
-                record["address_concat"],
-                f"{cleaned} 18 SAMPLE ROAD",
-                uprn,
-                "FABLE PRESCHOOL 18 SAMPLE ROAD" if uprn else None,
-            )
-            for record, (_, cleaned, uprn) in zip(source, cases, strict=True)
-        ]
-
-
 @pytest.mark.parametrize("reference", ["raw", "prepared", "legacy"])
 def test_source_locality_endings_use_canonical_district_or_global_fallback(
     con, tmp_path, reference

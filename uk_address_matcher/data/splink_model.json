@@ -1442,7 +1442,7 @@
     },
     {
       "output_column_name": "address_semantic_types",
-      "comparison_description": "Weak evidence from shared address types within an exact postcode",
+      "comparison_description": "Weak evidence from shared address types",
       "comparison_levels": [
         {
           "sql_condition": "coalesce(len(address_semantic_types_l), 0) = 0 OR coalesce(len(address_semantic_types_r), 0) = 0",
@@ -1450,8 +1450,8 @@
           "is_null_level": true
         },
         {
-          "sql_condition": "postcode_l = postcode_r AND postcode_l <> '' AND list_has_any(address_semantic_types_l, address_semantic_types_r)",
-          "label_for_charts": "Compatible address types at the same postcode",
+          "sql_condition": "list_has_any(address_semantic_types_l, address_semantic_types_r)",
+          "label_for_charts": "Compatible address types",
           "m_probability": 0.6,
           "u_probability": 0.4,
           "fix_m_probability": true,

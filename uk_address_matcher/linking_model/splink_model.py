@@ -160,7 +160,7 @@ def _align_clean_address_token_columns(
     df_addresses_to_match: DuckDBPyRelation,
     df_addresses_to_search_within: DuckDBPyRelation,
 ) -> tuple[DuckDBPyRelation, DuckDBPyRelation]:
-    """Validate that both cleaned-address representations are available to Splink."""
+    """Validate cleaned-address columns and derive semantic types on both inputs."""
     required_columns = {"clean_full_address", "clean_full_address_tokens"}
     for relation_name, relation in (
         ("addresses_to_match", df_addresses_to_match),
@@ -172,7 +172,13 @@ def _align_clean_address_token_columns(
                 f"{relation_name} is missing required cleaned address columns: "
                 f"{', '.join(missing_columns)}"
             )
-    return df_addresses_to_match, df_addresses_to_search_within
+    semantic_types = SQLExpression(
+        vocab.semantic_types_sql("clean_full_address_tokens")
+    ).alias("address_semantic_types")
+    return (
+        df_addresses_to_match.select(StarExpression(), semantic_types),
+        df_addresses_to_search_within.select(StarExpression(), semantic_types),
+    )
 
 
 def _align_name_words_columns(
@@ -590,20 +596,6 @@ def _get_linker(
                     "snapshot with the current cleaning pipeline before enabling "
                     "this model."
                 )
-
-    if any(
-        comparison.get("output_column_name") == "address_semantic_types"
-        for comparison in settings_as_dict["comparisons"]
-    ):
-        semantic_types = SQLExpression(
-            vocab.semantic_types_sql("clean_full_address_tokens")
-        ).alias("address_semantic_types")
-        df_addresses_to_match = df_addresses_to_match.select(
-            StarExpression(), semantic_types
-        )
-        df_addresses_to_search_within = df_addresses_to_search_within.select(
-            StarExpression(), semantic_types
-        )
 
     if "is_numericless" not in df_addresses_to_match.columns:
         df_addresses_to_match = _classify_numericless(con, df_addresses_to_match)
