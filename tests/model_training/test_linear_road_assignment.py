@@ -27,6 +27,8 @@ from dev_scripts.model_training.tree_rule_scorecard import (
     rule_feature_definitions,
 )
 
+pytestmark = pytest.mark.model_training
+
 
 def test_folded_logistic_model_matches_standardised_sklearn_logits() -> None:
     features = np.arange(45, dtype=np.float64).reshape(3, len(FEATURE_COLUMNS))

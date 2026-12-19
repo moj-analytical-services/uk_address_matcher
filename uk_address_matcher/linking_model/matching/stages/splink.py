@@ -31,6 +31,7 @@ from uk_address_matcher.post_linkage.distinguishing_features.numeric_range impor
 from uk_address_matcher.post_linkage.distinguishing_features.runner_up_acceptance import (
     _accept_shortlist,
     _acceptance_conditions,
+    _apply_learned_acceptance,
     _source_context,
 )
 from uk_address_matcher.post_linkage.identify_distinguishing_tokens import (
@@ -89,7 +90,9 @@ class SplinkStage(MatchingStage):
     Args:
         acceptance_profile: Sets the cut-off for accepting the top candidate
             after reranking. ``"balanced"`` is tuned for F1 (balancing precision
-            and recall); ``"precision"`` prioritises fewer false matches.
+            and recall); ``"precision"`` prioritises fewer false matches. With
+            the bundled model and reranking enabled, precision reports a subset
+            of balanced matches.
         minimum_match_weight: Minimum ``match_weight`` required after reranking.
         minimum_distinguishability: Minimum distinguishability required after
             reranking. Use ``None`` to disable this minimum. When there is no
@@ -100,6 +103,7 @@ class SplinkStage(MatchingStage):
         retain_intermediate_calculation_columns: Retain Splink comparison
             columns needed for debugging and waterfall charts.
         rerank_candidates: Apply candidate-level reranking to the Splink scores.
+            When disabled, apply rule-based acceptance to the unadjusted scores.
     """
 
     acceptance_profile: Literal["balanced", "precision"] = "balanced"
@@ -235,6 +239,10 @@ class SplinkStage(MatchingStage):
             )
             owned_frames.append(df_predict)
             raw_prediction_ddb = df_predict.as_duckdbpyrelation()
+            # The fitted model needs both bundled comparisons and reranker evidence.
+            use_learned_acceptance = (
+                self.rerank_candidates and self.custom_splink_settings is None
+            )
 
             prediction_output = project_splink_predictions(
                 con,
@@ -279,6 +287,7 @@ class SplinkStage(MatchingStage):
                     _projection=(
                         "full" if self.retain_intermediate_calculation_columns else "lean"
                     ),
+                    _retain_acceptance_features=use_learned_acceptance,
                 )
                 workspace.callback(
                     _drop_table_and_registered_aliases, con, df_improved.alias
@@ -299,7 +308,10 @@ class SplinkStage(MatchingStage):
                     )
                 adjusted = _rerank_guarded_premise_names(con, df_improved, source_context)
                 adjusted = property_text.promote_named_properties(
-                    con, adjusted, source_context
+                    con,
+                    adjusted,
+                    source_context,
+                    _retain_acceptance_features=use_learned_acceptance,
                 )
             else:
                 adjusted = con.table(self.predictions_table).project(
@@ -319,21 +331,39 @@ class SplinkStage(MatchingStage):
                 con, shortlist, "best_matches"
             )
 
+            best = con.table(self.best_matches_table)
+            eligibility_profile = (
+                "balanced" if use_learned_acceptance else self.acceptance_profile
+            )
             accepted = _accept_shortlist(
                 con,
-                con.table(self.best_matches_table),
+                best,
                 source_context,
                 _acceptance_conditions(
-                    self.acceptance_profile,
+                    eligibility_profile,
                     self.minimum_match_weight,
                     self.minimum_distinguishability,
                 ),
                 third_contender_floor=(
                     self.minimum_match_weight
-                    if self.acceptance_profile == "balanced"
+                    if eligibility_profile == "balanced"
                     else None
                 ),
             )
+            if use_learned_acceptance:
+                evidence = con.table(self.improved_predictions_table)
+                if numeric_range_reranker is None:
+                    evidence = evidence.project(
+                        "*, 0.0::DOUBLE AS numeric_range_adjustment"
+                    )
+                accepted = _apply_learned_acceptance(
+                    con,
+                    accepted,
+                    best,
+                    evidence,
+                    raw_prediction_ddb,
+                    self.acceptance_profile,
+                )
             audit_columns = "".join(
                 f", {column}"
                 for column in _RANGE_AUDIT_COLUMNS

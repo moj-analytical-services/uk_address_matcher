@@ -26,7 +26,7 @@ class CTEStep:
     sql: str  # may reference {input} and prior fragment names as {frag_name}
 
     @classmethod
-    def from_return_value(cls, ret: object) -> Tuple["CTEStep", ...]:
+    def from_return_value(cls, ret: object) -> Tuple[CTEStep, ...]:
         """Normalise a user stage return value into a tuple of CTESteps.
 
         Accepted forms:
@@ -280,7 +280,7 @@ def pipeline_stage(
         tags_list = _norm_list(tags)
 
         @wraps(fn)
-        def factory(*args: P.args, **kwargs: P.kwargs) -> "Stage":
+        def factory(*args: P.args, **kwargs: P.kwargs) -> Stage:
             spec = fn(*args, **kwargs)
             steps = _normalise_sql_step(spec)
             return Stage(

@@ -2,7 +2,7 @@
 name: release-e2e
 description: "Validate a release end-to-end and produce the runtime manifest and report."
 disable-model-invocation: true
-argument-hint: "Target release v2.x.x and private benchmarking/.config.json contents"
+argument-hint: "Target release v2.x.x and source ref"
 ---
 
 # Release end-to-end validation
@@ -11,10 +11,9 @@ Run this workflow locally from the release branch. Do not publish, push, deploy
 cloud infrastructure or expose private inputs, paths, addresses, predictions,
 credentials or machine identifiers.
 
-Follow the [repository instructions](../../instructions/repo-workflow.instructions.md),
-[benchmark workflow](../benchmark-experiment/SKILL.md),
-[data safety rules](../../instructions/data-handling.instructions.md), and
-[ADR 0005](../../../docs/adr/0005-local-pre-release-validation.md).
+See [ADR 0005](../../../docs/adr/0005-local-pre-release-validation.md) for the
+release policy and the [benchmark runner guide](../../../benchmarking/README.md)
+for runner and persistence details. Use the release-specific matrix below.
 
 ## 1. Ask For The Three Release Inputs
 
@@ -177,22 +176,11 @@ For each job and operating point verify:
 - `recall = tp / eligible_rows`
 - `f1 = 2 * precision * recall / (precision + recall)`
 
-Copy the blank [report.md template](../../../docs/runtime/report.md) into the
-target directory and replace every placeholder from `manifest.json`. Keep the
-template's headings, tables and ordering. The report must include:
-
-1. release, installed version and status;
-2. preparation count, E2E runtime and resource peak;
-3. one resource row for every one of the 14 benchmark jobs;
-4. MW 10 summaries for supplied and postcode-less modes;
-5. MW 10/20/30 tables for all seven dataset views in both modes;
-6. short notes describing how the run was produced, practical simplifications,
-   timing boundaries and material limitations;
-7. a relative link to `manifest.json`.
-
-Keep notes simple. Say what was prepared, what was run, what was simplified and
-what could not be measured. Do not turn them into diagnostic essays, PR-AUC
-reports or private-environment inventories.
+Copy the [report template](../../../docs/runtime/report.md) into the target
+directory, preserve its structure and fill every placeholder from `manifest.json`.
+In the notes, briefly describe how the run was produced, practical
+simplifications, timing boundaries and what could not be measured. Omit
+diagnostic essays, PR-AUC reports and private-environment inventories.
 
 Render seconds to three decimals, percentages to two decimals, counts with
 thousands separators and GB as 1,000,000,000 bytes. Reconcile every Markdown

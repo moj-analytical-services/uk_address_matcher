@@ -690,6 +690,11 @@ def test_splink_stage_preserves_postcode_only_custom_blocking(duck_con, run_mode
     settings["blocking_rules_to_generate_predictions"] = [
         block_on("postcode").get_blocking_rule("duckdb").as_dict()
     ]
+    settings["comparisons"] = [
+        comparison
+        for comparison in settings["comparisons"]
+        if comparison["output_column_name"] != "name_agreement"
+    ]
     stage = SplinkStage(
         custom_splink_settings=SettingsCreator.from_path_or_dict(settings)
     )
@@ -703,6 +708,9 @@ def test_splink_stage_preserves_postcode_only_custom_blocking(duck_con, run_mode
         show_progress="off",
     ).match() as result:
         assert result._splink_predictions().select("unique_id_l").fetchall() == [
+            ("same-postcode",)
+        ]
+        assert result.matches().select("canonical_address_id").fetchall() == [
             ("same-postcode",)
         ]
 

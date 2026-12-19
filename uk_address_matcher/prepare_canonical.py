@@ -5,7 +5,7 @@ import json
 import logging
 import shutil
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -47,11 +47,12 @@ from uk_address_matcher.helpers.path_parsing import (
     relative_remote_path,
 )
 from uk_address_matcher.logging.progress import ShowProgress, resolve_progress_mode
-from uk_address_matcher.run_modes import (
-    RunMode,
-    _run_profile,
-    _RunProfile,
+from uk_address_matcher.memory_profiles import (
+    MemoryProfile,
+    _MemoryProfileSettings,
+    _resolve_memory_profile,
 )
+from uk_address_matcher.run_modes import RunMode, _run_profile, _RunProfile
 from uk_address_matcher.sql_pipeline.helpers import _register_input_relation_once
 
 if TYPE_CHECKING:
@@ -686,7 +687,8 @@ def prepare_canonical_folder(
     output_folder: str | Path,
     *,
     con: duckdb.DuckDBPyConnection,
-    cleaning_num_chunks: int = 10,
+    cleaning_num_chunks: int | None = None,
+    memory_profile: MemoryProfile = "auto",
     preparation_mode: RunMode = "medium",
     output_chunk_count: int = 1,
     derive_distinguishing_wrt_adjacent_records: bool = True,
@@ -718,6 +720,20 @@ def prepare_canonical_folder(
             path, or a non-empty list of CSV/Parquet paths.
         output_folder: Folder to write prepared artefacts to.
         con: DuckDB connection.
+        cleaning_num_chunks: Optional override for the number of processing
+            chunks used for cleaning, term frequency derivation, postcode-local
+            keys, and road parsing. When ``None`` (the default), uses the chunk
+            count from ``memory_profile`` (10 for ``"16gb"``/``"32gb"``/``"64gb"``,
+            1 for ``"uncapped"``). Postcode batches retain whole districts and road
+            fallback groups, so small inputs can use fewer batches. Set to 1
+            for no chunking.
+        memory_profile: Resource profile controlling cleaning chunk count,
+            feature-attachment batch size, and sorted canonical Parquet export
+            thread cap. ``"auto"`` (the default) selects a profile from DuckDB's
+            ``memory_limit`` (``<= 20 GiB`` → ``"16gb"``, ``<= 40 GiB`` → ``"32gb"``,
+            ``<= 90 GiB`` → ``"64gb"``, ``> 90 GiB`` → ``"uncapped"``; falls back to
+            ``"16gb"`` if unlimited/unrecognised). Pass ``"16gb"``, ``"32gb"``,
+            ``"64gb"``, or ``"uncapped"`` to choose a profile explicitly.
         preparation_mode: Feature and retrieval profile used to build the folder.
             Defaults to ``"medium"``, which builds a prefix index capped at
             24 postings and 3 bands of weighted character MinHash postings.
@@ -725,10 +741,6 @@ def prepare_canonical_folder(
             at 96. High-prepared folders also serve Medium, which uses 3 bands
             and caps prefix and MinHash postings at 24 and 48 respectively.
             Keys whose postings exceed the cap are discarded, not truncated.
-        cleaning_num_chunks: Number of processing chunks for cleaning and term
-            frequency derivation, also used to batch postcode-local keys and road
-            parsing. Postcode batches retain whole districts and road fallback
-            groups, so small inputs can use fewer batches. Set to 1 for no chunking.
         output_chunk_count: Number of output chunks to write for canonical
             addresses. Set to 1 to write `ukam_canonical_addresses.parquet`.
             Set above 1 to write contiguous globally ordered chunks under
@@ -754,14 +766,21 @@ def prepare_canonical_folder(
         FileExistsError: If the output folder already contains prepared files
             and `overwrite` is `False`.
     """
-    _validate_chunk_count(cleaning_num_chunks, name="cleaning_num_chunks")
+    resolved_profile = _resolve_memory_profile(con, memory_profile)
+    resolved_chunks = (
+        resolved_profile.cleaning_num_chunks
+        if cleaning_num_chunks is None
+        else cleaning_num_chunks
+    )
+    _validate_chunk_count(resolved_chunks, name="cleaning_num_chunks")
     profile = _run_profile(preparation_mode)
     with _CanonicalIntermediates(con) as storage:
         _prepare_canonical_folder(
             data,
             output_folder,
             con=con,
-            num_of_chunks=cleaning_num_chunks,
+            num_of_chunks=resolved_chunks,
+            memory_profile_settings=resolved_profile,
             output_chunk_count=output_chunk_count,
             derive_distinguishing_wrt_adjacent_records=(
                 derive_distinguishing_wrt_adjacent_records
@@ -780,6 +799,7 @@ def _prepare_canonical_folder(
     *,
     con: duckdb.DuckDBPyConnection,
     num_of_chunks: int,
+    memory_profile_settings: _MemoryProfileSettings,
     output_chunk_count: int,
     derive_distinguishing_wrt_adjacent_records: bool,
     overwrite: bool,
@@ -814,6 +834,14 @@ def _prepare_canonical_folder(
 
     logger.info("Preparing canonical data from '%s'", _describe_prepare_input(data))
     logger.info("Writing prepared canonical artefacts to '%s'", output_folder)
+    logger.info(
+        "Using memory profile '%s' "
+        "(cleaning_num_chunks=%d, export_max_threads=%s, attach_batch_rows=%s)",
+        memory_profile_settings.name,
+        num_of_chunks,
+        memory_profile_settings.export_max_threads,
+        memory_profile_settings.attach_batch_rows,
+    )
 
     _validate_chunk_count(num_of_chunks, name="num_of_chunks")
     _validate_chunk_count(output_chunk_count, name="output_chunk_count")
@@ -944,6 +972,7 @@ def _prepare_canonical_folder(
             con,
             local_features.alias,
             road_features=road_features,
+            batch_rows=memory_profile_settings.attach_batch_rows,
             _storage=_storage,
         )
     canonical_output_relation = df_clean
@@ -973,6 +1002,11 @@ def _prepare_canonical_folder(
     if district_endings is not None:
         _write_parquet_artefact(con, district_endings, district_endings_path)
 
+    canonical_parquet_settings = replace(
+        _CANONICAL_PARQUET_SETTINGS,
+        max_threads=memory_profile_settings.export_max_threads,
+    )
+
     canonical_paths: list[str | Path]
     chunk_output_location: str | Path | None = None
     if output_chunk_count == 1:
@@ -981,7 +1015,7 @@ def _prepare_canonical_folder(
             con,
             canonical_storage_relation,
             addr_path,
-            settings=_CANONICAL_PARQUET_SETTINGS,
+            settings=canonical_parquet_settings,
             drop_columns=canonical_drop_columns,
         )
         canonical_paths = [addr_path]
@@ -1010,7 +1044,7 @@ def _prepare_canonical_folder(
                 con,
                 chunk_query,
                 chunk_path,
-                settings=_CANONICAL_PARQUET_SETTINGS,
+                settings=canonical_parquet_settings,
                 drop_columns=canonical_drop_columns,
             )
             chunk_count = last_id - first_id + 1

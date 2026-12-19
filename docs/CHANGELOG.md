@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Changed
+
+- The bundled Splink model uses learned final acceptance for the balanced and
+  precision profiles. Precision reports a subset of balanced winners without
+  changing the selected candidate or its score. Custom settings retain their
+  existing acceptance rules.
+
 ## [1.1.2] - 2026-04-29
 
 ### Fixed

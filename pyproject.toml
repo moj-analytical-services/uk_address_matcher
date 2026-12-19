@@ -66,6 +66,7 @@ build-backend = "setuptools.build_meta"
     "data/*.parquet",
     "data/*.csv",
     "data/*.json",
+    "data/learned_acceptance/*.sql",
     "analysis/chart_defs/*.json",
     "labelling/app/*.css",
     "labelling/app/*.html",
@@ -85,9 +86,14 @@ include-package-data = true
 python_files = "test_*.py"
 testpaths = ["tests"]
 pythonpath = [".", "src"]
+# Training tests import optional dependencies during collection.
+addopts = "--ignore=tests/model_training -m 'not labelling and not benchmarking and not model_training'"
 markers = [
     "e2e: exercise a complete application workflow",
     "slow: materially increase test runtime based on measured durations",
+    "labelling: exercise the labelling app or bundle tooling",
+    "benchmarking: exercise developer benchmark tooling rather than the matcher",
+    "model_training: exercise offline model export, fitting or artefact generation",
 ]
 
 # log level settings used when running pytest
@@ -153,7 +159,9 @@ lint.select = [
     # isort (sort imports)
     "I001",
     # flake8-print
-    "T20"
+    "T20",
+    # Quoted annotations are unnecessary with postponed evaluation
+    "UP037",
 ]
 lint.fixable = ["ALL"]
 lint.unfixable = []

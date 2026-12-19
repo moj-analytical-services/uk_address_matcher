@@ -147,6 +147,7 @@ def _improve_predictions_using_distinguishing_tokens(
     df_addresses_to_match: DuckDBPyRelation | None = None,
     df_addresses_to_search_within: DuckDBPyRelation | None = None,
     _projection: _RerankerProjection,
+    _retain_acceptance_features: bool = False,
 ) -> DuckDBPyRelation:
     run_id = _uid()
     matches_table = f"__ukam__tmp_distinguishability_matches_{run_id}"
@@ -801,6 +802,17 @@ def _improve_predictions_using_distinguishing_tokens(
             )
             if column not in retained_column_names
         )
+        alias_projection = (
+            "candidate.alias_selected," if _retain_acceptance_features else ""
+        )
+        acceptance_projection = (
+            """
+                c.alias_selected,
+                COALESCE(p.__promoted_mw - c.__reranked_mw, 0.0) AS promotion_delta,
+            """
+            if _retain_acceptance_features
+            else ""
+        )
 
         con.sql(f"""
             WITH intermediate AS (
@@ -826,6 +838,7 @@ def _improve_predictions_using_distinguishing_tokens(
                     {range_intermediate_columns}
                     {retained_columns}
                     {promotion_intermediate_columns}
+                    {alias_projection}
                     candidate.sibling_location_conflict,
                     list_distinct(
                         list_filter(
@@ -1401,6 +1414,7 @@ def _improve_predictions_using_distinguishing_tokens(
                 c.__token_adj AS {token_adjustment_alias},
                 c.__token_adj AS mw_adjustment,
                 COALESCE(p.__promoted_mw, c.__reranked_mw) AS match_weight,
+                {acceptance_projection}
                 {candidate_diagnostics_projection}
                 c.clean_full_address_l,
                 c.postcode_l,

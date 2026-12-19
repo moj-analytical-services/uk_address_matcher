@@ -309,3 +309,41 @@ def test_chunk_cleaning_failure_drops_materialised_chunks(duck_con):
         )
     ]
     assert not leaked_tables
+
+
+def test_single_chunk_skips_hash_partition_materialisation(duck_con):
+    duck_con.execute(
+        """
+        CREATE OR REPLACE TABLE test_data AS
+        SELECT * FROM (VALUES
+            ('1', '10 DOWNING STREET LONDON', 'SW1A 2AA'),
+            ('2', '11 DOWNING STREET LONDON', 'SW1A 2AA')
+        ) AS t(unique_id, address_concat, postcode)
+        """
+    ).fetchall()
+
+    materialised_tables: list[tuple[str, str | None]] = []
+    original_materialise = chunking_strategies._materialise_relation
+
+    def spy_materialise(con, relation, table_name, **kwargs):
+        materialised_tables.append((table_name, kwargs.get("partition_by")))
+        return original_materialise(con, relation, table_name, **kwargs)
+
+    with patch(
+        "uk_address_matcher.cleaning.chunking_strategies._materialise_relation",
+        side_effect=spy_materialise,
+    ):
+        cleaned = clean_data_pre_term_frequencies(
+            duck_con.table("test_data"),
+            con=duck_con,
+            num_of_chunks=1,
+        )
+
+    assert not any(
+        name.startswith("__ukam_chunked_input_") for name, _ in materialised_tables
+    )
+    assert all(partition_by is None for _, partition_by in materialised_tables)
+    assert cleaned.select("ukam_address_id, unique_id").fetchall() == [
+        (1, "1"),
+        (2, "2"),
+    ]

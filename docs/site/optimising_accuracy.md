@@ -207,32 +207,22 @@ For guidance on choosing Splink thresholds, see [here](choosing_a_matching_thres
 
 ### Balanced vs precision modes
 
-`SplinkStage` has an `acceptance_profile` setting that lets you choose between
-`"balanced"` and `"precision"` matching:
+Choose a profile based on which is more costly for your data: leaving an
+address unmatched or reporting it against the wrong property.
+
+- **Balanced** (`"balanced"`, the default) matches more addresses. Start here
+  if you want broad coverage and can review questionable matches.
+- **Precision** (`"precision"`) aims to return fewer wrong matches. Choose it
+  when a wrong match is more costly, and expect more addresses to be left
+  unmatched.
 
 ```python
 SplinkStage(acceptance_profile="precision")
 ```
 
-At present, the precision profile applies a stricter distinguishability
-requirement at lower match weights. This increases precision, with some loss
-of recall. The effect becomes smaller as the match-weight threshold increases.
-
-Across a combined 695,556-row test set from Hackney, Rhondda Cynon Taf,
-Aberdeenshire, Cornwall, and Gwynedd, the two profiles produced the following
-results:
-
-| MW | Balanced precision / recall | Precision mode precision / recall |
-|---:|---:|---:|
-| 10 | 99.20% / 98.03% | 99.51% / 97.17% |
-| 20 | 99.45% / 96.78% | 99.60% / 96.31% |
-| 30 | 99.70% / 92.64% | 99.73% / 92.54% |
-
-Both profiles rerank shortlisted candidates for addresses without numeric
-tokens. A named premise can gain weight when its name matches exactly or with
-one small edit, its premise type agrees, and surrounding address text
-corroborates the match. This does not require postcode agreement or change the
-configured acceptance thresholds.
+With the bundled model, precision can leave an address unmatched that
+balanced would match, but it never substitutes a different property.
+Matches already made by earlier stages are unaffected.
 
 ## Stage API docs
 

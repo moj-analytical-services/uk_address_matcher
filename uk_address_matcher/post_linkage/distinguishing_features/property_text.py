@@ -44,10 +44,17 @@ def promote_named_properties(
     con: DuckDBPyConnection,
     predictions: DuckDBPyRelation,
     source: DuckDBPyRelation,
+    *,
+    _retain_acceptance_features: bool = False,
 ) -> DuckDBPyRelation:
     """Penalise same-postcode rivals that only share the site of an annexe, caravan or
     plot, or mention the property's name only in access directions, when the input
     text supports exactly one other shortlisted UPRN."""
+    acceptance_projection = (
+        ", coalesce(bonus, 0) AS property_bonus, coalesce(penalty, 0) AS property_penalty"
+        if _retain_acceptance_features
+        else ""
+    )
     return con.sql(f"""
         WITH predictions AS MATERIALIZED (SELECT * FROM ({predictions.sql_query()})),
         pairs AS MATERIALIZED (
@@ -171,6 +178,7 @@ def promote_named_properties(
         )
         SELECT predictions.* REPLACE (
             match_weight + coalesce(bonus, 0) - coalesce(penalty, 0) AS match_weight)
+            {acceptance_projection}
         FROM predictions
         LEFT JOIN adjustments
             ON adjustments.r = predictions.ukam_address_id_r
