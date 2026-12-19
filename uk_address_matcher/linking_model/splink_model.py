@@ -16,6 +16,7 @@ from duckdb import (
 from splink import DuckDBAPI, Linker, SettingsCreator, block_on
 from sqlglot import exp, parse_one
 
+from uk_address_matcher.cleaning.address_vocabulary import _ADDRESS_VOCABULARY as vocab
 from uk_address_matcher.cleaning.local_keys import _ensure_local_key_evidence
 from uk_address_matcher.cleaning.materialisation import _parquet_preserves_type
 from uk_address_matcher.cleaning.pipelines import _classify_numericless
@@ -589,6 +590,20 @@ def _get_linker(
                     "snapshot with the current cleaning pipeline before enabling "
                     "this model."
                 )
+
+    if any(
+        comparison.get("output_column_name") == "address_semantic_types"
+        for comparison in settings_as_dict["comparisons"]
+    ):
+        semantic_types = SQLExpression(
+            vocab.semantic_types_sql("clean_full_address_tokens")
+        ).alias("address_semantic_types")
+        df_addresses_to_match = df_addresses_to_match.select(
+            StarExpression(), semantic_types
+        )
+        df_addresses_to_search_within = df_addresses_to_search_within.select(
+            StarExpression(), semantic_types
+        )
 
     if "is_numericless" not in df_addresses_to_match.columns:
         df_addresses_to_match = _classify_numericless(con, df_addresses_to_match)

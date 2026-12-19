@@ -348,9 +348,6 @@ class SplinkStage(MatchingStage):
                     source_context,
                     _retain_acceptance_features=use_learned_acceptance,
                 )
-                adjusted = property_text._rerank_guarded_initials(
-                    con, adjusted, df_unmatched
-                )
             else:
                 adjusted = con.table(self.predictions_table).project(
                     "*, 0.0 AS mw_adjustment"

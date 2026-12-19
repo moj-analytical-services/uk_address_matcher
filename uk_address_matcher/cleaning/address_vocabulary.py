@@ -16,6 +16,11 @@ class _AddressVocabulary:
         "PROPERTY THE TO UNIT VIA".split()
     )
     weak_site_words: tuple[str, ...] = ("FARM", "WOOD", "END", "SIDE", "HALL")
+    semantic_type_words: tuple[tuple[str, tuple[str, ...]], ...] = (
+        ("EDUCATION", ("SCHOOL", "PRESCHOOL", "NURSERY")),
+        ("HEALTHCARE", ("HOSPITAL",)),
+        ("WORSHIP", ("CHURCH", "CHAPEL", "MOSQUE", "SYNAGOGUE", "TEMPLE")),
+    )
     farm_secondary_roles: tuple[str, ...] = ("COTTAGE", "BARN", "HOUSE", "BUNGALOW")
     annexe_forms: tuple[str, ...] = ("ANNEXE", "ANNEX")
     # Descriptors that identify a separate property at an address. MAISONETTE is
@@ -153,6 +158,17 @@ class _AddressVocabulary:
             for form in forms
         )
         return f"CASE {word} {cases} WHEN 'COTTAGE' THEN 'COTTAGE' END"
+
+    def semantic_types_sql(self, tokens: str) -> str:
+        cases = " ".join(
+            f"WHEN word IN ({self._sql_values(words)}) THEN '{category}'"
+            for category, words in self.semantic_type_words
+        )
+        return f"""
+            list_distinct(list_transform({tokens}, lambda word, i:
+                CASE WHEN {tokens}[i + 1] IN ({self.sql_values("road_suffixes")})
+                    THEN NULL {cases} END))
+        """
 
     def opposite_direction_sql(self, word: str) -> str:
         opposites: dict[str, list[str]] = {}
