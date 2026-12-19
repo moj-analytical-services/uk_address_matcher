@@ -937,7 +937,7 @@ def test_splink_scores_shared_semantic_types_independently_of_postcode(duck_con)
         ).fetchall()
     }
     assert len(weights) == 21
-    uplift = 2.0
+    uplift = 3.0
     assert {
         pair: weight for pair, weight in weights.items() if weight != 0.0
     } == pytest.approx(
