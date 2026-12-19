@@ -24,18 +24,16 @@ from uk_address_matcher.cleaning.rehydration.token_views import (
     _ensure_clean_full_address_views,
     _ensure_sub_premise_views,
 )
+from uk_address_matcher.cleaning.steps.hybrid_blocking import (
+    _HYBRID_DIRNAME,
+    _profile_hybrid_config,
+    _write_hybrid_sidecar,
+)
 from uk_address_matcher.cleaning.steps.inverted_index import (
     BASE_INDEX_PORTFOLIO,
     TRIGRAM_SINGLETON_DISTRICT_INDEX,
     _messy_lookup_strategies,
     _physical_indexes,
-)
-from uk_address_matcher.cleaning.steps.minhash import (
-    _WORD_MINHASH_CONFIG,
-    _hash_fingerprint,
-    _minhash_config,
-    _WordMinHash,
-    _WordMinHashConfig,
 )
 from uk_address_matcher.helpers.canonical_inputs import (
     normalise_and_validate_raw_canonical,
@@ -78,16 +76,18 @@ REQUIRED_FILES = [
     PREPARED_TERM_FREQUENCIES_FILENAME,
     PREPARED_INVERTED_INDEX_FILENAME,
 ]
-_MINHASH_FILES = (PREPARED_MINHASH_INDEX_FILENAME, PREPARED_MINHASH_WORDS_FILENAME)
+# Word MinHash files written by earlier releases; overwrites still remove them.
+_LEGACY_MINHASH_FILES = (PREPARED_MINHASH_INDEX_FILENAME, PREPARED_MINHASH_WORDS_FILENAME)
 
 # All files managed by the preparation step (parquets + manifest + temps)
 _MANAGED_FILES = [
     PREPARED_ADDRESSES_FILENAME,
     PREPARED_ADDRESSES_CHUNK_DIRNAME,
     *REQUIRED_FILES,
-    *_MINHASH_FILES,
+    *_LEGACY_MINHASH_FILES,
     ROADLIKE_PLACES_FILENAME,
     DISTRICT_ENDINGS_FILENAME,
+    _HYBRID_DIRNAME,
     MANIFEST_FILENAME,
     f"{MANIFEST_FILENAME}.tmp",
 ]
@@ -125,10 +125,6 @@ _INVERTED_INDEX_PARQUET_SETTINGS = _ParquetArtefactSettings(
         "key",
     ),
 )
-_MINHASH_INDEX_PARQUET_SETTINGS = _ParquetArtefactSettings(
-    compression_level=9, order_by=("key", "band_mask")
-)
-
 # Columns that are not needed after preparation and therefore not persisted.
 # For canonical data ``exploding_unique_ids`` is always ``[unique_id]``.
 RECOMPUTABLE_DROP_COLUMNS = (
@@ -278,7 +274,6 @@ def _remote_output_exists(
         join_remote_path(folder_uri, PREPARED_ADDRESSES_FILENAME),
         join_remote_path(folder_uri, f"{PREPARED_ADDRESSES_CHUNK_DIRNAME}/*.parquet"),
         join_remote_path(folder_uri, DISTRICT_ENDINGS_FILENAME),
-        *(join_remote_path(folder_uri, name) for name in _MINHASH_FILES),
     ]
 
     for candidate_path in candidate_paths:
@@ -636,7 +631,7 @@ def _build_manifest(
     files_meta: dict[str, dict[str, object]],
     row_counts: dict[str, int],
     preparation_options: dict[str, object],
-    minhash: dict[str, object],
+    hybrid: dict[str, object] | None = None,
 ) -> dict[str, object]:
     """Build the manifest payload shared by local and remote writers."""
     from uk_address_matcher import __version__
@@ -682,7 +677,7 @@ def _build_manifest(
                 for strategy in _messy_lookup_strategies(profile)
             ],
         },
-        "minhash": minhash,
+        "hybrid": hybrid,
         "files": files_meta,
     }
 
@@ -714,9 +709,7 @@ def prepare_canonical_folder(
     - `roadlike_places.parquet` — catalogue of road phrases (medium and high)
     - `ukam_district_endings.parquet` — common ending tokens by postcode district
       (medium and high)
-    - `ukam_minhash_index.parquet` and `ukam_minhash_words.parquet` — compact
-      weighted MinHash and rare-word postings with their shared dictionary
-      (medium and high)
+    - `ukam_hybrid/` — gram dictionary and prefix and MinHash postings (medium and high)
     - `ukam_manifest.json` — provenance metadata (version, row counts, hashes)
 
     The prepared-data loader reconstructs adjacent tokens and local-key text
@@ -731,7 +724,9 @@ def prepare_canonical_folder(
             chunks used for cleaning, term frequency derivation, postcode-local
             keys, and road parsing. When ``None`` (the default), uses the chunk
             count from ``memory_profile`` (10 for ``"16gb"``/``"32gb"``/``"64gb"``,
-            1 for ``"uncapped"``). Set to 1 for no chunking.
+            1 for ``"uncapped"``). Postcode batches retain whole districts and road
+            fallback groups, so small inputs can use fewer batches. Set to 1
+            for no chunking.
         memory_profile: Resource profile controlling cleaning chunk count,
             feature-attachment batch size, and sorted canonical Parquet export
             thread cap. ``"auto"`` (the default) selects a profile from DuckDB's
@@ -740,16 +735,22 @@ def prepare_canonical_folder(
             ``"16gb"`` if unlimited/unrecognised). Pass ``"16gb"``, ``"32gb"``,
             ``"64gb"``, or ``"uncapped"`` to choose a profile explicitly.
         preparation_mode: Feature and retrieval profile used to build the folder.
-            Defaults to ``"medium"``.
+            Defaults to ``"medium"``, which builds a prefix index capped at
+            24 postings and 3 bands of weighted character MinHash postings.
+            ``"high"`` writes 4 bands and caps both prefix and MinHash postings
+            at 96. High-prepared folders also serve Medium, which uses 3 bands
+            and caps prefix and MinHash postings at 24 and 48 respectively.
+            Keys whose postings exceed the cap are discarded, not truncated.
         output_chunk_count: Number of output chunks to write for canonical
             addresses. Set to 1 to write `ukam_canonical_addresses.parquet`.
             Set above 1 to write contiguous globally ordered chunks under
             `ukam_canonical_addresses_chunks/`.
         derive_distinguishing_wrt_adjacent_records: Whether to derive canonical
             leading tokens that distinguish suffix-similar nearby records.
-        overwrite: Whether to overwrite existing files in the folder. When
-            `True`, all known artefacts are removed before writing to ensure
-            the folder ends up in a consistent state.
+        overwrite: Whether to overwrite existing files in the folder. Local
+            writes remove known artefacts first. Remote writes replace the
+            objects being published and do not delete other objects. Do not
+            match against a folder while it is being overwritten.
         add_debug_features: Retain additional canonical fields used for
             enriched result inspection and debugging, including the original
             uncleaned canonical address. Enabling this produces a larger
@@ -812,7 +813,6 @@ def _prepare_canonical_folder(
         _attach_canonical_features,
         _derive_postcode_features,
         _derive_term_frequencies_from_precleaned,
-        _derive_word_minhash,
         clean_data_pre_term_frequencies,
         derive_inverted_index,
         prepare_data_for_matching,
@@ -863,7 +863,12 @@ def _prepare_canonical_folder(
         if output_folder_path.exists() and not overwrite:
             existing = [
                 f
-                for f in (*REQUIRED_FILES, DISTRICT_ENDINGS_FILENAME, *_MINHASH_FILES)
+                for f in (
+                    *REQUIRED_FILES,
+                    DISTRICT_ENDINGS_FILENAME,
+                    *_LEGACY_MINHASH_FILES,
+                    _HYBRID_DIRNAME,
+                )
                 if (output_folder_path / f).exists()
             ]
             if _resolve_canonical_parquet_paths(output_folder_path):
@@ -936,38 +941,6 @@ def _prepare_canonical_folder(
         _storage=_storage,
     )
     base_inverted_index_rows = inverted_index.count("*").fetchall()[0][0]
-    minhash_files: list[tuple[str, str | Path, list[str], int]] = []
-    minhash = {}
-    if profile.minhash_bands:
-        logger.info("Building canonical R07+R15 MinHash sidecar")
-        with _derive_word_minhash(
-            df_clean,
-            con,
-            num_of_chunks=num_of_chunks,
-            native_storage=_storage is None,
-            config=_minhash_config(profile),
-        ) as (words, postings, minhash):
-            minhash = minhash | {
-                "dictionary_file": PREPARED_MINHASH_WORDS_FILENAME,
-                "index_file": PREPARED_MINHASH_INDEX_FILENAME,
-            }
-            for name, relation, settings in (
-                (
-                    PREPARED_MINHASH_WORDS_FILENAME,
-                    words,
-                    _ParquetArtefactSettings(compression_level=9, order_by=("word_id",)),
-                ),
-                (
-                    PREPARED_MINHASH_INDEX_FILENAME,
-                    postings,
-                    _MINHASH_INDEX_PARQUET_SETTINGS,
-                ),
-            ):
-                path = artefact_path(name)
-                _write_parquet_artefact(con, relation, path, settings=settings)
-                minhash_files.append(
-                    (name, path, relation.columns, relation.count("*").fetchall()[0][0])
-                )
     roadlike_places = district_endings = None
     if profile.postcode_features:
         (
@@ -1140,16 +1113,20 @@ def _prepare_canonical_folder(
         manifest_row_counts[TRIGRAM_SINGLETON_DISTRICT_INDEX.name] = (
             idx_count - base_inverted_index_rows
         )
-    for (name, path, columns, count), metric in zip(
-        minhash_files, ("minhash_words", "minhash_index")
-    ):
-        artefact_paths.append(path)
-        artefact_columns[name] = columns
-        manifest_row_counts[metric] = count
     if roadlike_places is not None:
         roadlike_count = roadlike_places.count("*").fetchall()[0][0]
         manifest_row_counts["roadlike_places"] = roadlike_count
         artefact_paths.append(roadlike_places_path)
+    hybrid = None
+    if profile.hybrid_retrieval:
+        logger.info("Building canonical character retrieval indexes (%s)", profile.mode)
+        hybrid, hybrid_paths = _write_hybrid_sidecar(
+            con,
+            [str(path) for path in canonical_paths],
+            output_folder,
+            config=_profile_hybrid_config(profile),
+        )
+        artefact_paths.extend(hybrid_paths)
 
     if output_is_remote:
         _write_manifest_remote(
@@ -1159,7 +1136,7 @@ def _prepare_canonical_folder(
             artefact_columns=artefact_columns,
             row_counts=manifest_row_counts,
             preparation_options=preparation_options,
-            minhash=minhash,
+            hybrid=hybrid,
         )
     else:
         _write_manifest_local(
@@ -1169,7 +1146,7 @@ def _prepare_canonical_folder(
             artefact_columns=artefact_columns,
             row_counts=manifest_row_counts,
             preparation_options=preparation_options,
-            minhash=minhash,
+            hybrid=hybrid,
         )
 
     logger.info("Prepared canonical artefacts written to '%s'", output_folder)
@@ -1183,7 +1160,7 @@ def _write_manifest_local(
     artefact_columns: dict[str, list[str]],
     row_counts: dict[str, int],
     preparation_options: dict[str, object],
-    minhash: dict[str, object],
+    hybrid: dict[str, object] | None = None,
 ) -> None:
     """Write a JSON manifest recording provenance information.
 
@@ -1207,7 +1184,7 @@ def _write_manifest_local(
         files_meta=files_meta,
         row_counts=row_counts,
         preparation_options=preparation_options,
-        minhash=minhash,
+        hybrid=hybrid,
     )
 
     # Atomic write: write to a temp file then replace
@@ -1226,7 +1203,7 @@ def _write_manifest_remote(
     artefact_columns: dict[str, list[str]],
     row_counts: dict[str, int],
     preparation_options: dict[str, object],
-    minhash: dict[str, object],
+    hybrid: dict[str, object] | None = None,
 ) -> None:
     """Write a JSON manifest to a remote folder via DuckDB COPY."""
     import duckdb as _duckdb
@@ -1245,7 +1222,7 @@ def _write_manifest_remote(
         files_meta=files_meta,
         row_counts=row_counts,
         preparation_options=preparation_options,
-        minhash=minhash,
+        hybrid=hybrid,
     )
 
     manifest_table = f"__ukam_manifest_{uuid4().hex}"
@@ -1257,7 +1234,8 @@ def _write_manifest_remote(
             "SELECT ? AS ukam_version, ? AS created_at, "
             "? AS created_with_duckdb_version, "
             "?::JSON AS row_counts, ?::JSON AS preparation_options, "
-            "?::JSON AS inverted_index_portfolio, ?::JSON AS files, ?::JSON AS minhash"
+            "?::JSON AS inverted_index_portfolio, ?::JSON AS files, "
+            "?::JSON AS hybrid"
         ),
         [
             manifest["ukam_version"],
@@ -1267,7 +1245,7 @@ def _write_manifest_remote(
             json.dumps(manifest["preparation_options"]),
             json.dumps(manifest["inverted_index_portfolio"]),
             json.dumps(manifest["files"]),
-            json.dumps(manifest["minhash"]),
+            json.dumps(manifest["hybrid"]),
         ],
     ).fetchall()
     try:
@@ -1281,7 +1259,7 @@ def _write_manifest_remote(
     logger.debug("Manifest written to '%s'", manifest_uri)
 
 
-def _check_manifest(folder: Path) -> None:
+def _check_manifest(folder: Path, manifest: dict[str, object] | None = None) -> None:
     """Check manifest for version mismatches and file integrity.
 
     Warns if:
@@ -1302,15 +1280,16 @@ def _check_manifest(folder: Path) -> None:
 
     from uk_address_matcher import __version__
 
-    try:
-        manifest = json.loads(manifest_path.read_text())
-    except (json.JSONDecodeError, OSError):
-        warnings.warn(
-            f"Could not read manifest in '{folder}'. "
-            f"Consider re-running prepare_canonical_folder().",
-            stacklevel=3,
-        )
-        return
+    if manifest is None:
+        try:
+            manifest = _parse_manifest(manifest_path.read_text(encoding="utf-8"))
+        except (ValueError, OSError):
+            warnings.warn(
+                f"Could not read manifest in '{folder}'. "
+                f"Consider re-running prepare_canonical_folder().",
+                stacklevel=3,
+            )
+            return
 
     prepared_version = manifest.get("ukam_version")
     if prepared_version and prepared_version != __version__:
@@ -1324,6 +1303,9 @@ def _check_manifest(folder: Path) -> None:
 
     # Check file sizes match recorded values
     files_meta = manifest.get("files", {})
+    if not isinstance(files_meta, dict):
+        warnings.warn(f"Invalid manifest file metadata in '{folder}'.", stacklevel=3)
+        return
     for name, meta in files_meta.items():
         p = folder / name
         if p.exists() and "size_bytes" in meta:
@@ -1397,6 +1379,7 @@ def load_prepared_canonical_data(
     canonical_address_filter: str | None = None,
     *,
     _include_postcode_features: bool = True,
+    _manifest: dict[str, object] | None = None,
 ) -> _PreparedCanonical:
     """Load prepared canonical artefacts from a folder.
 
@@ -1419,7 +1402,7 @@ def load_prepared_canonical_data(
         )
 
     layout = _validate_prepared_folder(folder, con=con)
-    _check_manifest(layout.folder)
+    _check_manifest(layout.folder, _manifest)
 
     addresses = con.read_parquet([str(path) for path in layout.canonical_paths])
     term_frequencies = con.read_parquet(
@@ -1458,20 +1441,22 @@ def load_prepared_canonical_data(
     )
 
 
-def _read_preparation_options(
+def _parse_manifest(text: str) -> dict[str, object]:
+    manifest = json.loads(text)
+    if not isinstance(manifest, dict):
+        raise ValueError("Invalid prepared manifest; rebuild the prepared folder.")
+    return manifest
+
+
+def _read_manifest(
     folder: str | Path, con: duckdb.DuckDBPyConnection
 ) -> dict[str, object]:
     if is_remote_folder_reference(folder):
         path = join_remote_path(str(folder), MANIFEST_FILENAME)
         try:
-            manifest = con.read_json(path)
-            if "preparation_options" not in manifest.columns:
-                return {}
-            options = json.loads(
-                manifest.select(
-                    "coalesce(to_json(preparation_options), '{}')"
-                ).fetchall()[0][0]
-            )
+            rows = con.sql(
+                f"SELECT content FROM read_text('{_escape_sql_string(path)}')"
+            ).fetchall()
         except (FileNotFoundError, IOException) as exc:
             _rollback_if_needed(con)
             if not isinstance(exc, FileNotFoundError) and not any(
@@ -1480,71 +1465,16 @@ def _read_preparation_options(
             ):
                 raise
             return {}
-    else:
-        path = Path(folder) / MANIFEST_FILENAME
-        if not path.exists():
-            return {}
-        options = json.loads(path.read_text()).get("preparation_options", {})
+        return _parse_manifest(rows[0][0]) if rows else {}
+    try:
+        text = (Path(folder) / MANIFEST_FILENAME).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    return _parse_manifest(text)
+
+
+def _read_preparation_options(manifest: dict[str, object]) -> dict[str, object]:
+    options = manifest.get("preparation_options", {})
     if not isinstance(options, dict):
         raise ValueError("Invalid canonical preparation options; rebuild the folder.")
     return options
-
-
-def _load_word_minhash_sidecar(
-    folder: str | Path,
-    con: duckdb.DuckDBPyConnection,
-    *,
-    config: _WordMinHashConfig = _WORD_MINHASH_CONFIG,
-) -> _WordMinHash:
-    """Load and validate the optional v2 MinHash sidecar for a prepared folder."""
-    if is_remote_folder_reference(folder):
-        manifest_path = join_remote_path(str(folder), MANIFEST_FILENAME)
-        # The remote manifest writer emits a single JSON record.
-        manifest = json.loads(
-            con.read_json(manifest_path).select("to_json(minhash)").fetchall()[0][0]
-        )
-        word_path = join_remote_path(str(folder), PREPARED_MINHASH_WORDS_FILENAME)
-        index_path = join_remote_path(str(folder), PREPARED_MINHASH_INDEX_FILENAME)
-    else:
-        folder = Path(folder)
-        manifest = json.loads((folder / MANIFEST_FILENAME).read_text()).get("minhash", {})
-        word_path = str(folder / PREPARED_MINHASH_WORDS_FILENAME)
-        index_path = str(folder / PREPARED_MINHASH_INDEX_FILENAME)
-
-    if not isinstance(manifest, dict):
-        raise ValueError("Invalid MinHash manifest; rebuild the prepared folder.")
-    expected = config.manifest
-    compatibility_fields = (
-        "format_version",
-        "representation",
-        "hash",
-        "seed",
-        "weighted_bands",
-        "rows_per_band",
-        "weighting",
-        "weight_document_frequency",
-        "rare_band",
-        "rare_document_frequency",
-        "rare_min_document_frequency",
-        "maximum_posting_size",
-    )
-    bits = manifest.get("word_id_bits")
-    if (
-        any(manifest.get(key) != expected[key] for key in compatibility_fields)
-        or manifest.get("hash_fingerprint") != _hash_fingerprint(con, config)
-        or not isinstance(bits, int)
-        or not 1 <= bits <= 32
-    ):
-        raise ValueError(
-            "Incompatible MinHash sidecar; re-run prepare_canonical_folder() "
-            "with the current UKAM and DuckDB versions."
-        )
-    words = con.read_parquet(word_path)
-    postings = con.read_parquet(index_path)
-    if not {"word", "word_id", "df", "uprn_df"}.issubset(words.columns) or not {
-        "key",
-        "band_mask",
-        "unique_ids",
-    }.issubset(postings.columns):
-        raise ValueError("Invalid MinHash sidecar schema; rebuild the prepared folder.")
-    return _WordMinHash(words, postings, bits, config)

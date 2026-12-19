@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Collection, Iterator
-from contextlib import AbstractContextManager, closing
+from contextlib import closing
 from pathlib import Path
 from shutil import rmtree
 from tempfile import TemporaryDirectory
@@ -41,11 +41,6 @@ from uk_address_matcher.cleaning.steps.inverted_index import (
     _derive_keys_for_strategy,
     _lookup_keys_in_inverted_index,
     _messy_lookup_strategies,
-)
-from uk_address_matcher.cleaning.steps.minhash import (
-    _WORD_MINHASH_CONFIG,
-    _build_word_minhash,
-    _WordMinHashConfig,
 )
 from uk_address_matcher.cleaning.steps.roadlike_places import (
     _prepare_roadlike_place_input,
@@ -1155,25 +1150,6 @@ def _derive_term_frequencies_from_precleaned(
     con.sql(f"DROP TABLE IF EXISTS {result_table}")
     con.sql(tf_sql).create(result_table)
     return con.table(result_table)
-
-
-def _derive_word_minhash(
-    cleaned_addresses: DuckDBPyRelation,
-    con: DuckDBPyConnection,
-    *,
-    num_of_chunks: int,
-    native_storage: bool = False,
-    config: _WordMinHashConfig = _WORD_MINHASH_CONFIG,
-) -> AbstractContextManager[tuple[DuckDBPyRelation, DuckDBPyRelation, dict[str, object]]]:
-    aliases = cleaned_addresses.count("*").fetchall()[0][0]
-    return _build_word_minhash(
-        cleaned_addresses,
-        con,
-        aliases=aliases,
-        chunk_size=_calculate_chunk_size(aliases, num_of_chunks),
-        native_storage=native_storage,
-        config=config,
-    )
 
 
 def _index_keys_have_collation(con: DuckDBPyConnection, keys: DuckDBPyRelation) -> bool:
