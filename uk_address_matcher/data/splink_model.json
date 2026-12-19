@@ -1441,6 +1441,33 @@
       "comparison_description": "Literal and exact spacing-equivalent postcode-distinguishing property names"
     },
     {
+      "output_column_name": "address_semantic_types",
+      "comparison_description": "Weak evidence from shared address types",
+      "comparison_levels": [
+        {
+          "sql_condition": "coalesce(len(address_semantic_types_l), 0) = 0 OR coalesce(len(address_semantic_types_r), 0) = 0",
+          "label_for_charts": "No shared basis for type comparison",
+          "is_null_level": true
+        },
+        {
+          "sql_condition": "list_has_any(address_semantic_types_l, address_semantic_types_r)",
+          "label_for_charts": "Compatible address types",
+          "m_probability": 0.6,
+          "u_probability": 0.075,
+          "fix_m_probability": true,
+          "fix_u_probability": true
+        },
+        {
+          "sql_condition": "ELSE",
+          "label_for_charts": "No supporting address type agreement",
+          "m_probability": 1.0,
+          "u_probability": 1.0,
+          "fix_m_probability": true,
+          "fix_u_probability": true
+        }
+      ]
+    },
+    {
       "output_column_name": "name_agreement",
       "comparison_description": "Supervised name agreement with merged branches",
       "comparison_levels": [

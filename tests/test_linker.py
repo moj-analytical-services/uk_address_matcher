@@ -894,6 +894,63 @@ def test_distinguishing_token_comparison_contributes_expected_match_weights(duck
     )
 
 
+def test_splink_scores_shared_semantic_types_independently_of_postcode(duck_con):
+    addresses = duck_con.sql("""
+        SELECT * FROM (VALUES
+            ('c1', 'ACORN SCHOOL',   'ZZ1 1AA'),
+            ('c2', 'ACORN HOSPITAL', 'ZZ1 1AA'),
+            ('c3', 'ACORN CHURCH',   'ZZ1 1AA'),
+            ('m1', 'ACORN NURSERY',  'ZZ1 1AA'),
+            ('m2', 'ALDER HOSPITAL', 'ZZ1 1AA'),
+            ('m3', 'ALDER CHAPEL',   'ZZ1 1AA'),
+            ('m4', '18 CHURCH ROAD', 'ZZ1 1AA'),
+            ('m5', 'ACORN SCHOOL',   'ZZ1 1AB'),
+            ('m6', 'SCHOOLHOUSE',    'ZZ1 1AA'),
+            ('m7', 'ALDER HOSPITAL', NULL)
+        ) AS t(unique_id, address_concat, postcode)
+    """)
+    messy, canonical = (
+        prepare_data_for_matching(
+            addresses.filter(f"starts_with(unique_id, '{prefix}')"),
+            con=duck_con,
+            num_of_chunks=1,
+            dataset_role=role,
+            show_progress=False,
+        )
+        for prefix, role in (("m", "messy"), ("c", "canonical"))
+    )
+    linker = _get_linker(
+        messy,
+        canonical,
+        con=duck_con,
+        include_full_postcode_block=True,
+        include_outside_postcode_block=False,
+        additional_blocking_rules=["1 = 1"],
+        project_input_columns=True,
+        retain_intermediate_calculation_columns=True,
+    )
+    scored = linker.inference.predict().as_duckdbpyrelation()
+    weights = {
+        tuple(sorted((left, right))): weight
+        for left, right, weight in scored.select(
+            "unique_id_l, unique_id_r, mw_address_semantic_types"
+        ).fetchall()
+    }
+    assert len(weights) == 21
+    uplift = 3.0
+    assert {
+        pair: weight for pair, weight in weights.items() if weight != 0.0
+    } == pytest.approx(
+        {
+            ("c1", "m1"): uplift,
+            ("c1", "m5"): uplift,
+            ("c2", "m2"): uplift,
+            ("c2", "m7"): uplift,
+            ("c3", "m3"): uplift,
+        }
+    )
+
+
 def test_address_matcher_derives_distinguishing_tokens_only_for_canonical(duck_con):
     canonical = duck_con.sql(
         """
