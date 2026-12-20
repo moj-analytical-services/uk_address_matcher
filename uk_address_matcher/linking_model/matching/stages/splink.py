@@ -168,6 +168,9 @@ class SplinkStage(MatchingStage):
         default=None, init=False, repr=False, compare=False
     )
     _local_keys_enabled: bool = field(default=True, init=False, repr=False, compare=False)
+    _unseen_vocabulary: duckdb.DuckDBPyRelation | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     # Populated after find_matches runs — used by MatchResult for inspection
     linker: Linker | None = field(default=None, init=False, repr=False)
@@ -249,6 +252,7 @@ class SplinkStage(MatchingStage):
                 retain_matching_columns=False,
                 canonical_cache_path=self._canonical_cache_path,
                 project_input_columns=True,
+                unseen_vocabulary=self._unseen_vocabulary,
             )
 
             self.linker = linker

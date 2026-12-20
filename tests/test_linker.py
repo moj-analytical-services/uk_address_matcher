@@ -19,6 +19,8 @@ from uk_address_matcher.linking_model.splink_model import (
     _get_model_settings_dict,
     _get_production_model_settings,
     _sanitise_null_comparison_levels,
+    _unseen_comparison,
+    _with_unseen_words,
 )
 from uk_address_matcher.sql_pipeline.match_reasons import MatchReason
 
@@ -589,6 +591,21 @@ def test_postcode_exact_safe_gap_level_matches_expected_rows(
     )
 
     assert actual is expected
+
+
+def test_unseen_initials_use_only_unknown_keys(duck_con):
+    _unseen_comparison(duck_con)
+    source = duck_con.sql("""
+        SELECT 1 AS ukam_address_id, 'C C N DOWNIING ROAD' AS original_address_concat,
+               string_split(original_address_concat, ' ') AS clean_full_address_tokens
+    """)
+    evidence = _with_unseen_words(
+        duck_con, source, duck_con.sql("SELECT 'ROAD' AS token")
+    )
+    assert evidence.project("""
+        list_sort(_unseen.keys), ukam_unseen_level(_unseen, clean_full_address_tokens,
+            ['CAMDEN','COMMUNITY','NURSERY'])
+    """).fetchall() == [(["CCN", "DOWNIING"], 3)]
 
 
 def test_sanitise_null_comparison_level_removes_probabilities():
