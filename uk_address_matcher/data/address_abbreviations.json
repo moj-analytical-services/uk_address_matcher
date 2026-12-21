@@ -208,6 +208,8 @@
 
   { "token": "PLZA", "replacement": "PLAZA" },
 
+  { "token": "PRESCHOOL", "replacement": "PRE SCHOOL" },
+
   { "token": "PROM", "replacement": "PROMENADE" },
 
   { "token": "PT", "replacement": "PART" },
