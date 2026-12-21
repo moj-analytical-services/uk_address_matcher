@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import logging
-import os
 import re
 import time
 from collections.abc import Callable
@@ -432,9 +431,8 @@ class AddressMatcher:
                 sidecar = _WordMinHash(words, postings, bits, config)
             else:
                 raise ValueError("MinHash blocking requires a prepared canonical folder.")
-        unseen_enabled = os.getenv("UKAM_EXPERIMENT_UNSEEN_TOKENS") == "1"
         for stage in splink_stages:
-            stage._unseen_vocabulary = self._tf_table if unseen_enabled else None
+            stage._unseen_vocabulary = self._tf_table
             stage._local_keys_enabled = profile.postcode_features
             stage._word_minhash = (
                 sidecar if stage._include_outside_postcode_block else None

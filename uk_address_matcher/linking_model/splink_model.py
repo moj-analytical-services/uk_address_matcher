@@ -430,63 +430,17 @@ def _align_postcode_name_columns(
     )
 
 
-def _unseen_comparison(con: DuckDBPyConnection) -> dict:
-    con.execute(r"""
-        CREATE OR REPLACE TEMP MACRO ukam_initial_runs(ts) AS
-            regexp_extract_all(array_to_string(list_transform(ts, lambda t:
-                CASE WHEN regexp_full_match(t, '[A-Z]') THEN t ELSE '#' END
-            ), ''), '[A-Z]+');
-        CREATE OR REPLACE TEMP MACRO ukam_unseen_level(e, src, dst) AS
-            CASE WHEN list_bool_or(list_transform(e.keys, lambda k:
-                length(k) BETWEEN 3 AND 6 AND (
-                    list_contains(ukam_initial_runs(dst), k)
-                    OR contains(array_to_string(list_transform(dst, lambda t:
-                        CASE WHEN regexp_full_match(t, '[A-Z]{2,}') THEN left(t, 1)
-                             ELSE '#' END), ''), k)
-                ))) THEN 3
-            ELSE list_transform([list_distinct(flatten(list_transform(
-                list_filter(e.keys, lambda w: length(w) >= 5 AND list_contains(src, w)),
-                lambda w: list_transform(list_filter(dst, lambda t:
-                    regexp_full_match(t, '[A-Z]+') AND damerau_levenshtein(w, t) = 1
-                ), lambda t: struct_pack(word := w, alt := t))
-            )))], lambda pairs: CASE WHEN len(pairs) = 1
-                AND regexp_matches(upper(e.raw), '\b' || pairs[1].word || '\b')
-                AND NOT list_contains(src, pairs[1].alt)
-                THEN greatest(0, 2 - abs(list_position(src, pairs[1].word)
-                                     - list_position(dst, pairs[1].alt)))
-                ELSE 0 END)[1] END;
-    """)
-    tokens = "clean_full_address_tokens"
-    predicate = f"ukam_unseen_level(_unseen_r, {tokens}_r, {tokens}_l)"
-    levels = [{"sql_condition": "_unseen_r IS NULL", "is_null_level": True}]
-    levels.extend(
-        dict(sql_condition=f"{predicate} = {i}", m_probability=m, u_probability=1e-5)
-        for i, m in ((3, 8e-5), (2, 2e-5), (1, 2**0.5 * 1e-5))
+def _ensure_unseen_evidence(relation: DuckDBPyRelation) -> DuckDBPyRelation:
+    if "_unseen" in relation.columns:
+        return relation
+    return relation.project("*, NULL::STRUCT(keys VARCHAR[], raw VARCHAR) AS _unseen")
+
+
+def _uses_unseen_evidence(settings: dict) -> bool:
+    return any(
+        comparison.get("output_column_name") == "unseen_token_evidence"
+        for comparison in settings["comparisons"]
     )
-    else_m = 0.9998858578643762
-    levels.append(dict(sql_condition="ELSE", m_probability=else_m, u_probability=0.99997))
-    return {"output_column_name": "unseen_token_evidence", "comparison_levels": levels}
-
-
-def _with_unseen_words(
-    con: DuckDBPyConnection, messy: DuckDBPyRelation, unseen_vocabulary: DuckDBPyRelation
-) -> DuckDBPyRelation:
-    raw_column = "original_address_concat"
-    raw = raw_column if raw_column in messy.columns else "NULL"
-    return con.sql(f"""
-        WITH missing AS (
-            SELECT ukam_address_id, struct_pack(
-                keys := list(DISTINCT token), raw := any_value(raw)
-            ) AS _unseen
-            FROM (SELECT ukam_address_id, {raw}::VARCHAR AS raw,
-                unnest(list_concat(clean_full_address_tokens,
-                list_filter(ukam_initial_runs(clean_full_address_tokens),
-                            lambda k: length(k) BETWEEN 3 AND 6))) AS token FROM messy)
-            ANTI JOIN unseen_vocabulary USING (token)
-            WHERE regexp_full_match(token, '[A-Z]{{3,}}')
-            GROUP BY ukam_address_id)
-        SELECT messy.*, _unseen FROM messy LEFT JOIN missing USING (ukam_address_id)
-    """)
 
 
 def _get_linker(
@@ -506,7 +460,6 @@ def _get_linker(
     additional_blocking_rules: list[str] | None = None,
     canonical_cache_path: str | None = None,
     project_input_columns: bool = False,
-    unseen_vocabulary: DuckDBPyRelation | None = None,
 ) -> Linker:
     """Build a configured Splink linker for the given relations.
 
@@ -625,14 +578,8 @@ def _get_linker(
         retain_signature_map_columns = retain_intermediate_calculation_columns
 
     using_bundled_settings = settings is None
-    use_unseen = using_bundled_settings and unseen_vocabulary is not None
     if using_bundled_settings:
         settings_as_dict = _get_model_settings_dict()
-        if unseen_vocabulary is not None:
-            settings_as_dict["comparisons"].append(_unseen_comparison(con))
-            df_addresses_to_match = _with_unseen_words(
-                con, df_addresses_to_match, unseen_vocabulary
-            )
     else:
         settings_as_dict = settings.create_settings_dict("duckdb")
         requires_premise_role_fields = any(
@@ -837,6 +784,12 @@ def _get_linker(
 
     settings_as_dict["blocking_rules_to_generate_predictions"] = brs
 
+    if _uses_unseen_evidence(settings_as_dict):
+        df_addresses_to_match = _ensure_unseen_evidence(df_addresses_to_match)
+        df_addresses_to_search_within = _ensure_unseen_evidence(
+            df_addresses_to_search_within
+        )
+
     settings = SettingsCreator.from_path_or_dict(settings_as_dict)
 
     shared_columns = ", ".join(
@@ -845,8 +798,7 @@ def _get_linker(
         if column != "original_address_concat"
         and column in df_addresses_to_search_within.columns
     )
-    input_extra = ", _unseen" if use_unseen else ""
-    df_addresses_to_match_fix = df_addresses_to_match.select(shared_columns + input_extra)
+    df_addresses_to_match_fix = df_addresses_to_match.select(shared_columns)
 
     df_addresses_to_search_within_fix = df_addresses_to_search_within.select(
         shared_columns
@@ -872,9 +824,7 @@ def _get_linker(
             if column in required_columns
         ]
         projection = ", ".join(_quote_identifier(column) for column in columns)
-        df_addresses_to_match_fix = df_addresses_to_match_fix.project(
-            projection + input_extra
-        )
+        df_addresses_to_match_fix = df_addresses_to_match_fix.project(projection)
         df_addresses_to_search_within_fix = df_addresses_to_search_within_fix.project(
             projection
         )
@@ -916,11 +866,6 @@ def _get_linker(
                 f"* REPLACE ({', '.join(restored)})"
             )
         df_addresses_to_search_within_fix = cached_canonical
-
-    if use_unseen:
-        df_addresses_to_search_within_fix = df_addresses_to_search_within_fix.project(
-            "*, NULL::STRUCT(keys VARCHAR[], raw VARCHAR) AS _unseen"
-        )
 
     db_api = DuckDBAPI(connection=con)
     input_frames = []

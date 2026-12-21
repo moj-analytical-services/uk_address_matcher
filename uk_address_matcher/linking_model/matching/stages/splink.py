@@ -13,6 +13,7 @@ from uk_address_matcher.cleaning.steps.minhash import (
     _word_minhash_new_blocked_pairs,
     _WordMinHash,
 )
+from uk_address_matcher.cleaning.steps.unseen_tokens import _with_unseen_words
 from uk_address_matcher.linking_model import splink_model
 from uk_address_matcher.linking_model.matching.stages.base_stage import MatchingStage
 from uk_address_matcher.post_linkage import analyse_results
@@ -236,6 +237,19 @@ class SplinkStage(MatchingStage):
                 df_canonical = ensure_numeric_range_struct(df_canonical)
                 linker_columns.extend(_RANGE_INPUT_COLUMNS)
 
+            if self.custom_splink_settings is None or splink_model._uses_unseen_evidence(
+                self.custom_splink_settings.create_settings_dict("duckdb")
+            ):
+                if (
+                    self._unseen_vocabulary is not None
+                    and "_unseen" not in df_unmatched.columns
+                ):
+                    df_unmatched = _with_unseen_words(
+                        con, df_unmatched, self._unseen_vocabulary
+                    )
+                df_unmatched = splink_model._ensure_unseen_evidence(df_unmatched)
+                df_canonical = splink_model._ensure_unseen_evidence(df_canonical)
+
             linker = splink_model._get_linker(
                 df_addresses_to_match=df_unmatched,
                 df_addresses_to_search_within=df_canonical,
@@ -252,7 +266,6 @@ class SplinkStage(MatchingStage):
                 retain_matching_columns=False,
                 canonical_cache_path=self._canonical_cache_path,
                 project_input_columns=True,
-                unseen_vocabulary=self._unseen_vocabulary,
             )
 
             self.linker = linker
