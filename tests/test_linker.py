@@ -8,6 +8,7 @@ from splink.internals.testing import is_in_level
 from uk_address_matcher import AddressMatcher, SplinkStage
 from uk_address_matcher.cleaning.chunking_strategies import prepare_data_for_matching
 from uk_address_matcher.cleaning.steps.roadlike_places import add_road_blocking_features
+from uk_address_matcher.cleaning.steps.unseen_tokens import _with_unseen_words
 from uk_address_matcher.linking_model.splink_model import (
     _align_address_structure_feature_columns,
     _align_clean_address_token_columns,
@@ -591,6 +592,55 @@ def test_postcode_exact_safe_gap_level_matches_expected_rows(
     assert actual is expected
 
 
+def test_unseen_initials_use_only_unknown_keys(duck_con):
+    source = duck_con.sql("""
+        SELECT 1 AS ukam_address_id, 'C C N DOWNIING ROAD' AS original_address_concat,
+               string_split(original_address_concat, ' ') AS clean_full_address_tokens
+    """)
+    evidence = _with_unseen_words(
+        duck_con, source, duck_con.sql("SELECT 'ROAD' AS token")
+    )
+    comparison = next(
+        c
+        for c in _get_model_settings_dict()["comparisons"]
+        if c["output_column_name"] == "unseen_token_evidence"
+    )
+    pair = evidence.project(
+        "_unseen AS _unseen_r, clean_full_address_tokens AS clean_full_address_tokens_r,"
+        " ['CAMDEN','COMMUNITY','NURSERY','DOWNING'] AS clean_full_address_tokens_l"
+    )
+    conditions = ", ".join(
+        level["sql_condition"] for level in comparison["comparison_levels"][1:3]
+    )
+    assert pair.project(f"list_sort(_unseen_r.keys), {conditions}").fetchall() == [
+        (["CCN", "DOWNIING"], True, True)
+    ]
+
+
+def test_default_runner_scores_unseen_acronym_and_neutral_blank(duck_con):
+    canonical = duck_con.sql("""
+        SELECT 'c1' AS unique_id, '12 CEDAR CRESCENT NURSERY' AS address_concat,
+               'AB1 2CD' AS postcode
+    """)
+    messy = duck_con.sql("""
+        SELECT unique_id, address_concat, 'AB1 2CD' AS postcode
+        FROM (VALUES ('m1', '12 CCN'), ('m2', '12 CEDAR NURSERY'))
+        AS rows(unique_id, address_concat)
+    """)
+    with AddressMatcher(
+        canonical,
+        messy,
+        con=duck_con,
+        stages=[SplinkStage(retain_intermediate_calculation_columns=True)],
+        show_progress="off",
+    ).match() as result:
+        predictions = result._splink_predictions()
+        assert predictions.order("unique_id_r").select(
+            "unique_id_r, mw_unseen_token_evidence"
+        ).fetchall() == [("m1", 3.0), ("m2", 0.0)]
+        assert "_unseen" not in result.matches().columns
+
+
 def test_sanitise_null_comparison_level_removes_probabilities():
     settings = {
         "comparisons": [
@@ -675,7 +725,10 @@ def test_linker_keeps_inferred_road_scoring_with_additional_blocking_rules(duck_
 
 
 @pytest.mark.parametrize("run_mode", ["medium", "high"])
-def test_splink_stage_preserves_postcode_only_custom_blocking(duck_con, run_mode):
+@pytest.mark.parametrize("legacy_settings", [False, True])
+def test_splink_stage_preserves_postcode_only_custom_blocking(
+    duck_con, run_mode, legacy_settings
+):
     canonical = duck_con.sql("""
         SELECT * FROM (VALUES
             ('same-postcode', '12 HIGH STREET', 'AB1 2CD'),
@@ -684,7 +737,8 @@ def test_splink_stage_preserves_postcode_only_custom_blocking(duck_con, run_mode
     """)
     messy = duck_con.sql("""
         SELECT 'source' AS unique_id, '12 HIGH ST' AS address_concat,
-            'AB1 2CD' AS postcode
+            'AB1 2CD' AS postcode,
+            struct_pack(keys := ['HIGH'], raw := '12 HIGH ST') AS _unseen
     """)
     settings = _get_production_model_settings().create_settings_dict("duckdb")
     settings["blocking_rules_to_generate_predictions"] = [
@@ -694,9 +748,14 @@ def test_splink_stage_preserves_postcode_only_custom_blocking(duck_con, run_mode
         comparison
         for comparison in settings["comparisons"]
         if comparison["output_column_name"] != "name_agreement"
+        and not (
+            legacy_settings
+            and comparison["output_column_name"] == "unseen_token_evidence"
+        )
     ]
     stage = SplinkStage(
-        custom_splink_settings=SettingsCreator.from_path_or_dict(settings)
+        custom_splink_settings=SettingsCreator.from_path_or_dict(settings),
+        retain_intermediate_calculation_columns=True,
     )
 
     with AddressMatcher(
@@ -713,6 +772,9 @@ def test_splink_stage_preserves_postcode_only_custom_blocking(duck_con, run_mode
         assert result.matches().select("canonical_address_id").fetchall() == [
             ("same-postcode",)
         ]
+        assert (
+            "mw_unseen_token_evidence" in result._splink_predictions().columns
+        ) is not legacy_settings
 
 
 def test_packaged_model_includes_postcode_district_recovery_rules():
@@ -896,6 +958,63 @@ def test_distinguishing_token_comparison_contributes_expected_match_weights(duck
             frozenset(("c_all", "m_all")): ordered,
             frozenset(("c_some", "m_some")): fallback,
             frozenset(("c_some", "m_none")): fallback,
+        }
+    )
+
+
+def test_splink_scores_shared_semantic_types_independently_of_postcode(duck_con):
+    addresses = duck_con.sql("""
+        SELECT * FROM (VALUES
+            ('c1', 'ACORN SCHOOL',   'ZZ1 1AA'),
+            ('c2', 'ACORN HOSPITAL', 'ZZ1 1AA'),
+            ('c3', 'ACORN CHURCH',   'ZZ1 1AA'),
+            ('m1', 'ACORN NURSERY',  'ZZ1 1AA'),
+            ('m2', 'ALDER HOSPITAL', 'ZZ1 1AA'),
+            ('m3', 'ALDER CHAPEL',   'ZZ1 1AA'),
+            ('m4', '18 CHURCH ROAD', 'ZZ1 1AA'),
+            ('m5', 'ACORN SCHOOL',   'ZZ1 1AB'),
+            ('m6', 'SCHOOLHOUSE',    'ZZ1 1AA'),
+            ('m7', 'ALDER HOSPITAL', NULL)
+        ) AS t(unique_id, address_concat, postcode)
+    """)
+    messy, canonical = (
+        prepare_data_for_matching(
+            addresses.filter(f"starts_with(unique_id, '{prefix}')"),
+            con=duck_con,
+            num_of_chunks=1,
+            dataset_role=role,
+            show_progress=False,
+        )
+        for prefix, role in (("m", "messy"), ("c", "canonical"))
+    )
+    linker = _get_linker(
+        messy,
+        canonical,
+        con=duck_con,
+        include_full_postcode_block=True,
+        include_outside_postcode_block=False,
+        additional_blocking_rules=["1 = 1"],
+        project_input_columns=True,
+        retain_intermediate_calculation_columns=True,
+    )
+    scored = linker.inference.predict().as_duckdbpyrelation()
+    weights = {
+        tuple(sorted((left, right))): weight
+        for left, right, weight in scored.select(
+            "unique_id_l, unique_id_r, mw_address_semantic_types"
+        ).fetchall()
+    }
+    assert len(weights) == 21
+    uplift = 3.0
+    assert {
+        pair: weight for pair, weight in weights.items() if weight != 0.0
+    } == pytest.approx(
+        {
+            ("c1", "m1"): uplift,
+            ("c1", "m5"): uplift,
+            ("c2", "m2"): uplift,
+            ("c2", "m7"): uplift,
+            ("c3", "m3"): uplift,
         }
     )
 

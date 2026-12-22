@@ -38,7 +38,7 @@ Only flag what a deterministic check cannot catch.
 | ID | Severity | Flag when the diff |
 |---|---|---|
 | AIL001 | error | includes changes unrelated to the stated goal, or generated charts, benchmark results or experiment write-ups that were not explicitly requested |
-| AIL002 | error | adds matching or scoring logic outside the DuckDB SQL pipeline, or puts cleaning rules, model settings or reranking somewhere other than their owning module (see [where code belongs](../../copilot-instructions.md#where-code-belongs)) |
+| AIL002 | error | adds matching or scoring outside the DuckDB SQL pipeline, or puts SQL, vocabulary, model settings or reranking outside the owning location listed below |
 | AIL003 | error | changes a public API, default, CLI behaviour or output schema without explicit authorisation |
 | AIL004 | error | adds real personal or address data to fixtures, examples, docs or tests |
 | AIL005 | error | drops or renames pipeline columns that downstream stages use without updating them |
@@ -47,8 +47,35 @@ Only flag what a deterministic check cannot catch.
 | AIL008 | warning | adds helpers, abstractions, configuration, dependencies or speculative handling the change does not need |
 | AIL009 | warning | adds documentation that is verbose, out of scope or not in British English |
 | AIL010 | error | duplicates existing behaviour, including equivalent SQL expressions, macros, helpers or stages; cite the existing implementation to reuse |
-| AIL011 | warning | adds a standalone constant without a clear domain or interface reason, or scatters related settings that belong in a dataclass |
+| AIL011 | warning | adds standalone constants or inline vocabularies without a clear domain or interface need; flag related values that should reuse an existing vocabulary, dataclass or settings structure |
 | AIL012 | error | includes documentation the author has not requested or explicitly approved for this push |
+| AIL013 | error | introduces an opt-in switch or changes feature activation without confirming the author's intended activation |
+| AIL014 | error | adds a Splink feature without preserving compatibility with older model settings and prepared inputs, unless the author explicitly approves a break |
+
+For AIL014, check both directions: the new model must score older prepared
+inputs that lack the feature, and older model settings must still score current
+inputs. In `uk_address_matcher/linking_model/matching/stages/splink.py`, supply
+typed, neutral blanks for missing features on either side before scoring.
+Preserve values when the feature is present. Verify that blanks bind in
+DuckDB and produce no scoring contribution, and test the legacy path.
+
+For AIL002, check the location of each new rule or SQL expression, not just
+whether it runs in DuckDB:
+
+- Cleaning and feature extraction belong in `uk_address_matcher/cleaning/`.
+  Shared address vocabulary belongs in the dataclass in
+  `uk_address_matcher/cleaning/address_vocabulary.py`.
+- Core Splink comparisons, SQL scoring predicates and weights belong in
+  `uk_address_matcher/data/splink_model.json`. Keep `splink_model.py` for
+  loading settings and wiring inputs, not defining new model comparisons.
+- Reranking belongs in `uk_address_matcher/post_linkage/identify_distinguishing_tokens.py`
+  or, for a substantial extension, a dedicated reranker module wired into it.
+  Follow the existing numeric-range reranker pattern.
+
+For AIL013, confirm activation before implementing a change that could be
+opt-in or part of the core runner. If the author has not specified which, ask.
+Do not treat an experimental benchmark switch as approval to ship an opt-in
+feature, or remove a switch and change the default without approval.
 
 For AIL012, name the unapproved documentation and ask the author which of it
 they want included before recommending or attempting a push. A general request

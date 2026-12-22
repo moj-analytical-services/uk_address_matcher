@@ -653,6 +653,36 @@ def test_letter_dash_split_is_enabled_by_default(duck_con):
     assert pipeline.run().fetchall()[0][0] == "PEN Y GRAIG"
 
 
+def test_full_cleaning_queue_normalises_preschool_spellings(duck_con):
+    input_rel = duck_con.sql(
+        """
+        SELECT * FROM (VALUES
+            ('1', 1, 'Fable Preschool 18 Sample Road', NULL),
+            ('2', 2, 'Fable Pre-School 18 Sample Road', NULL),
+            ('3', 3, 'Fable Pre School 18 Sample Road', NULL),
+            ('4', 4, 'Fable Supreschool 18 Sample Road', NULL)
+        ) AS t(unique_id, ukam_address_id, address_concat, postcode)
+        """
+    )
+    pipeline = create_sql_pipeline(
+        con=duck_con,
+        input_rel=input_rel,
+        stage_specs=QUEUE_CLEAN_FULL_ADDRESS,
+    )
+    rows = (
+        pipeline.run()
+        .select("unique_id, clean_full_address")
+        .order("unique_id")
+        .fetchall()
+    )
+    assert rows == [
+        ("1", "FABLE PRE SCHOOL 18 SAMPLE ROAD"),
+        ("2", "FABLE PRE SCHOOL 18 SAMPLE ROAD"),
+        ("3", "FABLE PRE SCHOOL 18 SAMPLE ROAD"),
+        ("4", "FABLE SUPRESCHOOL 18 SAMPLE ROAD"),
+    ]
+
+
 def test_full_cleaning_queue_preserves_underscore_split_before_expansion(duck_con):
     input_rel = duck_con.sql(
         """

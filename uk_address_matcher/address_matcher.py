@@ -428,6 +428,7 @@ class AddressMatcher:
         """Attach character retrieval to eligible Splink stages."""
         profile = self._profile
         for stage in splink_stages:
+            stage._unseen_vocabulary = self._tf_table
             stage._local_keys_enabled = profile.postcode_features
         stages = [
             stage

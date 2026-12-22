@@ -16,6 +16,7 @@ from duckdb import (
 from splink import DuckDBAPI, Linker, SettingsCreator, block_on
 from sqlglot import exp, parse_one
 
+from uk_address_matcher.cleaning.address_vocabulary import _ADDRESS_VOCABULARY as vocab
 from uk_address_matcher.cleaning.local_keys import _ensure_local_key_evidence
 from uk_address_matcher.cleaning.materialisation import _parquet_preserves_type
 from uk_address_matcher.cleaning.pipelines import _classify_numericless
@@ -159,7 +160,7 @@ def _align_clean_address_token_columns(
     df_addresses_to_match: DuckDBPyRelation,
     df_addresses_to_search_within: DuckDBPyRelation,
 ) -> tuple[DuckDBPyRelation, DuckDBPyRelation]:
-    """Validate that both cleaned-address representations are available to Splink."""
+    """Validate cleaned-address columns and derive semantic types on both inputs."""
     required_columns = {"clean_full_address", "clean_full_address_tokens"}
     for relation_name, relation in (
         ("addresses_to_match", df_addresses_to_match),
@@ -171,7 +172,13 @@ def _align_clean_address_token_columns(
                 f"{relation_name} is missing required cleaned address columns: "
                 f"{', '.join(missing_columns)}"
             )
-    return df_addresses_to_match, df_addresses_to_search_within
+    semantic_types = SQLExpression(
+        vocab.semantic_types_sql("clean_full_address_tokens")
+    ).alias("address_semantic_types")
+    return (
+        df_addresses_to_match.select(StarExpression(), semantic_types),
+        df_addresses_to_search_within.select(StarExpression(), semantic_types),
+    )
 
 
 def _align_name_words_columns(
@@ -423,6 +430,19 @@ def _align_postcode_name_columns(
     )
 
 
+def _ensure_unseen_evidence(relation: DuckDBPyRelation) -> DuckDBPyRelation:
+    if "_unseen" in relation.columns:
+        return relation
+    return relation.project("*, NULL::STRUCT(keys VARCHAR[], raw VARCHAR) AS _unseen")
+
+
+def _uses_unseen_evidence(settings: dict) -> bool:
+    return any(
+        comparison.get("output_column_name") == "unseen_token_evidence"
+        for comparison in settings["comparisons"]
+    )
+
+
 def _get_linker(
     df_addresses_to_match: DuckDBPyRelation,
     df_addresses_to_search_within: DuckDBPyRelation,
@@ -478,10 +498,6 @@ def _get_linker(
             ColumnExpression("resolved_canonical_id").isnull()
         ).select(StarExpression(exclude=excluded_columns))
 
-    if "original_address_concat" in df_addresses_to_match.columns:
-        df_addresses_to_match = df_addresses_to_match.select(
-            StarExpression(exclude=["original_address_concat"])
-        )
     if "original_address_concat" in df_addresses_to_search_within.columns:
         df_addresses_to_search_within = df_addresses_to_search_within.select(
             StarExpression(exclude=["original_address_concat"])
@@ -767,6 +783,12 @@ def _get_linker(
         )
 
     settings_as_dict["blocking_rules_to_generate_predictions"] = brs
+
+    if _uses_unseen_evidence(settings_as_dict):
+        df_addresses_to_match = _ensure_unseen_evidence(df_addresses_to_match)
+        df_addresses_to_search_within = _ensure_unseen_evidence(
+            df_addresses_to_search_within
+        )
 
     settings = SettingsCreator.from_path_or_dict(settings_as_dict)
 
