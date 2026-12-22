@@ -13,11 +13,14 @@ credentials or machine identifiers.
 
 See [ADR 0005](../../../docs/adr/0005-local-pre-release-validation.md) for the
 release policy and the [benchmark runner guide](../../../benchmarking/README.md)
-for runner and persistence details. Use the release-specific matrix below.
+for runner and persistence details. Check
+[Balanced vs precision modes](../../../docs/site/optimising_accuracy.md#balanced-vs-precision-modes)
+before configuring the Splink acceptance profiles. Use the release-specific
+matrix below.
 
-## 1. Ask For The Three Release Inputs
+## 1. Confirm Release Inputs
 
-Before running anything, collect only:
+Before preparing data or running benchmarks, confirm:
 
 1. The target release version and source ref, if they were not already supplied.
 2. A filled-in private `benchmarking/.config.json`. Check the file. If a required
@@ -25,6 +28,9 @@ Before running anything, collect only:
    directly and say when they are ready to continue. Do not ask them to paste the
    file into chat.
 3. The local path to the raw OS data to be used for full national precleaning.
+4. Whether to include High in this release validation. Always ask this during
+   pre-checks. Medium is the default release matrix; Low is supported by the
+   matcher but is not part of this matrix.
 
 The config must contain the prepared canonical path and the five labelled
 datasets used by this run:
@@ -36,19 +42,29 @@ datasets used by this run:
 - `UKAM_MID_SUSSEX_DATA_PATH`
 - `UKAM_GWYNEDD_DATA_PATH`
 
-After the user supplies these, validate the paths and proceed. Use a fresh
-release-specific prepared-output directory; never overwrite raw input or an
-existing prepared directory.
+After the user supplies these, validate the paths and proceed. Use fresh,
+release-specific output directories, one per selected preparation mode. Never
+overwrite raw input or an existing prepared directory.
 
 ## 2. Install And Prepare
 
 1. Create an isolated `uv` environment from the exact release checkout or wheel.
    Record the imported package version and module path, commit, lock, Python and
    DuckDB versions, and the source ref privately.
-2. Prepare the complete national input with 10 cleaning chunks, 16GB DuckDB
-   memory and supported default indexes/features unless the user overrides them.
-   No reduced canonical, sample or cached preparation.
-3. Verify the bundle manifest, files, row counts and fresh-connection loading.
+2. Prepare the same complete national input separately for each selected mode
+   with `preparation_mode="medium"` or `preparation_mode="high"`. Read all raw
+   input files and pass `cleaning_num_chunks=10` and `output_chunk_count=1`.
+   Processing chunks are independent of the output layout: each bundle must
+   have one `ukam_canonical_addresses.parquet`, plus its normal index and
+   sidecar files. Use 16 GB DuckDB memory unless the user overrides it. No
+   reduced canonical, sample or cached preparation. A High bundle can serve
+   Medium matching, but does not replace the independently measured Medium
+   build. If the single-file export runs out of spill space, stop and report
+   the blocker; do not switch to sharded output.
+3. Verify each bundle's manifest, preparation mode, files, row counts and
+   fresh-connection loading, including the character retrieval sidecar.
+   Confirm `row_counts.canonical_output_chunks` is `1`, the canonical file
+   exists, and no canonical output shards are present.
 4. Measure the preparation E2E wall time and process RSS and allocated spill
    through setup, writes, manifest finalisation and teardown. Sample process
    resources externally at one-second intervals and record OS high-water RSS
@@ -57,9 +73,9 @@ existing prepared directory.
 5. Measure preparation stages when practical. If stage instrumentation is not
    available, record the mandatory overall measurements and leave stage entries
    empty rather than estimating them.
-6. Use the fresh prepared path for the release runs without changing the user's
-   config. The close-down step asks whether to activate it after all work and
-   checks have finished.
+6. Use the fresh prepared path for the corresponding matching mode without
+   changing the user's config. The close-down step asks whether to activate the
+   Medium bundle after all work and checks have finished.
 
 ## 3. Run The Complete Benchmark Matrix
 
@@ -71,9 +87,12 @@ fresh process and connection with:
 - `persist_results=True`
 - candidates retained down to MW 10
 - MW 10, 20 and 30 scored from the same run, with exact and peeled matches fixed
-- current stage order and model defaults
+- current stage order and model defaults apart from the specified acceptance profile
+- an explicit `AddressMatcher(run_mode=...)` matching the prepared bundle; a
+  High folder alone does not switch the matcher out of its default Medium mode
 
-Run all 14 jobs:
+For each selected run mode, run all 14 jobs below with
+`SplinkStage(acceptance_profile="balanced")`:
 
 | Postcode mode | Dataset/view | Canonical filter |
 |---|---|---|
@@ -97,6 +116,15 @@ restricted pool applies the supported standard residential filter, including
 classification `R` and existing ancillary-address exclusions. The unrestricted
 pool applies no geography or classification restriction. Do not invent either
 filter from address text or perform local canonical/TF rebuilds.
+
+Then repeat only the four pooled jobs (restricted and unrestricted, each with
+supplied and removed postcodes) with
+`SplinkStage(acceptance_profile="precision")`. Keep inputs, eligible cohorts,
+thresholds and all other settings the same. Count only candidates accepted by
+the job's profile when applying the reporting thresholds to Splink results;
+do not use a candidate-only threshold sweep as a substitute for Precision
+acceptance. Persist these jobs separately and label every run by run mode,
+acceptance profile, postcode condition and dataset/view.
 
 Apply regional `lowertierlocalauthoritygsscode` and leading
 `classificationcode` filters through `canonical_address_filter` before matching.
@@ -148,9 +176,14 @@ Do not report one runtime as three independently measured threshold runs.
 ## 4. Reconcile And Persist
 
 Create `docs/runtime/<target-release>/manifest.json` from
-[manifest.template.json](../../../docs/runtime/manifest.template.json). Include
-all seven dataset keys in both `datasets` and `postcodeless_datasets`; do not
-collapse the restricted/unrestricted pooled views.
+[manifest.template.json](../../../docs/runtime/manifest.template.json). At the
+top level record Medium preparation and the seven Balanced dataset keys in both
+`datasets` and `postcodeless_datasets`. Put the four Medium Precision results
+under `pooled_precision`, using the same two maps with only the two pooled
+keys. Each job has the same result fields. If High was selected, repeat
+`precleaning`, `datasets`, `postcodeless_datasets` and `pooled_precision` under
+`high`. Otherwise omit `high` and note that it was not selected. Do not mix
+profiles or collapse the restricted/unrestricted pooled views.
 
 For every operating point use:
 
@@ -178,6 +211,8 @@ For each job and operating point verify:
 
 Copy the [report template](../../../docs/runtime/report.md) into the target
 directory, preserve its structure and fill every placeholder from `manifest.json`.
+Report Medium and High separately, and show separate Balanced and pooled
+Precision results within each selected mode.
 In the notes, briefly describe how the run was produced, practical
 simplifications, timing boundaries and what could not be measured. Omit
 diagnostic essays, PR-AUC reports and private-environment inventories.
@@ -190,9 +225,10 @@ value against JSON using unrounded source numbers.
 
 - Re-import the installed package and verify the expected version.
 - Re-run the manifest/report reconciliation.
-- Confirm there are exactly 14 completed benchmark jobs, 14 complete MW 10/20/30
-  score sets (42 operating points), and a sampled RSS value for preparation
-  plus every job.
+- Confirm each selected mode has one complete preparation, 14 Balanced jobs
+  and four pooled Precision jobs, each with an MW 10/20/30 score set. Expect
+  18 jobs and 54 operating points for Medium only, or 36 jobs and 108 operating
+  points for Medium and High. Confirm sampled RSS for every preparation and job.
 - Confirm all monitored jobs ended with zero remaining spill or document the
   failure clearly.
 - Run focused tests for any harness change.
@@ -212,15 +248,24 @@ the final, separately reviewed step.
 Finish with the release status, report links, config activation status,
 performance-documentation decision and exact validation commands/results.
 
-## 7. Close Down And Offer Activation
+## 7. Store Locally On Request And Offer Activation
 
-At the end of the run, calculate the total size of the newly prepared canonical
-folder, including all output files. Then ask the user whether they want to update
-`UKAM_OS_CANONICAL_PREPARED` in their private `benchmarking/.config.json` to the
-new folder. The answer will usually be yes, but do not update it without
-confirmation.
+At the end of the run, show the total size of each new bundle in a
+human-readable unit, including all output files. Keep the bundles in their
+release-specific staging directories unless the user requests local storage.
 
-Show the new folder's total size in a human-readable unit so the user can make
-the choice quickly. If the user says yes, update only
-`UKAM_OS_CANONICAL_PREPARED`, preserve every other config value, and verify the
-resolved path in a fresh process.
+If requested, use `UKAM_OS_CANONICAL_PREPARED` from the private
+`benchmarking/.config.json` as the local storage root. If it already points
+to a bundle stored in a `medium/` or `high/` child, use its parent as the root
+instead. Move each validated bundle into `<root>/medium/` or `<root>/high/`,
+according to its preparation mode. Preserve any legacy bundle at the root.
+If a destination already exists, confirm the replacement and retain the
+previous bundle for rollback rather than overwriting it in place. Verify each
+bundle loads from its new path.
+
+Ask separately whether to activate the validated Medium bundle. If storing it
+at the configured path would also activate it, confirm activation before
+replacing anything. If the user approves a config change, update only
+`UKAM_OS_CANONICAL_PREPARED`, preserve all other values and verify the resolved
+bundle path in a fresh process. High must not silently replace the Medium
+default.
