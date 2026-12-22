@@ -1,11 +1,16 @@
 # Labelling
 
-!!! warning "Experimental feature"
-    The exporter and labelling app use private beta APIs and may change.
-
 The labelling tool lets a reviewer check address matches without rerunning the
-matching pipeline. Review data and canonical lookup data stay on the local
-machine.
+matching pipeline. It processes review and canonical lookup data locally.
+**Open in Maps** shows which raw input address and postcode would be sent to
+Google Maps and asks for confirmation before sharing. Only confirm if you
+are allowed to share that data with Google.
+
+!!! warning "Use with trusted data on a trusted machine"
+    The local server is a single-user tool. Its launch URL contains a private,
+    per-launch key. Do not share that URL or expose the server through port
+    forwarding, a proxy or a shared host. Only open trusted bundles and app
+    HTML, and keep bundle folders under your control.
 
 It is powered by [DuckDB-WASM](https://duckdb.org/docs/current/clients/wasm/overview) in the browser. Labels can be downloaded manually and saved to a folder chosen by the user.
 
@@ -21,7 +26,7 @@ It is powered by [DuckDB-WASM](https://duckdb.org/docs/current/clients/wasm/over
 The local labeller writes directly to a labelling bundle folder. Run a matching
 job end to end and start here with the resulting `MatchResult` object.
 
-Export while the result and its connection are open. Beta bundles require
+Export while the result and its connection are open. Labelling bundles require
 non-null, unique messy entity IDs even though matching supports repeated IDs.
 The caller may supply `address_id` or `unique_id`; the bundle format continues
 to call its review identifier `unique_id`. Canonical variants can share an
@@ -61,18 +66,25 @@ uv run python -m uk_address_matcher.labelling.server \
 ## Sharing a static HTML page
 
 UKAM does not host this app. You can generate a self-contained static HTML page
-and share it with colleagues, who open it directly in their browser and load
-their own labelling bundle and, optionally, canonical data.
+and share the file directly or publish it on a trusted HTTPS static host. Publish
+only the generated HTML, not the labelling bundle, canonical data or a local
+server URL. Serve it unchanged as `text/html`. The static page does not need
+a backend, and selected folders are processed in each reviewer's browser rather
+than uploaded to the host. Check the host's per-file size limit: the generated
+HTML includes the WebAssembly runtime and is tens of megabytes.
 
 ```bash
 uv run ukam-labelling --output ukam_labelling.html
 ```
 
-Reviewers open the file and select their labelling bundle and, if needed, their
-prepared canonical data folder. The page embeds the browser assets but not
-team data; it validates both manifests before loading. Reviewers choose
-**Download labels** when they are ready and save the resulting CSV to a folder
-of their choice.
+Reviewers open the file or HTTPS URL directly in a current desktop browser
+that supports folder selection, WebAssembly and Web Workers. The page loads
+signed DuckDB extensions from `extensions.duckdb.org`; those requests do not
+include review data. Reviewers need network access to that host. Preview frames,
+extra content security policies or managed browser settings can also block the
+page's embedded scripts or `data:` worker. A plain HTTP site is not supported.
+The page validates both manifests before loading. Reviewers choose **Download
+labels** to save their work before closing or reloading the page.
 
 !!! warning
     The static HTML option is slower because DuckDB-WASM runs in a single
@@ -119,6 +131,19 @@ There are two main panels in the labelling app:
 - In **Review**, accept the model match, choose a candidate, mark no match or
   uncertain, or search canonical data and select a record.
 
+The candidate table distinguishes the model suggestion, the original (root)
+label, and the candidate you have selected for review. The selection summary
+shows the selected ID and rank and whether it differs from the original label.
+Changing the selection does not save it; confirm it using the review action.
+**Current decision** shows the effective label or outcome separately from its
+source or save status.
+
+Hover over or focus the **?** beside a match metric to see what it means.
+**Match stage** shows extra detail only when the match reason adds information.
+
+Use **Theme** in the header to choose Light or Dark, or leave it on System to
+follow your device setting.
+
 ## Bundle artefacts
 
 Export creates `ukam_labelling_bundle/` by default:
@@ -150,6 +175,10 @@ The CSV columns are:
 
 The downloaded CSV is a manual export: the user chooses where to save it, and
 the app does not automatically overwrite the original messy dataset.
+The default **Spreadsheet** format prefixes values that could be interpreted
+as formulas with an apostrophe. Import CSV columns as text in your spreadsheet.
+Use **Raw data** only for machine ingestion that needs exact values; do not
+open a raw export directly in a spreadsheet.
 
 ## Canonical data
 
