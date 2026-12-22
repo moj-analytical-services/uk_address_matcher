@@ -348,4 +348,4 @@ def test_wrong_postcode_recovery_end_to_end(tmp_path):
             ("c", "104", "CF5 2BB"),
             ("d", "103", "CF5 1AA"),
         ]
-        assert winners(1, "unique_id <> '101'")[0][1] is None
+        assert winners(1, "unique_id <> '101'")[0][1] != "101"

@@ -3,6 +3,9 @@ from typing import Literal
 
 RunMode = Literal["low", "medium", "high"]
 
+_PREPARATION_TIERS = {"low": 0, "medium": 1, "high": 2}
+_HYBRID_RETRIEVAL_POLICY = "ukam_hybrid_v1"
+
 
 @dataclass(frozen=True)
 class _RunProfile:
@@ -11,16 +14,17 @@ class _RunProfile:
     adjacent_distinguishing: bool
     skipped_ngrams: bool
     posting_cap: int
-    minhash_bands: int
-    minhash_candidates: int
-    minhash_matching: bool = False
-    feature_profile_version: int = 1
+    hybrid_retrieval: bool = True
+    feature_profile_version: int = 2
 
     @property
-    def manifest(self) -> dict[str, str | int | bool]:
+    def manifest(self) -> dict[str, str | int | bool | None]:
         return {
             "preparation_mode": self.mode,
             "feature_profile_version": self.feature_profile_version,
+            "retrieval_policy": (
+                _HYBRID_RETRIEVAL_POLICY if self.hybrid_retrieval else None
+            ),
         }
 
 
@@ -30,8 +34,6 @@ _DEFAULTS = _RunProfile(
     adjacent_distinguishing=True,
     skipped_ngrams=True,
     posting_cap=20,
-    minhash_bands=4,
-    minhash_candidates=2,
 )
 
 _PROFILES = {
@@ -41,18 +43,10 @@ _PROFILES = {
         postcode_features=False,
         adjacent_distinguishing=False,
         skipped_ngrams=False,
-        minhash_bands=0,
-        minhash_candidates=0,
+        hybrid_retrieval=False,
     ),
     _DEFAULTS.mode: _DEFAULTS,
-    "high": replace(
-        _DEFAULTS,
-        mode="high",
-        posting_cap=30,
-        minhash_bands=6,
-        minhash_candidates=3,
-        minhash_matching=True,
-    ),
+    "high": replace(_DEFAULTS, mode="high"),
 }
 
 
@@ -64,17 +58,20 @@ def _run_profile(mode: object) -> _RunProfile:
 
 def _validate_preparation_mode(profile: _RunProfile, options: dict[str, object]) -> None:
     if "preparation_mode" in options:
-        if options.get("feature_profile_version") != _DEFAULTS.feature_profile_version:
+        # Version 2 changes the retrieval sidecars, which are validated separately.
+        if options.get("feature_profile_version") not in (
+            1,
+            _DEFAULTS.feature_profile_version,
+        ):
             raise ValueError(
                 "Unsupported preparation profile version; rebuild the folder."
             )
         prepared = options["preparation_mode"]
     else:
         prepared = _DEFAULTS.mode
-    allowed_modes = tuple(_PROFILES)
-    if prepared not in allowed_modes:
+    if prepared not in _PREPARATION_TIERS:
         raise ValueError(f"Unknown preparation mode {prepared!r}; rebuild the folder.")
-    if allowed_modes.index(profile.mode) > allowed_modes.index(prepared):
+    if _PREPARATION_TIERS[profile.mode] > _PREPARATION_TIERS[prepared]:
         raise ValueError(
             f"Cannot run in {profile.mode!r} mode with data prepared in {prepared!r} "
             f"mode. Re-run prepare_canonical_folder(preparation_mode={profile.mode!r}) "
