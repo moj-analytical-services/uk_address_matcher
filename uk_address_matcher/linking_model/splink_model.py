@@ -430,6 +430,19 @@ def _align_postcode_name_columns(
     )
 
 
+def _ensure_unseen_evidence(relation: DuckDBPyRelation) -> DuckDBPyRelation:
+    if "_unseen" in relation.columns:
+        return relation
+    return relation.project("*, NULL::STRUCT(keys VARCHAR[], raw VARCHAR) AS _unseen")
+
+
+def _uses_unseen_evidence(settings: dict) -> bool:
+    return any(
+        comparison.get("output_column_name") == "unseen_token_evidence"
+        for comparison in settings["comparisons"]
+    )
+
+
 def _get_linker(
     df_addresses_to_match: DuckDBPyRelation,
     df_addresses_to_search_within: DuckDBPyRelation,
@@ -485,10 +498,6 @@ def _get_linker(
             ColumnExpression("resolved_canonical_id").isnull()
         ).select(StarExpression(exclude=excluded_columns))
 
-    if "original_address_concat" in df_addresses_to_match.columns:
-        df_addresses_to_match = df_addresses_to_match.select(
-            StarExpression(exclude=["original_address_concat"])
-        )
     if "original_address_concat" in df_addresses_to_search_within.columns:
         df_addresses_to_search_within = df_addresses_to_search_within.select(
             StarExpression(exclude=["original_address_concat"])
@@ -774,6 +783,12 @@ def _get_linker(
         )
 
     settings_as_dict["blocking_rules_to_generate_predictions"] = brs
+
+    if _uses_unseen_evidence(settings_as_dict):
+        df_addresses_to_match = _ensure_unseen_evidence(df_addresses_to_match)
+        df_addresses_to_search_within = _ensure_unseen_evidence(
+            df_addresses_to_search_within
+        )
 
     settings = SettingsCreator.from_path_or_dict(settings_as_dict)
 

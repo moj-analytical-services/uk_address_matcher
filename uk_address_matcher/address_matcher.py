@@ -432,6 +432,7 @@ class AddressMatcher:
             else:
                 raise ValueError("MinHash blocking requires a prepared canonical folder.")
         for stage in splink_stages:
+            stage._unseen_vocabulary = self._tf_table
             stage._local_keys_enabled = profile.postcode_features
             stage._word_minhash = (
                 sidecar if stage._include_outside_postcode_block else None
