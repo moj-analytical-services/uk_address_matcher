@@ -409,7 +409,9 @@ def _load_mid_sussex(
                         property_name_1,
                         property_name_2,
                         address_1,
-                        address_2
+                        address_2,
+                        address_3,
+                        address_4
                     )
                 ),
                 '\\s+',
