@@ -53,7 +53,9 @@ const options = {
 };
 
 async function writeIndex() {
+  const icon = await readFile(new URL("../../docs/site/assets/images/icon.png", import.meta.url));
   const html = (await readFile(`${appRoot}index.html`, "utf8"))
+    .replace("../../../docs/site/assets/images/icon.png", `data:image/png;base64,${icon.toString("base64")}`)
     .replace(
       '<link rel="stylesheet" href="./app.css" />',
       '<link rel="stylesheet" crossorigin href="./assets/index.css">',

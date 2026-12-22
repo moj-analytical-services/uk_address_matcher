@@ -7,22 +7,27 @@
     <link
       rel="icon"
       type="image/png"
-      href="https://raw.githubusercontent.com/moj-analytical-services/uk_address_matcher/main/docs/site/assets/images/icon.png"
+      href="../../../docs/site/assets/images/icon.png"
     />
     <link rel="stylesheet" href="./app.css" />
   </head>
   <body>
     <header>
       <div class="brand">
-        <img
-          src="https://raw.githubusercontent.com/moj-analytical-services/uk_address_matcher/main/docs/site/assets/images/icon.png"
-          alt=""
-        /><strong>UKAM</strong><span>Labelling Tool</span>
+        <img id="brand-icon" alt="" /><strong>UKAM</strong><span>Labelling Tool</span>
       </div>
       <div>
         <span id="bundle-name">Loading bundle...</span
         ><span id="save-status">Session only</span
-        ><button id="download-labels" type="button">Download labels</button>
+        >
+        <label class="header-picker">
+          CSV format
+          <select id="labels-format">
+            <option value="spreadsheet">Spreadsheet</option>
+            <option value="raw">Raw data</option>
+          </select>
+        </label>
+        <button id="download-labels" type="button">Download labels</button>
       </div>
     </header>
     <nav>
@@ -305,16 +310,12 @@
             <article class="review-card messy-card">
               <div class="review-card-header messy-card-header">
                 <h2>Messy input record</h2>
-                <a
+                <button
                   id="review-open-map"
                   class="map-link"
-                  href="#"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  title="Open the exact messy address in Google Maps"
-                  aria-label="Open the exact messy address in Google Maps"
-                  ><span class="map-link-icon" aria-hidden="true">&#128205;</span
-                  >Open in Maps</a
+                  type="button"
+                  title="Ask before sharing this address with Google Maps"
+                  >Open in Maps</button
                 >
               </div>
               <dl>

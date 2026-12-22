@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import argparse
 import json
-import uuid
 from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import duckdb
@@ -382,9 +382,9 @@ def apply_labelling_updates(
     labels = {
         unique_id: details["ukam_label"] for unique_id, details in label_details.items()
     }
-    target = Path(output_path).expanduser().resolve() if output_path else input_files[0]
+    target = Path(output_path).expanduser() if output_path else input_files[0]
+    target = target.parent.resolve() / target.name
     target.parent.mkdir(parents=True, exist_ok=True)
-    temporary_file = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
     if target.suffix.lower() not in SUPPORTED_DATA_SUFFIXES:
         raise ValueError("Output dataset must be a CSV or Parquet file")
     source_sql = _data_source_sql(input_files)
@@ -458,14 +458,16 @@ def apply_labelling_updates(
             )
         output_format = target.suffix.removeprefix(".").upper()
         header = ", HEADER" if output_format == "CSV" else ""
-        connection.execute(
-            f"COPY ({output_query}) TO {_quote_sql_string(str(temporary_file))} "
-            f"(FORMAT {output_format}{header})",
-            [*parameters, source_parameter],
-        ).fetchall()
+        with TemporaryDirectory(dir=target.parent) as directory:
+            temporary_file = Path(directory) / target.name
+            connection.execute(
+                f"COPY ({output_query}) TO {_quote_sql_string(str(temporary_file))} "
+                f"(FORMAT {output_format}{header})",
+                [*parameters, source_parameter],
+            ).fetchall()
+            temporary_file.replace(target)
     finally:
         connection.close()
-    temporary_file.replace(target)
     return target, len(labels)
 
 

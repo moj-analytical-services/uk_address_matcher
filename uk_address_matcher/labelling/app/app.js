@@ -13,6 +13,7 @@ const state = {
   sortOrder: "asc",
 };
 const $ = (id) => document.getElementById(id);
+$("brand-icon").src = document.querySelector('link[rel="icon"]').href;
 const el = {
   body: $("records-body"),
   range: $("record-range"),
@@ -621,7 +622,7 @@ async function initialise() {
     });
   $("download-labels").onclick = async () => {
     try {
-      await browserStore.downloadLabels();
+      await browserStore.downloadLabels($("labels-format").value === "spreadsheet");
     } catch (error) {
       toast(error.message);
     }
@@ -656,20 +657,35 @@ async function loadDataset(manifest, reviews, canonical, options = {}) {
     status.textContent = error.message;
   }
 }
-async function fileFromUrl(url, name) {
-  const response = await fetch(url);
+async function fileFromUrl(fetchLocal, url, name) {
+  const response = await fetchLocal(url);
   if (!response.ok) throw new Error(`Could not load local file ${name}.`);
   const blob = await response.blob();
   return new File([blob], name, { type: blob.type });
 }
 async function loadLocalDataset() {
-  if (!window.location.protocol.startsWith("http")) return;
+  if (location.protocol !== "http:" || location.hostname !== "127.0.0.1") return;
   try {
-    const response = await fetch("/api/local-config");
-    if (!response.ok) return;
+    const launchToken = new URLSearchParams(location.hash.slice(1)).get("session");
+    if (launchToken) {
+      sessionStorage.setItem("ukam-local-session", launchToken);
+      history.replaceState(null, "", location.pathname + location.search);
+    }
+    const token = launchToken || sessionStorage.getItem("ukam-local-session");
+    if (!token) return;
+    const fetchLocal = (path, options = {}) => {
+      const url = new URL(path, location.origin);
+      if (url.origin !== location.origin) throw new Error("Invalid local app URL.");
+      const headers = new Headers(options.headers);
+      headers.set("X-UKAM-Session", token);
+      return fetch(url, { ...options, headers, redirect: "error", mode: "same-origin" });
+    };
+    const response = await fetchLocal("/api/local-config");
+    if (!response.ok) throw new Error("Open the session URL printed by the local labelling tool.");
     const config = await response.json();
     if (!config.bundle) return;
     const manifest = await fileFromUrl(
+      fetchLocal,
       config.bundle.manifest_url,
       config.bundle.manifest_name,
     );
@@ -677,16 +693,17 @@ async function loadLocalDataset() {
       { url: config.bundle.review_url, name: config.bundle.review_name },
     ];
     const reviews = await Promise.all(
-      reviewUrls.map((item) => fileFromUrl(item.url, item.name)),
+      reviewUrls.map((item) => fileFromUrl(fetchLocal, item.url, item.name)),
     );
     const canonical = config.canonical_search_url
       ? []
       : await Promise.all(
           (config.canonical_urls || []).map((item) =>
-            fileFromUrl(item.url, item.name),
+            fileFromUrl(fetchLocal, item.url, item.name),
           ),
         );
     await loadDataset(manifest, reviews, canonical, {
+      fetchLocal,
       eventsUrl: config.events_url,
       canonicalSearchUrl: config.canonical_search_url,
     });
@@ -698,6 +715,11 @@ async function loadLocalDataset() {
 }
 $("load-dataset").onclick = async () => {
   const status = $("dataset-loader-status");
+  if (!globalThis.isSecureContext || typeof globalThis.crypto?.randomUUID !== "function") {
+    status.textContent =
+      "Open the saved HTML file directly or use a trusted HTTPS link in a current desktop browser.";
+    return;
+  }
   status.textContent = "Checking both selected folders...";
   try {
     const dataset = await validateUploadedFolders(
@@ -830,15 +852,16 @@ function renderReview() {
   reviewElements.next.disabled = !navigation.next_unique_id;
   $("review-messy-id").textContent = display(record.unique_id);
   const messyAddress = String(record.messy_address || "").trim(),
-    messyPostcode = String(record.messy_postcode || "").trim(),
-    mapQuery = [messyAddress, messyPostcode].filter(Boolean).join(", ");
+    messyPostcode = String(record.messy_postcode || "").trim();
   $("review-messy-address").textContent = display(messyAddress);
   const mapLink = $("review-open-map");
   mapLink.hidden = !messyAddress;
-  mapLink.href = `https://www.google.com/maps/search/?${new URLSearchParams({
-    api: "1",
-    query: mapQuery,
-  })}`;
+  mapLink.onclick = () => {
+    const query = [messyAddress, messyPostcode].filter(Boolean).join(", ");
+    if (!confirm(`Share the following address with Google Maps?\n\n${query}`)) return;
+    const search = new URLSearchParams({ api: "1", query });
+    window.open(`https://www.google.com/maps/search/?${search}`, "_blank", "noopener,noreferrer");
+  };
   $("review-messy-cleaned").textContent = display(record.messy_cleaned_address);
   $("review-messy-postcode").textContent = display(record.messy_postcode);
   const matched = Boolean(

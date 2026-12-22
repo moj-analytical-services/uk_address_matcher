@@ -33,14 +33,15 @@ pytestmark = [
 
 @contextmanager
 def local_app(bundle: Path, canonical: Path | None = None):
+    session_token = "test-session"
     server = ThreadingHTTPServer(
         ("127.0.0.1", 0),
-        _handler_factory(_local_files(bundle, canonical), _static_root()),
+        _handler_factory(_local_files(bundle, canonical), _static_root(), session_token),
     )
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        yield f"http://127.0.0.1:{server.server_address[1]}/"
+        yield f"http://127.0.0.1:{server.server_address[1]}/#session={session_token}"
     finally:
         server.shutdown()
         server.server_close()
@@ -52,6 +53,8 @@ def open_generated_app(
     bundle: Path,
     output: Path,
     canonical: Path | None = None,
+    *,
+    hosted_url: str | None = None,
 ) -> None:
     generate_labelling_html(output, open_browser=False)
     canonical_folder = output.parent / f"{output.stem}-canonical"
@@ -100,7 +103,11 @@ def open_generated_app(
         ),
         encoding="utf-8",
     )
-    page.goto(output.as_uri())
+    if hosted_url:
+        page.route(
+            hosted_url, lambda route: route.fulfill(path=output, content_type="text/html")
+        )
+    page.goto(hosted_url or output.as_uri())
     page.locator("#bundle-directory").set_input_files(str(bundle))
     page.locator("#canonical-directory").set_input_files(str(canonical_folder))
     page.locator("#load-dataset").click()
@@ -326,8 +333,9 @@ def test_generated_app_rejects_invalid_canonical_manifest(
     )
 
 
+@pytest.mark.parametrize("hosted_url", [None, "https://labels.example.test/review.html"])
 def test_generated_app_labels_with_canonical_data_and_downloads_labels(
-    page: Page, tmp_path: Path
+    page: Page, tmp_path: Path, hosted_url: str | None
 ) -> None:
     bundle = create_test_bundle(tmp_path / "bundle")
     canonical = tmp_path / "canonical.parquet"
@@ -355,7 +363,9 @@ def test_generated_app_labels_with_canonical_data_and_downloads_labels(
         route.abort()
 
     page.route("**/api/**", record_api)
-    open_generated_app(page, bundle, tmp_path / "review.html", canonical)
+    open_generated_app(
+        page, bundle, tmp_path / "review.html", canonical, hosted_url=hosted_url
+    )
     page.locator("button.review").first.click()
     expect(page.locator("#canonical-content")).to_be_visible()
     page.locator("#canonical-postcode").fill("E1 1AA")
@@ -392,3 +402,51 @@ def test_generated_app_labels_with_canonical_data_and_downloads_labels(
         ("messy-2", "2 TEST ROAD", "label-3", "TRUE"),
     ]
     assert api_requests == []
+
+
+def test_generated_app_explains_why_public_http_is_unsupported(
+    page: Page, tmp_path: Path
+) -> None:
+    bundle = create_test_bundle(tmp_path / "bundle")
+    open_generated_app(
+        page,
+        bundle,
+        tmp_path / "review.html",
+        hosted_url="http://labels.example.test/review.html",
+    )
+    expect(page.locator("#dataset-loader-status")).to_contain_text("trusted HTTPS link")
+    expect(page.locator("#labelling-app")).to_be_hidden()
+
+
+def test_generated_app_offers_spreadsheet_and_raw_exports(
+    page: Page, tmp_path: Path
+) -> None:
+    label = " =1+1"
+    bundle = create_test_bundle(tmp_path / "bundle", existing_label=label)
+    open_generated_app(page, bundle, tmp_path / "review.html")
+    expect(page.locator("#labelling-app")).to_be_visible()
+
+    for mode, expected_label in (("spreadsheet", "'" + label), ("raw", label)):
+        page.get_by_label("CSV format").select_option(mode)
+        with page.expect_download() as download:
+            page.locator("#download-labels").click()
+        with download.value.path().open(newline="", encoding="utf-8") as labels:
+            assert next(csv.DictReader(labels))["ukam_label"] == expected_label
+
+
+def test_open_in_maps_asks_before_sharing_an_address(page: Page, tmp_path: Path) -> None:
+    bundle = create_test_bundle(tmp_path / "bundle")
+    open_generated_app(page, bundle, tmp_path / "review.html")
+    page.locator("button.review").first.click()
+    prompts = []
+
+    def decline(dialog) -> None:
+        prompts.append(dialog.message)
+        dialog.dismiss()
+
+    page.once("dialog", decline)
+    page.get_by_role("button", name="Open in Maps").click()
+    assert prompts == [
+        "Share the following address with Google Maps?\n\n1 TEST ROAD, E1 1AA"
+    ]
+    assert len(page.context.pages) == 1
