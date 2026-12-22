@@ -10,6 +10,7 @@ from uk_address_matcher import (
 )
 from uk_address_matcher.cleaning.chunking_strategies import prepare_data_for_matching
 from uk_address_matcher.cleaning.local_keys import (
+    _premises_suffix_sql,
     add_local_key_features,
     prepare_canonical_local_keys,
     prepare_source_local_keys,
@@ -23,6 +24,33 @@ from uk_address_matcher.post_linkage.distinguishing_features.name_aliases import
     _preserve_anchored_name_aliases as preserve_anchored_name_aliases,
 )
 from uk_address_matcher.sql_pipeline.runner import create_sql_pipeline
+
+
+def test_premises_suffix_requires_unambiguous_venue_and_safe_prefix(duck_con):
+    duck_con.execute("""
+        CREATE TEMP TABLE premises_inputs AS
+        SELECT id, postcode, prefix_text || ' FALLOW HALL TEST LANE' AS clean_full_address
+        FROM (VALUES
+            (1, 'ZZ1 1AA', 'GREEN BIRD NURSERY'),
+            (2, 'ZZ1 1BB', 'GREEN BIRD NURSERY'),
+            (3, 'ZZ1 1CC', 'GREEN BIRD NURSERY'),
+            (4, 'ZZ1 1AA', 'UNIT GREEN BIRD NURSERY'),
+            (5, 'ZZ1 1AA', '2 GREEN BIRD NURSERY'),
+            (6, 'ZZ1 1AA', 'GREEN BIRD HOUSE'),
+            (7, 'ZZ1 1DD', 'GREEN BIRD NURSERY')
+        ) inputs(id, postcode, prefix_text)
+    """)
+    canonical = duck_con.sql("""
+        SELECT * FROM (VALUES
+            ('a', 'ZZ1 1AA', 'FALLOW HALL TEST LANE', 'CC04'),
+            ('a', 'ZZ1 1AA', 'FALLOW HALL TEST LANE', 'CC04'),
+            ('b', 'ZZ1 1BB', 'FALLOW HALL TEST LANE', 'CC04'),
+            ('c', 'ZZ1 1BB', 'FALLOW HALL TEST LANE', 'CE02'),
+            ('d', 'ZZ1 1CC', 'FALLOW HALL TEST LANE', 'CC04'),
+            ('e', 'ZZ1 1CC', 'GREEN BIRD NURSERY TEST LANE', 'CE02')
+        ) aliases(unique_id, postcode, clean_full_address, classificationcode)
+    """)
+    assert duck_con.sql(_premises_suffix_sql(canonical)).fetchall() == [(1, "a", True)]
 
 
 @pytest.mark.parametrize("postcode", ["ZZ1 1ZZ", "ZZ2 1ZZ", "WR9 9XX", None, "missing"])

@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
+from uk_address_matcher.cleaning.address_vocabulary import _ADDRESS_VOCABULARY as vocab
 from uk_address_matcher.cleaning.steps.token_parsing import _derive_local_key_tokens
 from uk_address_matcher.sql_pipeline.helpers import _quote_identifier, _uid
 from uk_address_matcher.sql_pipeline.runner import create_sql_pipeline
@@ -38,6 +39,57 @@ def _local_key_workspace(con: duckdb.DuckDBPyConnection) -> Iterator[None]:
     finally:
         for kind, name in temporary_names() - existing:
             con.execute(f"DROP {kind} temp.main.{_quote_identifier(name)}").fetchall()
+
+
+def _premises_suffix_sql(canonical: duckdb.DuckDBPyRelation) -> str:
+    """Find unique local aliases for the numberless names in premises_inputs."""
+    protected = vocab.alternation(
+        [
+            "premise_roles",
+            "property_roles",
+            "business_sub_premises",
+            "residential_sub_premises",
+            "depth_positions",
+            "directions",
+            "relation_markers",
+            "weak_relation_targets",
+            "floor_prefixes",
+        ]
+    )
+    return f"""
+        WITH inputs AS (
+            SELECT id, postcode, string_split(clean_full_address, ' ') AS words
+            FROM premises_inputs
+            WHERE NOT regexp_matches(clean_full_address, '[0-9]')
+        ), splits AS (
+            SELECT id, postcode, words[:n] AS prefix_words,
+                array_to_string(prefix_words, ' ') AS organisation,
+                array_to_string(words[n+1:], ' ') AS premises
+            FROM inputs, unnest(range(3, least(7, len(words) - 3))) positions(n)
+            WHERE regexp_full_match(organisation, '[A-Z]+( [A-Z]+)*')
+                AND NOT regexp_matches(organisation, '(^| )({protected})( |$)')
+                AND len({vocab.semantic_types_sql("prefix_words")}) > 0
+        ), aliases AS MATERIALIZED (
+            SELECT unique_id, postcode, clean_full_address, classificationcode
+            FROM ({canonical.sql_query()}) addresses
+            WHERE postcode IN (SELECT postcode FROM splits)
+        ), supported AS (
+            SELECT s.id, s.postcode, s.organisation,
+                a.unique_id, a.classificationcode
+            FROM splits s
+            JOIN aliases a ON a.postcode = s.postcode
+                AND a.clean_full_address = s.premises
+        )
+        SELECT s.id, min(s.unique_id) AS uprn,
+            bool_and(coalesce(starts_with(s.classificationcode, 'C')
+                OR starts_with(s.classificationcode, 'ZW'), false)) AS is_venue
+        FROM supported s
+        LEFT JOIN aliases rival ON rival.postcode = s.postcode
+            AND rival.unique_id <> s.unique_id
+            AND starts_with(rival.clean_full_address || ' ', s.organisation || ' ')
+        GROUP BY s.id
+        HAVING count(rival.unique_id) = 0 AND count(DISTINCT s.unique_id) = 1
+    """
 
 
 def _canonical_local_key_gate(prefix: str) -> str:
