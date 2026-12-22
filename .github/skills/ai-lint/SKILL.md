@@ -47,7 +47,7 @@ Only flag what a deterministic check cannot catch.
 | AIL008 | warning | adds helpers, abstractions, configuration, dependencies or speculative handling the change does not need |
 | AIL009 | warning | adds documentation that is verbose, out of scope or not in British English |
 | AIL010 | error | duplicates existing behaviour, including equivalent SQL expressions, macros, helpers or stages; cite the existing implementation to reuse |
-| AIL011 | warning | adds a standalone constant without a clear domain or interface reason, or scatters related settings that belong in a dataclass |
+| AIL011 | warning | adds standalone constants or inline vocabularies without a clear domain or interface need; flag related values that should reuse an existing vocabulary, dataclass or settings structure |
 | AIL012 | error | includes documentation the author has not requested or explicitly approved for this push |
 | AIL013 | error | introduces an opt-in switch or changes feature activation without confirming the author's intended activation |
 | AIL014 | error | adds a Splink feature without preserving compatibility with older model settings and prepared inputs, unless the author explicitly approves a break |
