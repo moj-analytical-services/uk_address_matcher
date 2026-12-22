@@ -224,6 +224,10 @@ def test_overview_shows_current_label_details(page: Page, tmp_path: Path) -> Non
     expect(page.get_by_text("Candidate 1 - canonical-1", exact=True)).to_be_attached()
     expect(page.locator("#review-accept")).to_have_attribute("aria-pressed", "true")
 
+    page.get_by_role("radio", name="Select candidate 2, ID canonical-2").check()
+    expect(page.locator("#review-accept")).to_have_attribute("aria-pressed", "false")
+    expect(page.locator("#review-current-decision-id")).to_have_text("canonical-1")
+
     page.locator('.tab[data-view="overview"]').click()
 
     first_row = page.locator("#records-body tr").first
@@ -244,22 +248,111 @@ def test_overview_shows_current_label_details(page: Page, tmp_path: Path) -> Non
     )
 
 
-def test_review_presents_imported_label_as_accepted_model_match(
+def test_review_distinguishes_candidate_selection_from_original_label(
     page: Page, tmp_path: Path
 ) -> None:
-    bundle = create_test_bundle(tmp_path / "bundle", existing_label="canonical-1")
+    bundle = create_test_bundle(tmp_path / "bundle", existing_label="canonical-2")
     open_generated_app(page, bundle, tmp_path / "review.html")
     expect(page.locator("button.review").first).to_be_visible()
     page.evaluate("location.hash = '#review/messy-1'")
 
+    candidate = page.get_by_role("radio", name="Select candidate 2, ID canonical-2")
+    expect(candidate).to_be_checked()
+    expect(page.locator("#review-root-comparison")).to_have_text("Matches original label")
     expect(page.locator("#review-current-decision-title")).to_have_text(
-        "Model match accepted"
+        "Original label retained"
     )
-    expect(page.locator("#review-current-decision-id")).to_have_text("canonical-1")
-    expect(page.locator("#review-current-decision-icon")).to_have_text("✓")
-    expect(page.locator("#review-current-decision")).to_have_class(
-        "current-decision current-decision-accepted"
+    expect(page.locator("#review-current-decision-persistence")).to_have_text(
+        "From original bundle"
     )
+
+    candidate.focus()
+    candidate.press("ArrowUp")
+
+    expect(
+        page.get_by_role("radio", name="Select candidate 1, ID canonical-1")
+    ).to_be_focused()
+    expect(page.locator(".candidate-selected")).to_contain_text("Selected for review")
+    expect(page.locator("#review-selected-candidate")).to_have_text("canonical-1")
+    expect(page.locator("#review-selected-rank")).to_have_text("Rank 1")
+    expect(page.locator("#review-root-comparison")).to_have_text(
+        "Differs from original label: canonical-2"
+    )
+    expect(page.locator("#review-current-decision-id")).to_have_text("canonical-2")
+
+
+def test_review_match_summary_shows_help_on_hover_and_focus(
+    page: Page, tmp_path: Path
+) -> None:
+    bundle = create_test_bundle(tmp_path / "bundle")
+    open_generated_app(page, bundle, tmp_path / "review.html")
+    page.locator("button.review").first.click()
+    summary = page.locator("#review-summary")
+    expect(summary.locator("#review-stage")).to_have_text("splink")
+    expect(summary.locator("#review-stage-reason")).to_be_hidden()
+
+    for metric, explanation in (
+        ("match stage", "matching step"),
+        ("final reranked score", "not a probability"),
+        ("distinguishability", "score gap"),
+        ("candidates retained", "kept for reranking"),
+    ):
+        help_button = summary.get_by_role("button", name=f"About {metric}")
+        help_button.hover()
+        expect(summary.get_by_role("tooltip")).to_contain_text(explanation)
+        page.keyboard.press("Escape")
+        expect(summary.get_by_role("tooltip")).to_have_count(0)
+
+    help_button = summary.get_by_role("button", name="About distinguishability")
+    help_button.focus()
+    expect(summary.get_by_role("tooltip")).to_contain_text("score gap")
+    help_button.press("Escape")
+    expect(help_button).to_be_focused()
+    expect(summary.get_by_role("tooltip")).to_have_count(0)
+
+
+def test_review_theme_keeps_canonical_results_status_readable(
+    page: Page, tmp_path: Path
+) -> None:
+    bundle = create_test_bundle(tmp_path / "bundle")
+    page.set_viewport_size({"width": 900, "height": 800})
+    page.emulate_media(color_scheme="dark")
+    open_generated_app(page, bundle, tmp_path / "review.html")
+    page.locator("button.review").first.click()
+    status = page.locator("#canonical-results-status")
+    expect(status).to_have_text(
+        "Enter a unique ID, postcode, or address value to begin searching."
+    )
+    status.scroll_into_view_if_needed()
+    expect(status).to_be_in_viewport(ratio=1)
+    colours = """
+        status => [getComputedStyle(status).color,
+                   getComputedStyle(status.closest('header')).backgroundColor]
+    """
+    dark = status.evaluate(colours)
+    page.get_by_label("Theme").select_option("light")
+    light = status.evaluate(colours)
+    assert dark != light
+    for foreground, background in (light, dark):
+        assert _contrast_ratio(foreground, background) >= 4.5
+    page.get_by_label("Theme").select_option("system")
+    assert status.evaluate(colours) == dark
+
+
+def _contrast_ratio(foreground: str, background: str) -> float:
+    def luminance(rgb: str) -> float:
+        channels = [int(value) / 255 for value in rgb[4:-1].split(", ")]
+        linear = [
+            channel / 12.92 if channel <= 0.04045 else ((channel + 0.055) / 1.055) ** 2.4
+            for channel in channels
+        ]
+        return sum(
+            weight * channel
+            for weight, channel in zip((0.2126, 0.7152, 0.0722), linear, strict=True)
+        )
+
+    low, high = sorted((luminance(foreground), luminance(background)))
+    return (high + 0.05) / (low + 0.05)
 
 
 @pytest.mark.parametrize(

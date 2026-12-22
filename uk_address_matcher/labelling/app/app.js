@@ -14,6 +14,9 @@ const state = {
 };
 const $ = (id) => document.getElementById(id);
 $("brand-icon").src = document.querySelector('link[rel="icon"]').href;
+$("theme").onchange = ({ target }) => {
+  document.documentElement.dataset.theme = target.value;
+};
 const el = {
   body: $("records-body"),
   range: $("record-range"),
@@ -754,6 +757,19 @@ const reviewElements = {
   undo: $("review-undo"),
   accept: $("review-accept"),
 };
+document.querySelectorAll(".metric-help").forEach((help) => {
+  const button = help.querySelector("button");
+  const show = () => help.removeAttribute("data-dismissed");
+  help.addEventListener("pointerenter", show);
+  button.addEventListener("focus", show);
+  button.addEventListener("click", show);
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape") return;
+  document.querySelectorAll(".metric-help:is(:hover, :focus-within)").forEach((help) => {
+    help.setAttribute("data-dismissed", "");
+  });
+});
 function reviewFilterQuery() {
   const parameters = query();
   parameters.delete("page");
@@ -810,17 +826,20 @@ function reviewCandidates(record) {
       )
     : [];
 }
-function initialCandidate(record) {
-  const list = reviewCandidates(record),
-    current = list.find(
-      (item) => String(item.label_id) === String(record.current_label),
-    );
-  return (
-    String(
-      (current || list.find((item) => item.is_model_selection) || list[0] || {})
-        .label_id || "",
-    ) || null
+function candidateMatchesLabel(candidate, label, allowCanonicalId = false) {
+  return label != null && (
+    String(candidate.label_id) === String(label) ||
+    (allowCanonicalId && String(candidate.canonical_id) === String(label))
   );
+}
+function initialCandidate(record) {
+  const list = reviewCandidates(record);
+  const current = list.find((item) => candidateMatchesLabel(item, record.current_label));
+  const canonical = list.find(
+    (item) => candidateMatchesLabel(item, record.current_label, true),
+  );
+  const candidate = current || canonical || list.find((item) => item.is_model_selection) || list[0];
+  return candidate ? String(candidate.label_id) : null;
 }
 function selectedReviewCandidate() {
   return (
@@ -838,6 +857,13 @@ function showReviewEmpty() {
   reviewElements.complete.hidden = true;
   reviewElements.empty.hidden = false;
 }
+function renderReviewNavigation(navigation) {
+  reviewElements.position.textContent = Number.isInteger(navigation.position)
+    ? `Record ${navigation.position} of ${navigation.total}`
+    : "Preparing review navigation...";
+  reviewElements.previous.disabled = !navigation.previous_unique_id;
+  reviewElements.next.disabled = !navigation.next_unique_id;
+}
 function renderReview() {
   const record = state.review.record,
     navigation = state.review.navigation;
@@ -845,11 +871,7 @@ function renderReview() {
   reviewElements.empty.hidden = true;
   reviewElements.complete.hidden = true;
   reviewElements.content.hidden = false;
-  reviewElements.position.textContent = Number.isInteger(navigation.position)
-    ? `Record ${navigation.position} of ${navigation.total}`
-    : "Preparing review navigation...";
-  reviewElements.previous.disabled = !navigation.previous_unique_id;
-  reviewElements.next.disabled = !navigation.next_unique_id;
+  renderReviewNavigation(navigation);
   $("review-messy-id").textContent = display(record.unique_id);
   const messyAddress = String(record.messy_address || "").trim(),
     messyPostcode = String(record.messy_postcode || "").trim();
@@ -904,7 +926,9 @@ function renderReview() {
       `stage stage-${record.match_stage}`,
     ),
   );
-  $("review-reason").textContent = display(record.match_reason);
+  const reason = $("review-stage-reason");
+  reason.hidden = !record.match_reason || record.match_reason === record.match_stage;
+  reason.textContent = String(record.match_reason || "").replaceAll("_", " ");
   score.textContent = metric(record.match_weight, splink);
   score.className =
     splink && record.match_weight != null
@@ -925,14 +949,15 @@ function renderReview() {
     $("review-one-candidate").hidden = list.length !== 1;
     $("review-no-candidates").hidden = list.length !== 0;
     reviewElements.candidateBody.replaceChildren(
-      ...list.map((candidate) => candidateRow(candidate)),
+      ...list.map((candidate) => candidateRow(candidate, record.imported_label)),
     );
+    renderCandidateSelection();
   }
   renderCurrentDecision();
   updateReviewAccept();
 }
 function decisionPresentation(record) {
-  const pending = state.review.pendingDecision;
+  const pending = state.review.saveFailed ? null : state.review.pendingDecision;
   const decision = pending?.decision || record.current_decision;
   const details = pending || {
     label: currentDisplayLabel(record),
@@ -943,13 +968,13 @@ function decisionPresentation(record) {
     accept_model: ["accepted", "Model match accepted"],
     select_candidate: ["accepted", "Candidate match selected"],
     select_canonical: ["accepted", "Canonical match selected"],
-    imported: ["accepted", "Model match accepted"],
+    imported: ["neutral", "Original label retained"],
     use_existing: ["neutral", "Existing label retained"],
     no_match: ["no-match", "No match"],
     uncertain: ["uncertain", "Marked uncertain"],
   };
   const [type, title] = presentations[decision] || ["neutral", "Not yet labelled"];
-  return { type, title, ...details };
+  return { type, title, decision, ...details };
 }
 function renderCurrentDecision() {
   const record = state.review.record;
@@ -957,14 +982,6 @@ function renderCurrentDecision() {
   const decision = decisionPresentation(record);
   const panel = $("review-current-decision");
   panel.className = `current-decision current-decision-${decision.type}`;
-  $("review-current-decision-icon").textContent =
-    decision.type === "accepted"
-      ? "\u2713"
-      : decision.type === "uncertain"
-        ? "?"
-        : decision.type === "no-match"
-          ? "\u00d7"
-          : "";
   $("review-current-decision-title").textContent = decision.title;
   const label = $("review-current-decision-id");
   label.textContent = decision.label || "";
@@ -972,38 +989,69 @@ function renderCurrentDecision() {
   const address = [decision.address, decision.postcode].filter(Boolean).join(" \u00b7 ");
   const addressNode = $("review-current-decision-address");
   addressNode.textContent = address;
-  addressNode.title = address;
   addressNode.hidden = !address;
   const persistence = $("review-current-decision-persistence");
-  persistence.textContent = state.review.saving
-    ? "Saving..."
-    : state.review.saveFailed
-      ? "Save failed"
-      : decision.type === "neutral" && !decision.label
-        ? ""
-        : "\u2713 Saved";
-  persistence.className = state.review.saveFailed
-    ? "current-decision-save-failed"
-    : "current-decision-persistence";
+  persistence.hidden = !decision.decision && !state.review.saveFailed;
+  persistence.textContent = state.review.saveFailed
+    ? "Save failed — decision unchanged"
+    : state.review.saving
+      ? "Saving..."
+      : decision.decision === "imported"
+        ? "From original bundle"
+        : browserStore.eventsUrl
+          ? "Saved to bundle"
+          : "Saved in this session";
+  persistence.classList.toggle("save-failed", state.review.saveFailed);
+  persistence.classList.toggle(
+    "is-saved",
+    Boolean(decision.decision && decision.decision !== "imported" &&
+      !state.review.saving && !state.review.saveFailed),
+  );
 }
-function candidateRow(candidate) {
+function renderCandidateSelection() {
+  const candidate = selectedReviewCandidate();
+  $("review-candidate-selection").hidden = !candidate;
+  for (const row of reviewElements.candidateBody.rows) {
+    const radio = row.querySelector("input");
+    const selected = radio.value === state.review.selectedCandidateLabel;
+    radio.checked = selected;
+    row.classList.toggle("candidate-selected", selected);
+    row.querySelector(".candidate-selection-badge").hidden = !selected;
+  }
+  if (!candidate) return;
+  $("review-selected-candidate").textContent = candidate.canonical_id || candidate.label_id;
+  const rank = $("review-selected-rank");
+  rank.hidden = candidate.rank == null;
+  rank.textContent = `Rank ${candidate.rank}`;
+  const rootLabel = state.review.record.imported_label;
+  const comparison = $("review-root-comparison");
+  const disagrees = Boolean(rootLabel && !candidateMatchesLabel(candidate, rootLabel, true));
+  comparison.classList.toggle("candidate-disagreement", disagrees);
+  comparison.classList.toggle("candidate-agreement", Boolean(rootLabel && !disagrees));
+  comparison.textContent = disagrees
+    ? `Differs from original label: ${rootLabel}`
+    : rootLabel ? "Matches original label" : "No original label";
+}
+function candidateRow(candidate, rootLabel) {
   const row = document.createElement("tr"),
     radio = document.createElement("input"),
     selectCell = document.createElement("td");
   radio.type = "radio";
   radio.name = "review-candidate";
   radio.value = String(candidate.label_id);
-  radio.checked = radio.value === state.review.selectedCandidateLabel;
-  radio.setAttribute("aria-label", `Select candidate ${candidate.rank}`);
+  const id = candidate.canonical_id || candidate.label_id;
+  radio.setAttribute(
+    "aria-label",
+    [`Select candidate ${candidate.rank}, ID ${id}`, candidate.canonical_address].filter(Boolean).join(", "),
+  );
   radio.onchange = () => {
     state.review.selectedCandidateLabel = radio.value;
-    renderReview();
+    renderCandidateSelection();
+    updateReviewAccept();
   };
-  if (candidate.is_model_selection) row.classList.add("candidate-model");
-  if (radio.checked) row.classList.add("candidate-selected");
   const values = [
     candidate.rank,
-    candidate.canonical_id || candidate.label_id,
+    id,
     candidate.canonical_address,
     candidate.canonical_postcode,
     metric(candidate.splink_match_weight),
@@ -1011,7 +1059,6 @@ function candidateRow(candidate) {
     metric(candidate.rerank_adjustment),
     metric(candidate.match_weight),
     metric(candidate.distinguishability),
-    candidate.is_model_selection ? "Selected" : "Not selected",
   ];
   selectCell.append(radio);
   row.append(selectCell);
@@ -1026,10 +1073,17 @@ function candidateRow(candidate) {
       ),
     ),
   );
+  const badges = document.createElement("div");
+  badges.className = "candidate-badges";
+  badges.append(text("span", "Selected for review", "candidate-selection-badge"));
+  if (candidate.is_model_selection) badges.append(text("span", "Model suggestion"));
+  if (candidateMatchesLabel(candidate, rootLabel, true))
+    badges.append(text("span", "Original label"));
+  row.cells[2].append(badges);
   row.onclick = (event) => {
-    if (event.target !== radio) {
-      radio.checked = true;
-      radio.onchange();
+    if (event.target !== radio && !radio.checked) {
+      radio.focus();
+      radio.click();
     }
   };
   return row;
@@ -1041,7 +1095,8 @@ function updateReviewAccept() {
       record &&
       (record.match_stage !== "splink" ? record.resolved_label_id : candidate);
   reviewElements.accept.hidden = !canAccept;
-  const currentDecision = state.review.pendingDecision?.decision || record.current_decision;
+  const pending = state.review.saveFailed ? null : state.review.pendingDecision;
+  const currentDecision = pending?.decision || record.current_decision;
   [["review-no-match", "no_match", "No match"], ["review-uncertain", "uncertain", "Uncertain"]].forEach(
     ([id, decision, label]) => {
       const button = $(id);
@@ -1053,9 +1108,10 @@ function updateReviewAccept() {
   );
   if (!canAccept) return;
   const model = record.match_stage !== "splink" || candidate.is_model_selection;
-  const selected = model
-    ? currentDecision === "accept_model"
-    : currentDecision === "select_candidate";
+  const selected =
+    currentDecision === (model ? "accept_model" : "select_candidate") &&
+    (record.match_stage !== "splink" ||
+      candidateMatchesLabel(candidate, pending?.labelId ?? record.current_label));
   reviewElements.accept.classList.toggle("is-selected", selected);
   reviewElements.accept.setAttribute("aria-pressed", String(selected));
   reviewElements.accept.textContent = selected
@@ -1094,7 +1150,7 @@ async function loadReview(
     api(`/api/review-navigation?${parameters}`).then((navigation) => {
       if (state.review.record?.unique_id !== payload.record.unique_id) return;
       state.review.navigation = navigation;
-      renderReview();
+      renderReviewNavigation(navigation);
       prefetchNextReview(navigation, parameters);
     }).catch((error) => toast(error.message));
   } catch (error) {
@@ -1118,6 +1174,7 @@ let pendingReviewSaves = Promise.resolve();
 function queueReviewSave(payload, displayLabel = null) {
   state.review.pendingDecision = {
     decision: payload.decision,
+    labelId: payload.ukam_label,
     label: displayLabel || payload.ukam_label,
     address: payload.clean_full_address,
     postcode: payload.postcode,
@@ -1143,6 +1200,7 @@ function queueReviewSave(payload, displayLabel = null) {
       el.save.textContent = "Save failed";
       state.review.saveFailed = true;
       renderCurrentDecision();
+      updateReviewAccept();
       toast(error.message);
       throw error;
     },
