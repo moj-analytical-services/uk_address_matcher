@@ -7,22 +7,35 @@
     <link
       rel="icon"
       type="image/png"
-      href="https://raw.githubusercontent.com/moj-analytical-services/uk_address_matcher/main/docs/site/assets/images/icon.png"
+      href="../../../docs/site/assets/images/icon.png"
     />
     <link rel="stylesheet" href="./app.css" />
   </head>
   <body>
-    <header>
+    <header class="app-header">
       <div class="brand">
-        <img
-          src="https://raw.githubusercontent.com/moj-analytical-services/uk_address_matcher/main/docs/site/assets/images/icon.png"
-          alt=""
-        /><strong>UKAM</strong><span>Labelling Tool</span>
+        <img id="brand-icon" alt="" /><strong>UKAM</strong><span>Labelling Tool</span>
       </div>
       <div>
         <span id="bundle-name">Loading bundle...</span
         ><span id="save-status">Session only</span
-        ><button id="download-labels" type="button">Download labels</button>
+        >
+        <label class="header-picker">
+          CSV format
+          <select id="labels-format">
+            <option value="spreadsheet">Spreadsheet</option>
+            <option value="raw">Raw data</option>
+          </select>
+        </label>
+        <button id="download-labels" type="button">Download labels</button>
+        <label class="header-picker">
+          Theme
+          <select id="theme">
+            <option value="system">System</option>
+            <option value="light">Light</option>
+            <option value="dark">Dark</option>
+          </select>
+        </label>
       </div>
     </header>
     <nav>
@@ -305,16 +318,12 @@
             <article class="review-card messy-card">
               <div class="review-card-header messy-card-header">
                 <h2>Messy input record</h2>
-                <a
+                <button
                   id="review-open-map"
                   class="map-link"
-                  href="#"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  title="Open the exact messy address in Google Maps"
-                  aria-label="Open the exact messy address in Google Maps"
-                  ><span class="map-link-icon" aria-hidden="true">&#128205;</span
-                  >Open in Maps</a
+                  type="button"
+                  title="Ask before sharing this address with Google Maps"
+                  >Open in Maps</button
                 >
               </div>
               <dl>
@@ -355,23 +364,44 @@
             <h2>Match summary</h2>
             <dl>
               <div>
-                <dt>Match stage</dt>
+                <dt>
+                  Match stage
+                  <span class="metric-help">
+                    <button type="button" aria-label="About match stage" aria-describedby="help-match-stage">?</button>
+                    <span id="help-match-stage" role="tooltip">The matching step that produced the model suggestion. Rule-based steps do not use Splink scores.</span>
+                  </span>
+                </dt>
                 <dd id="review-stage"></dd>
+                <dd id="review-stage-reason" class="review-stage-reason" hidden></dd>
               </div>
               <div>
-                <dt>Match reason</dt>
-                <dd id="review-reason"></dd>
-              </div>
-              <div>
-                <dt>Final reranked score</dt>
+                <dt>
+                  Final reranked score
+                  <span class="metric-help">
+                    <button type="button" aria-label="About final reranked score" aria-describedby="help-reranked-score">?</button>
+                    <span id="help-reranked-score" role="tooltip">The Splink match weight after reranking adjustments. Higher scores indicate a stronger match; this is not a probability.</span>
+                  </span>
+                </dt>
                 <dd id="review-score"></dd>
               </div>
               <div>
-                <dt>Distinguishability</dt>
+                <dt>
+                  Distinguishability
+                  <span class="metric-help">
+                    <button type="button" aria-label="About distinguishability" aria-describedby="help-distinguishability">?</button>
+                    <span id="help-distinguishability" role="tooltip">The score gap between the top two candidates. A small gap means the runner-up was close. There is no gap to measure with only one candidate.</span>
+                  </span>
+                </dt>
                 <dd id="review-distinguishability"></dd>
               </div>
               <div>
-                <dt>Candidates retained</dt>
+                <dt>
+                  Candidates retained
+                  <span class="metric-help">
+                    <button type="button" aria-label="About candidates retained" aria-describedby="help-candidates-retained">?</button>
+                    <span id="help-candidates-retained" role="tooltip">How many candidates were kept for reranking. A single candidate does not prove the match is correct or that no other address could match.</span>
+                  </span>
+                </dt>
                 <dd id="review-count"></dd>
               </div>
             </dl>
@@ -388,11 +418,20 @@
             <p id="review-no-candidates" class="review-info" hidden>
               No candidates were retained for reranking.
             </p>
+            <div id="review-candidate-selection" class="candidate-selection" hidden>
+              <div class="candidate-selection-main">
+                <span class="candidate-selection-heading">Selected for review</span>
+                <strong id="review-selected-candidate"></strong>
+                <span id="review-selected-rank" class="candidate-rank"></span>
+              </div>
+              <span id="review-root-comparison" class="candidate-comparison" role="status"></span>
+              <p class="candidate-selection-help">Confirm below to save a change.</p>
+            </div>
             <div class="candidate-table-shell">
               <table>
                 <thead>
                   <tr>
-                    <th></th>
+                    <th scope="col">Select</th>
                     <th>Rank</th>
                     <th>Canonical ID</th>
                     <th>Address</th>
@@ -402,7 +441,6 @@
                     <th>Rerank adjustment</th>
                     <th>Final score</th>
                     <th>Dist.</th>
-                    <th>Model</th>
                   </tr>
                 </thead>
                 <tbody id="review-candidate-body"></tbody>
@@ -469,8 +507,8 @@
               <header>
                 <div>
                   <h2>Results</h2>
-                  <p id="canonical-results-status">
-                    Enter a postcode or address value to begin searching.
+                  <p id="canonical-results-status" role="status">
+                    Enter a unique ID, postcode, or address value to begin searching.
                   </p>
                 </div>
                 <strong id="canonical-page-number">Page 1</strong>
@@ -511,26 +549,18 @@
               role="status"
               aria-live="polite"
             >
-              <span
-                id="review-current-decision-icon"
-                class="current-decision-icon"
-                aria-hidden="true"
-              ></span>
-              <div class="current-decision-content">
+              <div class="current-decision-heading">
                 <span class="current-decision-eyebrow">Current decision</span>
+                <span id="review-current-decision-persistence" class="current-decision-persistence"></span>
+              </div>
+              <div class="current-decision-outcome">
                 <strong id="review-current-decision-title"></strong>
                 <span class="current-decision-label">
-                  <span class="current-decision-label-heading">Label</span>
-                  <strong
-                    id="review-current-decision-id"
-                    class="current-decision-id"
-                  ></strong>
+                  <span>Label ID</span>
+                  <strong id="review-current-decision-id"></strong>
                 </span>
-                <div class="current-decision-meta">
-                  <span id="review-current-decision-address"></span>
-                  <span id="review-current-decision-persistence"></span>
-                </div>
               </div>
+              <span id="review-current-decision-address" class="current-decision-address"></span>
             </div>
             <div class="review-footer-divider" aria-hidden="true"></div>
             <div class="review-footer-actions">

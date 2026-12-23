@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import mimetypes
 import re
 import webbrowser
 from importlib.resources import files
 from pathlib import Path
 from urllib.parse import unquote
+
+from .app import WASM_EXTENSION_SOURCES
 
 
 def _static_root() -> Path:
@@ -27,6 +30,11 @@ def _data_url(path: Path) -> str:
     return f"data:{content_type};base64,{encoded}"
 
 
+def _csp_hash(content: str) -> str:
+    digest = hashlib.sha256(content.encode("utf-8")).digest()
+    return f"'sha256-{base64.b64encode(digest).decode('ascii')}'"
+
+
 def _inline_app(static_root: Path) -> str:
     html = (static_root / "index.html").read_text(encoding="utf-8")
     script_match = re.search(
@@ -38,12 +46,29 @@ def _inline_app(static_root: Path) -> str:
 
     script_path = static_root / unquote(script_match.group(1).removeprefix("./"))
     script = script_path.read_text(encoding="utf-8")
-    for asset_path in (static_root / "assets").iterdir():
-        if asset_path.suffix in {".js", ".wasm"} and asset_path.name in script:
-            script = script.replace(asset_path.name, _data_url(asset_path))
+    for asset_name in ("duckdb-mvp.wasm", "duckdb-browser-mvp.worker.js"):
+        reference = f'new URL("{asset_name}",import.meta.url)'
+        if reference not in script:
+            raise ValueError(
+                f"Built labelling app is missing the reference to {asset_name}"
+            )
+        data_url = _data_url(static_root / "assets" / asset_name)
+        script = script.replace(reference, f'new URL("{data_url}")', 1)
     script = script.replace("</script", "<\\/script")
     style_path = static_root / unquote(style_match.group(1).removeprefix("./"))
     style = style_path.read_text(encoding="utf-8")
+    policy = (
+        f"default-src 'none'; script-src {_csp_hash(script)} 'wasm-unsafe-eval'; "
+        f"style-src {_csp_hash(style)}; worker-src data:; "
+        f"connect-src data: {WASM_EXTENSION_SOURCES}; "
+        "img-src data:; base-uri 'none'; form-action 'none'"
+    )
+    html = html.replace(
+        '<meta charset="utf-8" />',
+        f'<meta charset="utf-8" />\n'
+        f'    <meta http-equiv="Content-Security-Policy" content="{policy}" />',
+        1,
+    )
     html = html.replace(
         script_match.group(0),
         f'<script type="module">{script}</script>',

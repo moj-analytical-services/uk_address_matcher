@@ -5,6 +5,7 @@ import errno
 import json
 import mimetypes
 import re
+import secrets
 import webbrowser
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -12,18 +13,29 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Lock
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 import duckdb
 
-from .updates import _normalise_event, apply_labelling_updates
+from .app import WASM_EXTENSION_SOURCES
+from .updates import _load_updates, _normalise_event, apply_labelling_updates
 
 SUPPORTED_DATA_SUFFIXES = {".csv", ".parquet"}
 CANONICAL_PAGE_SIZE = 100
 LABELLED_REVIEW_DATA_FILE = "labelled_review_data.parquet"
 USER_LABEL_COLUMN = "ukam_user_label"
+_LOOPBACK = "127.0.0.1"
+_SESSION_HEADER = "X-UKAM-Session"
+_MAX_EVENT_BYTES = 64 * 1024
+_LOCAL_CSP = (
+    "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; "
+    f"style-src 'self'; connect-src 'self' {WASM_EXTENSION_SOURCES}; "
+    "worker-src 'self'; img-src data:; "
+    "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+)
 _FULL_POSTCODE_PATTERN = re.compile(r"^(?:GIR 0AA|[A-Z][A-HJ-Y]?\d[A-Z\d]? \d[A-Z]{2})$")
 
 
@@ -200,7 +212,7 @@ def _data_files_from_manifest(
     bundle_root: Path,
 ) -> tuple[tuple[Path, ...], dict[str, Any]]:
     manifest_path = bundle_root / "manifest.json"
-    if not manifest_path.is_file():
+    if manifest_path.is_symlink() or not manifest_path.is_file():
         raise FileNotFoundError(f"Bundle manifest not found: {manifest_path}")
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -234,6 +246,8 @@ def _canonical_files(path: str | Path | None) -> tuple[Path, ...]:
         paths = (canonical_path,)
     elif canonical_path.is_dir():
         chunk_dir = canonical_path / "ukam_canonical_addresses_chunks"
+        if chunk_dir.is_symlink():
+            raise ValueError("Canonical chunk directory must not be a symlink")
         if chunk_dir.is_dir():
             paths = tuple(sorted(chunk_dir.glob("*.parquet")))
         else:
@@ -249,6 +263,10 @@ def _canonical_files(path: str | Path | None) -> tuple[Path, ...]:
         raise ValueError(f"No canonical Parquet files found in: {canonical_path}")
     if any(path.suffix.lower() != ".parquet" for path in paths):
         raise ValueError("Canonical address data must be supplied as Parquet files")
+    if any(path.is_symlink() or not path.is_file() for path in paths):
+        raise ValueError(
+            "Canonical address files must be regular Parquet files, not symlinks"
+        )
     return paths
 
 
@@ -270,14 +288,18 @@ def _local_files(
         manifest_path = bundle_root / "manifest.json"
         canonical_data_file = manifest.get("canonical_data_file")
         if canonical_data_file and canonical_address_path is None:
-            bundle_canonical_path = (bundle_root / str(canonical_data_file)).resolve()
+            candidate_path = bundle_root / str(canonical_data_file)
+            bundle_canonical_path = candidate_path.resolve()
             if (
-                not bundle_canonical_path.is_relative_to(bundle_root)
+                candidate_path.is_symlink()
+                or not bundle_canonical_path.is_relative_to(bundle_root)
                 or not bundle_canonical_path.is_file()
             ):
                 raise FileNotFoundError(
                     f"Bundle canonical data file not found: {bundle_canonical_path}"
                 )
+            if bundle_canonical_path.suffix.lower() != ".parquet":
+                raise ValueError("Bundle canonical data must be a Parquet file")
     return LocalLabellingFiles(
         bundle_root,
         manifest_path,
@@ -308,15 +330,15 @@ def _updates_payload(bundle_id: str, events: list[dict[str, Any]]) -> dict[str, 
 
 
 def _read_events(fileset: LocalLabellingFiles) -> list[dict[str, Any]]:
-    if fileset.bundle_root is None:
+    if fileset.bundle_root is None or fileset.manifest_path is None:
         return []
     updates_path = fileset.bundle_root / "labelling_updates.json"
+    if updates_path.is_symlink():
+        raise ValueError("Labelling updates file must not be a symlink")
     if not updates_path.is_file():
         return []
-    payload = json.loads(updates_path.read_text(encoding="utf-8"))
-    if not isinstance(payload, dict) or not isinstance(payload.get("events"), list):
-        raise ValueError(f"Invalid labelling updates file: {updates_path}")
-    return [event for event in payload["events"] if isinstance(event, dict)]
+    manifest = json.loads(fileset.manifest_path.read_text(encoding="utf-8"))
+    return _load_updates(updates_path, str(manifest["bundle_id"]))
 
 
 def _write_events(fileset: LocalLabellingFiles, events: list[dict[str, Any]]) -> None:
@@ -324,12 +346,13 @@ def _write_events(fileset: LocalLabellingFiles, events: list[dict[str, Any]]) ->
         return
     manifest = json.loads((fileset.bundle_root / "manifest.json").read_text())
     updates_path = fileset.bundle_root / "labelling_updates.json"
-    temporary_path = updates_path.with_suffix(".tmp")
-    temporary_path.write_text(
-        json.dumps(_updates_payload(manifest["bundle_id"], events), indent=2) + "\n",
-        encoding="utf-8",
-    )
-    temporary_path.replace(updates_path)
+    with TemporaryDirectory(dir=updates_path.parent) as directory:
+        temporary_path = Path(directory) / updates_path.name
+        temporary_path.write_text(
+            json.dumps(_updates_payload(manifest["bundle_id"], events), indent=2) + "\n",
+            encoding="utf-8",
+        )
+        temporary_path.replace(updates_path)
 
 
 def _materialise_labelled_review(fileset: LocalLabellingFiles) -> None:
@@ -345,7 +368,7 @@ def _materialise_labelled_review(fileset: LocalLabellingFiles) -> None:
     )
 
 
-def _handler_factory(fileset: LocalLabellingFiles, static_root: Path):
+def _handler_factory(fileset: LocalLabellingFiles, static_root: Path, session_token: str):
     local_files: dict[str, Path] = {}
     event_lock = Lock()
     if fileset.manifest_path is not None:
@@ -354,12 +377,36 @@ def _handler_factory(fileset: LocalLabellingFiles, static_root: Path):
             local_files[f"review/{index}{path.suffix}"] = path
         if fileset.bundle_canonical_path is not None:
             local_files["canonical_data.parquet"] = fileset.bundle_canonical_path
-        for index, path in enumerate(fileset.canonical_paths):
-            local_files[f"canonical/{index}{path.suffix}"] = path
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format_string: str, *args: Any) -> None:
             return
+
+        def end_headers(self) -> None:
+            self.send_header("Content-Security-Policy", _LOCAL_CSP)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Cache-Control", "no-store")
+            super().end_headers()
+
+        def _allow_request(self, *, api: bool = True, write: bool = False) -> bool:
+            host = f"{_LOOPBACK}:{self.server.server_address[1]}"
+            if self.headers.get_all("Host") != [host]:
+                self._send(HTTPStatus.FORBIDDEN, {"error": "Invalid local app host"})
+                return False
+            if api:
+                token = self.headers.get(_SESSION_HEADER, "").encode("latin-1")
+                if not secrets.compare_digest(token, session_token.encode("ascii")):
+                    self._send(
+                        HTTPStatus.FORBIDDEN,
+                        {"error": "Open the session URL printed by the labelling tool."},
+                    )
+                    return False
+            if write and self.headers.get_all("Origin") != [f"http://{host}"]:
+                self._send(HTTPStatus.FORBIDDEN, {"error": "Invalid local app origin"})
+                return False
+            return True
 
         def _send(self, status: HTTPStatus, payload: Any) -> None:
             body = json.dumps(payload, default=str).encode("utf-8")
@@ -409,13 +456,7 @@ def _handler_factory(fileset: LocalLabellingFiles, static_root: Path):
                         }
                     ]
                     if fileset.bundle_canonical_path is not None
-                    else [
-                        {
-                            "url": f"/api/local-file/canonical/{index}{path.suffix}",
-                            "name": path.name,
-                        }
-                        for index, path in enumerate(fileset.canonical_paths)
-                    ]
+                    else []
                 ),
                 "canonical_search_url": (
                     "/api/canonical-search"
@@ -450,12 +491,19 @@ def _handler_factory(fileset: LocalLabellingFiles, static_root: Path):
 
         def do_GET(self) -> None:
             parsed = urlparse(self.path)
+            if not self._allow_request(api=parsed.path.startswith("/api/")):
+                return
             if parsed.path == "/api/local-config":
                 self._send(HTTPStatus.OK, self._config())
                 return
             if parsed.path == "/api/events":
-                with event_lock:
-                    self._send(HTTPStatus.OK, {"events": _read_events(fileset)})
+                try:
+                    with event_lock:
+                        events = _read_events(fileset)
+                except ValueError as error:
+                    self._send(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+                else:
+                    self._send(HTTPStatus.OK, {"events": events})
                 return
             if parsed.path == "/api/canonical-search":
                 try:
@@ -475,7 +523,7 @@ def _handler_factory(fileset: LocalLabellingFiles, static_root: Path):
                 if path is None:
                     self.send_error(HTTPStatus.NOT_FOUND)
                 else:
-                    self._send_file(path)
+                    self._send_file(path, "application/octet-stream")
                 return
             relative = unquote(parsed.path.removeprefix("/")) or "index.html"
             path = (static_root / relative).resolve()
@@ -485,11 +533,18 @@ def _handler_factory(fileset: LocalLabellingFiles, static_root: Path):
             self._send_file(path)
 
         def do_POST(self) -> None:
+            if not self._allow_request(write=True):
+                return
             if urlparse(self.path).path != "/api/events":
                 self.send_error(HTTPStatus.NOT_FOUND)
                 return
+            if self.headers.get_content_type() != "application/json":
+                self._send(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "Expected JSON"})
+                return
             try:
                 length = int(self.headers.get("Content-Length", "0"))
+                if not 0 < length <= _MAX_EVENT_BYTES:
+                    raise ValueError("Invalid labelling event body length")
                 event = json.loads(self.rfile.read(length))
                 if not isinstance(event, dict):
                     raise ValueError("Invalid labelling event")
@@ -500,6 +555,8 @@ def _handler_factory(fileset: LocalLabellingFiles, static_root: Path):
             self._send(HTTPStatus.OK, {"saved": True})
 
         def do_DELETE(self) -> None:
+            if not self._allow_request(write=True):
+                return
             if urlparse(self.path).path != "/api/events":
                 self.send_error(HTTPStatus.NOT_FOUND)
                 return
@@ -508,7 +565,11 @@ def _handler_factory(fileset: LocalLabellingFiles, static_root: Path):
                 self._send(HTTPStatus.BAD_REQUEST, {"error": "event_id is required"})
                 return
             with event_lock:
-                events = _read_events(fileset)
+                try:
+                    events = _read_events(fileset)
+                except ValueError as error:
+                    self._send(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+                    return
                 remaining = [
                     event for event in events if event.get("event_id") != event_id
                 ]
@@ -536,10 +597,11 @@ def _launch_labelling_app_beta(
         labelling_bundle_path,
         canonical_address_path,
     )
+    session_token = secrets.token_urlsafe(32)
     server = ThreadingHTTPServer(
-        ("127.0.0.1", port), _handler_factory(fileset, _static_root())
+        (_LOOPBACK, port), _handler_factory(fileset, _static_root(), session_token)
     )
-    url = f"http://127.0.0.1:{server.server_address[1]}/"
+    url = f"http://{_LOOPBACK}:{server.server_address[1]}/#session={session_token}"
     print(f"UKAM labelling tool: {url}", flush=True)  # noqa: T201
     if labelling_bundle_path is None:
         print("Select a labelling bundle from the browser page.", flush=True)  # noqa: T201

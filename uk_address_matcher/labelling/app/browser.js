@@ -257,6 +257,7 @@ export class BrowserLabellingStore {
     this.manifest = manifest;
     this.reviewFiles = Array.isArray(reviewFiles) ? reviewFiles : [reviewFiles];
     this.canonicalFiles = canonicalFiles;
+    this.fetchLocal = options.fetchLocal;
     this.eventsUrl = options.eventsUrl || null;
     this.canonicalSearchUrl = options.canonicalSearchUrl || null;
     this.events = [];
@@ -309,9 +310,9 @@ export class BrowserLabellingStore {
       if (Number(invalidBundleRows[0]?.count || 0))
         throw new Error("The selected review data does not belong to this bundle manifest.");
       if (this.eventsUrl) {
-        const response = await fetch(this.eventsUrl);
-        if (!response.ok) throw new Error("Could not load saved labelling events.");
+        const response = await this.fetchLocal(this.eventsUrl);
         const payload = await response.json();
+        if (!response.ok) throw new Error(payload.error || "Could not load saved labelling events.");
         if (!Array.isArray(payload.events))
           throw new Error("Saved labelling events are not valid.");
         this.events = payload.events;
@@ -354,27 +355,22 @@ export class BrowserLabellingStore {
     await this.queryRows(
       "CREATE TEMP TABLE label_events (event_id VARCHAR, bundle_id VARCHAR, unique_id VARCHAR, decision VARCHAR, ukam_label VARCHAR, clean_full_address VARCHAR, postcode VARCHAR, selected_candidate_rank BIGINT, created_at_utc TIMESTAMPTZ)",
     );
-    for (const event of this.events) {
-      const rank = event.selected_candidate_rank == null ? "NULL" : String(event.selected_candidate_rank);
-      const label = event.ukam_label == null ? "NULL" : sqlString(event.ukam_label);
-      const cleanAddress = event.clean_full_address == null ? "NULL" : sqlString(event.clean_full_address);
-      const postcode = event.postcode == null ? "NULL" : sqlString(event.postcode);
-      await this.queryRows(
-        `INSERT INTO label_events VALUES (${sqlString(event.event_id)}, ${sqlString(event.bundle_id)}, ${sqlString(event.unique_id)}, ${sqlString(event.decision)}, ${label}, ${cleanAddress}, ${postcode}, ${rank}, CAST(${sqlString(event.created_at_utc)} AS TIMESTAMPTZ))`,
-      );
-    }
+    for (const event of this.events) await this.insertEvent(event);
   }
 
   async insertEvent(event) {
-    const rank = event.selected_candidate_rank == null
-      ? "NULL"
-      : String(event.selected_candidate_rank);
-    const label = event.ukam_label == null ? "NULL" : sqlString(event.ukam_label);
-    const cleanAddress = event.clean_full_address == null ? "NULL" : sqlString(event.clean_full_address);
-    const postcode = event.postcode == null ? "NULL" : sqlString(event.postcode);
-    await this.queryRows(
-      `INSERT INTO label_events VALUES (${sqlString(event.event_id)}, ${sqlString(event.bundle_id)}, ${sqlString(event.unique_id)}, ${sqlString(event.decision)}, ${label}, ${cleanAddress}, ${postcode}, ${rank}, CAST(${sqlString(event.created_at_utc)} AS TIMESTAMPTZ))`,
+    const statement = await this.connection.prepare(
+      "INSERT INTO label_events VALUES (?, ?, ?, ?, ?, ?, ?, ?, CAST(? AS TIMESTAMPTZ))",
     );
+    try {
+      await statement.query(
+        event.event_id, event.bundle_id, event.unique_id, event.decision,
+        event.ukam_label, event.clean_full_address, event.postcode,
+        event.selected_candidate_rank, event.created_at_utc,
+      );
+    } finally {
+      await statement.close();
+    }
   }
 
   async deleteEvent(eventId) {
@@ -780,7 +776,7 @@ export class BrowserLabellingStore {
     try {
       await this.deleteEvent(event.event_id);
       if (this.eventsUrl) {
-        const response = await fetch(
+        const response = await this.fetchLocal(
           `${this.eventsUrl}?event_id=${encodeURIComponent(event.event_id)}`,
           { method: "DELETE" },
         );
@@ -799,7 +795,7 @@ export class BrowserLabellingStore {
   }
 
   async persistEvent(event) {
-    const response = await fetch(this.eventsUrl, {
+    const response = await this.fetchLocal(this.eventsUrl, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(event),
@@ -824,7 +820,7 @@ export class BrowserLabellingStore {
     if (this.canonicalSearchUrl) {
       const url = new URL(this.canonicalSearchUrl, location.href);
       url.search = parameters.toString();
-      const response = await fetch(url);
+      const response = await this.fetchLocal(url);
       const payload = await response.json();
       if (!response.ok) throw new Error(payload.error || "Canonical search failed.");
       return payload;
@@ -869,11 +865,15 @@ export class BrowserLabellingStore {
     return { page, page_size: PAGE_SIZE, has_previous: page > 1, has_next: rows.length > PAGE_SIZE, unique_id_query: uniqueId, postcode, address_query: address, additional_canonical_columns: this.canonical.additional, rows: rows.slice(0, PAGE_SIZE) };
   }
 
-  async downloadLabels() {
+  async downloadLabels(forSpreadsheet) {
     const rows = await this.queryRows(
       `${this.baseReviewCte()} SELECT unique_id, CAST(messy_address AS VARCHAR) AS address_name, CAST(current_label AS VARCHAR) AS ukam_label, current_label IS NOT NULL AS label_available FROM base ORDER BY unique_id`,
     );
-    const csvValue = (value) => `"${String(value ?? "").replaceAll('"', '""')}"`;
+    const csvValue = (value) => {
+      const cell = String(value ?? "");
+      const prefix = forSpreadsheet && /^(?:[\t\r\n]|\s*[=+\-@＝＋－＠])/.test(cell) ? "'" : "";
+      return `"${prefix}${cell.replaceAll('"', '""')}"`;
+    };
     const lines = [
       ["unique_id", "address_name", "ukam_label", "label_available"],
       ...rows.map((row) => [
@@ -886,7 +886,7 @@ export class BrowserLabellingStore {
     const blob = new Blob([lines.join("\r\n") + "\r\n"], { type: "text/csv;charset=utf-8" });
     const link = document.createElement("a");
     link.href = URL.createObjectURL(blob);
-    link.download = `${this.manifest.bundle_id}-labels.csv`;
+    link.download = `${this.manifest.bundle_id}-labels${forSpreadsheet ? "" : "-raw"}.csv`;
     link.click();
     URL.revokeObjectURL(link.href);
   }

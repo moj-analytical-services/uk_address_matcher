@@ -3,18 +3,25 @@ from __future__ import annotations
 import errno
 import json
 from http.client import HTTPConnection
+from io import BytesIO
 from pathlib import Path
 from threading import Thread
+from types import SimpleNamespace
 
 import duckdb
+import pytest
 
 from tests.labelling.test_updates import create_test_bundle
 from uk_address_matcher.labelling.server import (
     _canonical_files,
     _handler_factory,
     _local_files,
+    _read_events,
     _write_body,
+    _write_events,
 )
+
+SESSION_TOKEN = "test-session"
 
 
 def request(server, method: str, path: str, body: dict[str, object] | None = None):
@@ -24,7 +31,11 @@ def request(server, method: str, path: str, body: dict[str, object] | None = Non
         method,
         path,
         body=payload,
-        headers={"Content-Type": "application/json"} if payload else {},
+        headers={
+            "X-UKAM-Session": SESSION_TOKEN,
+            "Origin": f"http://127.0.0.1:{server.server_port}",
+            "Content-Type": "application/json",
+        },
     )
     response = connection.getresponse()
     result = response.status, json.loads(response.read())
@@ -49,7 +60,7 @@ def test_local_file_server_streams_complete_file(tmp_path: Path) -> None:
 
     server = ThreadingHTTPServer(
         ("127.0.0.1", 0),
-        _handler_factory(_local_files(None, None), static),
+        _handler_factory(_local_files(None, None), static, SESSION_TOKEN),
     )
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -104,7 +115,9 @@ def test_local_canonical_search_projects_required_columns(tmp_path: Path) -> Non
     from http.server import ThreadingHTTPServer
 
     fileset = _local_files(None, canonical_file)
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _handler_factory(fileset, static))
+    server = ThreadingHTTPServer(
+        ("127.0.0.1", 0), _handler_factory(fileset, static, SESSION_TOKEN)
+    )
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -159,18 +172,15 @@ def test_local_canonical_parquet_enables_native_search(tmp_path: Path) -> None:
     from http.server import ThreadingHTTPServer
 
     fileset = _local_files(bundle, canonical_root)
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _handler_factory(fileset, static))
+    server = ThreadingHTTPServer(
+        ("127.0.0.1", 0), _handler_factory(fileset, static, SESSION_TOKEN)
+    )
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
         status, config = request(server, "GET", "/api/local-config")
         assert status == 200
-        assert config["canonical_urls"] == [
-            {
-                "url": "/api/local-file/canonical/0.parquet",
-                "name": "ukam_canonical_addresses.parquet",
-            }
-        ]
+        assert config["canonical_urls"] == []
         assert config["canonical_search_url"] == "/api/canonical-search"
         status, payload = request(server, "GET", "/api/canonical-search?postcode=E1+1AA")
         assert status == 200
@@ -226,7 +236,7 @@ def test_local_launcher_prefers_bundle_canonical_lookup(tmp_path: Path) -> None:
 
     server = ThreadingHTTPServer(
         ("127.0.0.1", 0),
-        _handler_factory(_local_files(bundle, None), static),
+        _handler_factory(_local_files(bundle, None), static, SESSION_TOKEN),
     )
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -260,7 +270,9 @@ def test_local_launcher_persists_events_without_applying_input_dataset(
     static.mkdir()
     (static / "index.html").write_text("<!doctype html>", encoding="utf-8")
     fileset = _local_files(bundle, None)
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _handler_factory(fileset, static))
+    server = ThreadingHTTPServer(
+        ("127.0.0.1", 0), _handler_factory(fileset, static, SESSION_TOKEN)
+    )
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -382,7 +394,8 @@ def test_local_launcher_serves_chunked_review_bundle(tmp_path: Path) -> None:
     from http.server import ThreadingHTTPServer
 
     server = ThreadingHTTPServer(
-        ("127.0.0.1", 0), _handler_factory(_local_files(bundle, None), static)
+        ("127.0.0.1", 0),
+        _handler_factory(_local_files(bundle, None), static, SESSION_TOKEN),
     )
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -414,7 +427,9 @@ def test_local_launcher_without_bundle_keeps_file_picker_available(
     static.mkdir()
     (static / "index.html").write_text("<!doctype html>", encoding="utf-8")
     fileset = _local_files(None, None)
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _handler_factory(fileset, static))
+    server = ThreadingHTTPServer(
+        ("127.0.0.1", 0), _handler_factory(fileset, static, SESSION_TOKEN)
+    )
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -425,3 +440,114 @@ def test_local_launcher_without_bundle_keeps_file_picker_available(
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "headers", "status"),
+    [
+        ("GET", "/api/local-file/review/0.parquet", {}, 403),
+        ("GET", "/api/events", {"X-UKAM-Session": "incorrect"}, 403),
+        ("GET", "/api/local-config", {"X-UKAM-Session": SESSION_TOKEN}, 200),
+        (
+            "GET",
+            "/api/local-config",
+            {"X-UKAM-Session": SESSION_TOKEN, "Host": "example.invalid"},
+            403,
+        ),
+        ("DELETE", "/api/events", {"X-UKAM-Session": SESSION_TOKEN}, 403),
+        (
+            "POST",
+            "/api/events",
+            {"X-UKAM-Session": SESSION_TOKEN, "Origin": "http://example.invalid"},
+            403,
+        ),
+        (
+            "POST",
+            "/api/events",
+            {"X-UKAM-Session": SESSION_TOKEN, "Origin": "http://127.0.0.1:8765"},
+            415,
+        ),
+        (
+            "GET",
+            "/api/local-file/canonical/0.parquet",
+            {"X-UKAM-Session": SESSION_TOKEN},
+            404,
+        ),
+    ],
+)
+def test_local_request_boundary(
+    tmp_path: Path, method: str, path: str, headers: dict[str, str], status: int
+) -> None:
+    bundle = create_test_bundle(tmp_path / "bundle")
+    canonical = tmp_path / "canonical.parquet"
+    canonical.touch()
+    fileset = _local_files(bundle, canonical)
+    handler = _handler_factory(fileset, tmp_path, SESSION_TOKEN)
+    request_handler = handler.__new__(handler)
+    request_handler.server = SimpleNamespace(server_address=("127.0.0.1", 8765))
+    request_handler.client_address = ("127.0.0.1", 12345)
+    wire_headers = {"Host": "127.0.0.1:8765", **headers}
+    encoded_headers = "".join(
+        f"{key}: {value}\r\n" for key, value in wire_headers.items()
+    )
+    request_handler.rfile = BytesIO(
+        f"{method} {path} HTTP/1.1\r\n{encoded_headers}\r\n".encode()
+    )
+    request_handler.wfile = BytesIO()
+
+    request_handler.handle_one_request()
+
+    response = request_handler.wfile.getvalue()
+    assert response.split(b" ", 2)[1] == str(status).encode()
+    assert b"X-Content-Type-Options: nosniff\r\n" in response
+    assert b"Cache-Control: no-store\r\n" in response
+    assert not (bundle / "labelling_updates.json").exists()
+
+
+def test_local_event_files_are_validated_and_written_without_following_temp_symlink(
+    tmp_path: Path,
+) -> None:
+    bundle = create_test_bundle(tmp_path / "bundle")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("unchanged", encoding="utf-8")
+    (bundle / "labelling_updates.tmp").symlink_to(outside)
+    fileset = _local_files(bundle, None)
+
+    _write_events(fileset, [])
+
+    assert outside.read_text(encoding="utf-8") == "unchanged"
+    assert _read_events(fileset) == []
+    _write_events(
+        fileset,
+        [
+            {
+                "event_id": "event-1",
+                "bundle_id": "bundle-1",
+                "unique_id": "messy-1",
+                "decision": "accept_model",
+                "selected_candidate_rank": "not an integer",
+                "created_at_utc": "2026-08-19T12:00:00Z",
+            }
+        ],
+    )
+    with pytest.raises(ValueError, match="selected_candidate_rank must be an integer"):
+        _read_events(fileset)
+
+
+def test_local_canonical_paths_reject_symlinks_and_active_content(tmp_path: Path) -> None:
+    canonical = tmp_path / "canonical"
+    canonical.mkdir()
+    outside = tmp_path / "outside.parquet"
+    outside.touch()
+    (canonical / "data.parquet").symlink_to(outside)
+    with pytest.raises(ValueError, match="not symlinks"):
+        _canonical_files(canonical)
+
+    bundle = create_test_bundle(tmp_path / "bundle")
+    (bundle / "canonical.html").touch()
+    manifest_path = bundle / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["canonical_data_file"] = "canonical.html"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="must be a Parquet file"):
+        _local_files(bundle, None)
