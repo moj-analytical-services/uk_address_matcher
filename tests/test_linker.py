@@ -413,6 +413,21 @@ def test_packaged_name_agreement_comparison_has_merged_levels():
     [
         pytest.param({}, "Whole input phrase after extra canonical words", id="whole"),
         pytest.param(
+            {"clean_full_address_l": "WEST FABLE HUT QUILL ROAD"},
+            None,
+            id="unnumbered-terminal-phrase",
+        ),
+        pytest.param(
+            {
+                "clean_full_address_l": "ZORVIA 27 QUILL ROAD",
+                "clean_full_address_r": "27 QUILL ROAD",
+                "numeric_tokens_l": ["27"],
+                "numeric_tokens_r": ["27"],
+            },
+            "Whole input phrase after extra canonical words",
+            id="numbered-terminal-phrase",
+        ),
+        pytest.param(
             {"clean_full_address_l": "FABLE HUT QUILL ROAD NORTHVALE"},
             None,
             id="trailing-locality-only",
