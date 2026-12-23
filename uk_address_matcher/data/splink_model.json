@@ -1527,6 +1527,14 @@
           "u_probability": 0.1848725119680131
         },
         {
+          "sql_condition": "postcode_l = postcode_r\nAND len(clean_full_address_tokens_r) >= 3\nAND contains(' ' || clean_full_address_l || ' ', ' ' || clean_full_address_r || ' ')\nAND NOT starts_with(clean_full_address_l, clean_full_address_r || ' ')\nAND clean_full_address_l <> clean_full_address_r\nAND numeric_tokens_l = numeric_tokens_r\nAND has_flat_indicator_l IS FALSE AND has_flat_indicator_r IS FALSE\nAND sub_premise_role_l IS NULL AND sub_premise_role_r IS NULL\nAND business_unit_type_l IS NULL AND business_unit_type_r IS NULL",
+          "label_for_charts": "Whole input phrase after extra canonical words",
+          "m_probability": 0.5,
+          "u_probability": 0.0078125,
+          "fix_m_probability": true,
+          "fix_u_probability": true
+        },
+        {
           "sql_condition": "CASE WHEN (lk_eligible_r IS TRUE AND postcode_l=postcode_r\nAND coalesce(map_extract_value(lk_level_by_alias_r,ukam_address_id_l::VARCHAR),0)>=3) THEN (CASE WHEN (CASE WHEN name_words_l[1]=name_words_r[1] THEN TRUE WHEN jaro_winkler_similarity(name_words_l[1],name_words_r[1])>=0.85 THEN jaro_winkler_similarity(left(array_to_string(name_words_l,''),24),left(array_to_string(name_words_r,''),24))>=0.85 ELSE FALSE END) THEN TRUE ELSE coalesce((list_bool_or(list_transform(range(1,5), lambda i: jaro_winkler_similarity(array_to_string(name_words_r[1:3],''),array_to_string(name_words_l[i:i+2],''))>=0.9))),false) END) ELSE FALSE END",
           "label_for_charts": "Shifted prefix or partial agreement; local name support",
           "m_probability": 0.5896549926990093,
