@@ -173,6 +173,26 @@ def test_apply_updates_can_create_a_label_column_and_output_parquet(
         connection.close()
 
 
+def test_apply_updates_replaces_output_link_without_overwriting_target(
+    tmp_path: Path,
+) -> None:
+    bundle = create_test_bundle(tmp_path / "bundle")
+    input_file = tmp_path / "input.csv"
+    input_file.write_text("unique_id\nmessy-1\nmessy-2\n", encoding="utf-8")
+    updates = tmp_path / "updates.json"
+    write_updates(updates, [])
+    output = bundle / "labelled_review_data.parquet"
+    output.symlink_to(input_file)
+
+    written_path, _ = apply_labelling_updates(
+        bundle, updates, input_file, output_path=output
+    )
+
+    assert written_path == output
+    assert not output.is_symlink()
+    assert input_file.read_text(encoding="utf-8") == "unique_id\nmessy-1\nmessy-2\n"
+
+
 def test_apply_updates_reads_chunked_review_bundle(tmp_path: Path) -> None:
     bundle = create_test_bundle(tmp_path / "bundle")
     source = bundle / "review_data.parquet"
