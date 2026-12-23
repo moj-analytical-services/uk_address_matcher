@@ -397,6 +397,7 @@ def test_packaged_name_agreement_comparison_has_merged_levels():
         "Strong agreement; local name support",
         "Strong agreement; same postcode without local name support",
         "Strong agreement; different or missing postcode",
+        "Whole input phrase after extra canonical words",
         "Shifted prefix or partial agreement; local name support",
         "Shifted prefix or partial agreement; same postcode without local name support",
         "Shifted prefix or partial agreement; different or missing postcode",
@@ -405,6 +406,128 @@ def test_packaged_name_agreement_comparison_has_merged_levels():
         "Role-normalised partial name agreement; different or missing postcode",
         "Weak name agreement; different or missing postcode",
     ]
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [
+        pytest.param({}, "Whole input phrase after extra canonical words", id="whole"),
+        pytest.param(
+            {"clean_full_address_l": "WEST FABLE HUT QUILL ROAD"},
+            None,
+            id="unnumbered-terminal-phrase",
+        ),
+        pytest.param(
+            {
+                "clean_full_address_l": "ZORVIA 27 QUILL ROAD",
+                "clean_full_address_r": "27 QUILL ROAD",
+                "numeric_tokens_l": ["27"],
+                "numeric_tokens_r": ["27"],
+            },
+            "Whole input phrase after extra canonical words",
+            id="numbered-terminal-phrase",
+        ),
+        pytest.param(
+            {"clean_full_address_l": "FABLE HUT QUILL ROAD NORTHVALE"},
+            None,
+            id="trailing-locality-only",
+        ),
+        pytest.param(
+            {"clean_full_address_l": "ZORVIA UNFABLE HUT QUILL ROAD NORTHVALE"},
+            None,
+            id="partial-token",
+        ),
+        pytest.param({"clean_full_address_r": "QUILL ROAD"}, None, id="two-tokens"),
+        pytest.param({"numeric_tokens_l": ["1"]}, None, id="different-numbers"),
+        pytest.param({"has_flat_indicator_l": True}, None, id="canonical-flat"),
+        pytest.param({"has_flat_indicator_r": True}, None, id="input-flat"),
+        pytest.param({"has_flat_indicator_r": None}, None, id="unknown-flat-flag"),
+        pytest.param({"business_unit_type_l": "UNIT"}, None, id="canonical-unit"),
+        pytest.param({"business_unit_type_r": "UNIT"}, None, id="input-unit"),
+        pytest.param({"sub_premise_role_l": "FLAT"}, None, id="canonical-role"),
+        pytest.param({"sub_premise_role_r": "FLAT"}, None, id="input-role"),
+        pytest.param({"postcode_r": None}, None, id="missing-postcode"),
+        pytest.param({"postcode_r": "AB1 2CE"}, None, id="different-postcode"),
+        pytest.param(
+            {
+                "clean_full_address_l": "FABLE HUT QUILL ROAD",
+                "clean_full_address_r": "ZORVIA FABLE HUT QUILL ROAD NORTHVALE",
+            },
+            None,
+            id="reversed",
+        ),
+        pytest.param(
+            {"name_words_l_override": []},
+            "No usable name words",
+            id="null-level-priority",
+        ),
+        pytest.param(
+            {"name_words_l_override": ["FABLE", "HUT", "QUILL", "ROAD"]},
+            "Strong agreement; same postcode without local name support",
+            id="strong-level-priority",
+        ),
+    ],
+)
+def test_whole_input_phrase_name_agreement(duck_con, overrides, expected):
+    comparison = next(
+        comparison
+        for comparison in _get_model_settings_dict()["comparisons"]
+        if comparison["output_column_name"] == "name_agreement"
+    )
+    levels = comparison["comparison_levels"]
+    whole_phrase = "Whole input phrase after extra canonical words"
+    trial_condition = next(
+        level["sql_condition"]
+        for level in levels
+        if level["label_for_charts"] == whole_phrase
+    )
+    columns = {
+        "clean_full_address_l": "ZORVIA FABLE HUT QUILL ROAD NORTHVALE",
+        "clean_full_address_r": "FABLE HUT QUILL ROAD",
+        "postcode_l": "AB1 2CD",
+        "postcode_r": "AB1 2CD",
+        "numeric_tokens_l": [],
+        "numeric_tokens_r": [],
+        "has_flat_indicator_l": False,
+        "has_flat_indicator_r": False,
+        "sub_premise_role_l": None,
+        "sub_premise_role_r": None,
+        "business_unit_type_l": None,
+        "business_unit_type_r": None,
+        "name_words_l_override": None,
+    }
+    columns.update(overrides)
+
+    def selected_level(*, include_trial: bool) -> tuple[bool, str]:
+        branches = " ".join(
+            f"WHEN ({level['sql_condition']}) THEN {index}"
+            for index, level in enumerate(levels)
+            if level["sql_condition"] != "ELSE"
+            and (include_trial or level["label_for_charts"] != whole_phrase)
+        )
+        ((eligible, level_index),) = duck_con.sql(
+            f"""
+            SELECT ({trial_condition}) IS TRUE, CASE {branches} ELSE {len(levels) - 1} END
+            FROM (
+                SELECT *,
+                    string_split(clean_full_address_r, ' ')
+                        AS clean_full_address_tokens_r,
+                    clean_full_address_tokens_r AS name_words_r,
+                    coalesce(name_words_l_override,
+                             string_split(clean_full_address_l, ' ')) AS name_words_l,
+                    FALSE AS lk_eligible_r, MAP {{}} AS lk_level_by_alias_r,
+                    1 AS ukam_address_id_l, []::VARCHAR[] AS role_name_words_l,
+                    []::VARCHAR[] AS role_name_words_r
+                FROM (SELECT {", ".join(f"${key} AS {key}" for key in columns)})
+            )
+            """,
+            params=columns,
+        ).fetchall()
+        return eligible, levels[level_index]["label_for_charts"]
+
+    eligible, label = selected_level(include_trial=True)
+    assert eligible is (expected is not None)
+    assert label == (expected if eligible else selected_level(include_trial=False)[1])
 
 
 def test_packaged_inferred_road_comparison_rewards_agreement():
