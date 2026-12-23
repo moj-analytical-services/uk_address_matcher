@@ -598,7 +598,15 @@ def test_unseen_initials_use_only_unknown_keys(duck_con):
                string_split(original_address_concat, ' ') AS clean_full_address_tokens
     """)
     evidence = _with_unseen_words(
-        duck_con, source, duck_con.sql("SELECT 'ROAD' AS token")
+        duck_con,
+        source,
+        duck_con.sql("""
+            SELECT token, rel_freq FROM (VALUES
+                ('ROAD', 0.3::DOUBLE),
+                ('SINGLE', 0.01::DOUBLE),
+                ('OTHER', 0.69::DOUBLE)
+            ) AS vocabulary(token, rel_freq)
+        """),
     )
     comparison = next(
         c
@@ -614,6 +622,37 @@ def test_unseen_initials_use_only_unknown_keys(duck_con):
     )
     assert pair.project(f"list_sort(_unseen_r.keys), {conditions}").fetchall() == [
         (["CCN", "DOWNIING"], True, True)
+    ]
+
+
+def test_unseen_token_frequency_cutoff_uses_twenty_occurrences(duck_con):
+    source = duck_con.sql("""
+        SELECT 1 AS ukam_address_id, 'CCN COMMON' AS original_address_concat,
+               ['CCN', 'COMMON'] AS clean_full_address_tokens
+    """)
+    vocabulary = duck_con.sql("""
+        SELECT token, rel_freq FROM (VALUES
+            ('SINGLE', 1.0 / 463583460),
+            ('CCN', 12.0 / 463583460),
+            ('COMMON', 20.0 / 463583460),
+            ('OTHER', 1.0 - 33.0 / 463583460)
+        ) AS vocabulary(token, rel_freq)
+    """)
+
+    evidence = _with_unseen_words(duck_con, source, vocabulary)
+    comparison = next(
+        c
+        for c in _get_model_settings_dict()["comparisons"]
+        if c["output_column_name"] == "unseen_token_evidence"
+    )
+    acronym_condition = comparison["comparison_levels"][1]["sql_condition"]
+    pair = evidence.project(
+        "_unseen AS _unseen_r, "
+        "['CAMDEN', 'COMMUNITY', 'NURSERY'] AS clean_full_address_tokens_l"
+    )
+
+    assert pair.project(f"list_sort(_unseen_r.keys), {acronym_condition}").fetchall() == [
+        (["CCN"], True)
     ]
 
 
