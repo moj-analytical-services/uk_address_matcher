@@ -4,6 +4,7 @@ from functools import lru_cache
 from importlib.resources import files
 from typing import TYPE_CHECKING, Literal
 
+from uk_address_matcher.cleaning.local_keys import _premises_suffix_sql
 from uk_address_matcher.cleaning.pipelines import _classify_numericless
 from uk_address_matcher.post_linkage.distinguishing_features.premise_guard import (
     _premise_conflicts_sql,
@@ -146,7 +147,33 @@ def _apply_learned_acceptance(
     adjusted: duckdb.DuckDBPyRelation,
     raw: duckdb.DuckDBPyRelation,
     profile: Literal["balanced", "precision"],
+    *,
+    canonical: duckdb.DuckDBPyRelation | None = None,
 ) -> duckdb.DuckDBPyRelation:
+    recovery = ""
+    if (
+        profile == "balanced"
+        and canonical is not None
+        and "classificationcode" in canonical.columns
+    ):
+        recovery = f"""
+            OR proposals.id IN (
+                WITH premises_inputs AS (
+                    SELECT p.id, a.postcode_r AS postcode, a.clean_full_address_r
+                        AS clean_full_address
+                    FROM proposals p
+                    JOIN accepted w ON w.ukam_address_id_r = p.id
+                    JOIN adjusted a ON a.ukam_address_id_r = p.id
+                        AND a.ukam_address_id_l = w.ukam_address_id_l
+                    WHERE p.status = 'scored' AND p.balanced_uprn IS NULL
+                        AND p.weight >= 8 AND w.distinguishability >= 8
+                        AND a.postcode_l = a.postcode_r AND a.postcode_r <> ''
+                ), support AS ({_premises_suffix_sql(canonical)})
+                SELECT s.id FROM support s
+                JOIN accepted w ON w.ukam_address_id_r = s.id AND w.unique_id_l = s.uprn
+                WHERE s.is_venue
+            )
+        """
     return con.sql(f"""
         WITH accepted AS MATERIALIZED ({accepted.sql_query()}),
         cases AS (
@@ -166,6 +193,6 @@ def _apply_learned_acceptance(
         WHERE CASE
             WHEN proposals.status = 'missing or invalid score'
             THEN error('Missing model evidence for eligible reports')
-            ELSE proposals.{profile}_uprn IS NOT NULL
+            ELSE proposals.{profile}_uprn IS NOT NULL {recovery}
         END
     """)

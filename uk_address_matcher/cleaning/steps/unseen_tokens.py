@@ -6,13 +6,21 @@ if TYPE_CHECKING:
     from duckdb import DuckDBPyConnection, DuckDBPyRelation
 
 
+# 20 occurrences in the prepared NGD corpus of 463,583,460 token occurrences.
+_UNSEEN_TOKEN_REL_FREQ_CUTOFF = 20 / 463_583_460
+
+
 def _with_unseen_words(
     con: DuckDBPyConnection, messy: DuckDBPyRelation, vocabulary: DuckDBPyRelation
 ) -> DuckDBPyRelation:
     raw_column = "original_address_concat"
     raw = raw_column if raw_column in messy.columns else "NULL"
     return con.sql(f"""
-        WITH missing AS (
+        WITH common_vocabulary AS (
+            SELECT token
+            FROM vocabulary
+            WHERE rel_freq >= {_UNSEEN_TOKEN_REL_FREQ_CUTOFF}
+        ), missing AS (
             SELECT ukam_address_id, struct_pack(
                 keys := list(DISTINCT token), raw := any_value(raw)
             ) AS _unseen
@@ -26,7 +34,7 @@ def _with_unseen_words(
                     )) AS token
                 FROM messy
             )
-            ANTI JOIN vocabulary USING (token)
+            ANTI JOIN common_vocabulary USING (token)
             WHERE regexp_full_match(token, '[A-Z]{{3,}}')
             GROUP BY ukam_address_id
         )

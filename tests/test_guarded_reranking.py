@@ -586,6 +586,52 @@ def test_splink_stage_materialises_adjusted_scores_for_acceptance(
     assert final_score == improved_score
 
 
+@pytest.mark.parametrize(
+    "classification,profile,expected",
+    [
+        ("CC04", "balanced", "a"),
+        ("RD02", "balanced", None),
+        (None, "balanced", None),
+        ("CC04", "precision", None),
+    ],
+)
+def test_premises_recovery_preserves_the_original_winner(
+    classification: str | None,
+    profile: Literal["balanced", "precision"],
+    expected: str | None,
+) -> None:
+    with duckdb.connect() as con:
+        canonical = con.sql("""
+            SELECT * FROM (VALUES
+                ('a', 'FALLOW HALL MARKET PLACE GREEN VALE', 'ZZ1 1ZZ'),
+                ('b', 'OLD HALL HOTEL MARKET PLACE GREEN VALE', 'ZZ1 1ZZ'),
+                ('c', 'TOWN LIBRARY MARKET PLACE GREEN VALE', 'ZZ1 1ZZ'),
+                ('d', 'GARDEN HOUSE MARKET PLACE GREEN VALE', 'ZZ1 1ZZ')
+            ) AS addresses(unique_id, address_concat, postcode)
+        """)
+        if classification is not None:
+            canonical = canonical.project(f"*, '{classification}' AS classificationcode")
+        messy = con.sql("""
+            SELECT 'm' AS unique_id, 'ZZ1 1ZZ' AS postcode,
+                'HAPPY KIDS NURSERY LIMITED, FALLOW HALL MARKET PLACE GREEN VALE'
+                    AS address_concat
+        """)
+        stage = SplinkStage(acceptance_profile=profile)
+        with AddressMatcher(
+            canonical_addresses=canonical,
+            addresses_to_match=messy,
+            con=con,
+            stages=[stage],
+            show_progress="off",
+        ).match() as result:
+            assert stage.best_matches_table is not None
+            best = con.table(stage.best_matches_table).filter("candidate_rank = 1")
+            assert best.project("unique_id_l").fetchall() == [("a",)]
+            assert result.matches().project("canonical_address_id").fetchall() == [
+                (expected,)
+            ]
+
+
 def test_numericless_flag_is_internal_to_cleaned_messy_data() -> None:
     with duckdb.connect() as con:
         canonical = con.sql("""

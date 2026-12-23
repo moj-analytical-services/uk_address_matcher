@@ -121,6 +121,29 @@ def test_filter_conwy_to_canonical_preserves_repeated_rows(
     ]
 
 
+def test_mid_sussex_keeps_all_property_and_address_lines(tmp_path, monkeypatch):
+    source = tmp_path / "mid_sussex_business_rates.csv"
+    source.write_text(
+        "Property Reference,UPRN,Post Code,Property Name 1,Property Name 2,"
+        "Address 1,Address 2,Address 3,Address 4\n"
+        "A,101,AB1 2CD,Example Co,West Hall,Market Lane,Lower End,Testville,County\n"
+        "B,102,AB2 3CD,NULL,,,,Testville,County\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("UKAM_MID_SUSSEX_DATA_PATH", str(tmp_path))
+    with duckdb.connect() as con:
+        rows = load_dataset(con, dataset_key="mid_sussex").order("unique_id").fetchall()
+    assert rows == [
+        (
+            "A",
+            "example co west hall market lane lower end testville county",
+            "101",
+            "AB12CD",
+        ),
+        ("B", "testville county", "102", "AB23CD"),
+    ]
+
+
 def test_resolve_dataset_selection_errors_on_unknown() -> None:
     with pytest.raises(ValueError):
         resolve_dataset_selection(["hackney", "unknown_dataset"])

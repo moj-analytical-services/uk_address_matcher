@@ -600,6 +600,28 @@
           "disable_tf_exact_match_detection": true
         },
         {
+          "sql_condition": "postcode_l = postcode_r AND len(numeric_tokens_l) = 1 AND len(list_distinct(numeric_tokens_r)) = 1 AND regexp_full_match(numeric_tokens_r[1], '[0-9]+') AND numeric_tokens_l[1] = numeric_tokens_r[1] AND numeric_token_1_l = numeric_token_1_r",
+          "label_for_charts": "Exact plain property number",
+          "m_probability": 243.4267760965992,
+          "u_probability": 1,
+          "fix_m_probability": true,
+          "fix_u_probability": true,
+          "tf_adjustment_column": "numeric_token_1",
+          "tf_adjustment_weight": 0.1,
+          "disable_tf_exact_match_detection": true
+        },
+        {
+          "sql_condition": "postcode_l = postcode_r AND len(numeric_tokens_l) = 1 AND len(list_distinct(numeric_tokens_r)) = 1 AND regexp_full_match(numeric_tokens_r[1], '[0-9]+') AND regexp_full_match(numeric_tokens_l[1], '[0-9]+[A-Z]') AND left(numeric_tokens_l[1], len(numeric_tokens_l[1])-1) = numeric_tokens_r[1]",
+          "label_for_charts": "Bare number versus letter suffix",
+          "m_probability": 60.8566940241498,
+          "u_probability": 1,
+          "fix_m_probability": true,
+          "fix_u_probability": true,
+          "tf_adjustment_column": "numeric_token_1",
+          "tf_adjustment_weight": 0.1,
+          "disable_tf_exact_match_detection": true
+        },
+        {
           "sql_condition": "(\"numeric_token_1_l\" = \"numeric_token_1_r\") OR (NULLIF(REGEXP_EXTRACT(numeric_token_1_l, '\\d+'), '') = NULLIF(REGEXP_EXTRACT(numeric_token_1_r, '\\d+'), ''))",
           "label_for_charts": "Exact primary token or matching numeric part",
           "m_probability": 121.7133880482996,

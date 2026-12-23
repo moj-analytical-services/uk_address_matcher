@@ -176,6 +176,7 @@ class SplinkStage(MatchingStage):
         workspace = ExitStack()
         try:
             source_context = _source_context(con, df_unmatched)
+            canonical_addresses = df_canonical
             if self._local_keys_enabled:
                 workspace.enter_context(_local_key_workspace(con))
                 df_unmatched, df_canonical = add_local_key_features(
@@ -380,6 +381,7 @@ class SplinkStage(MatchingStage):
                     evidence,
                     raw_prediction_ddb,
                     self.acceptance_profile,
+                    canonical=canonical_addresses,
                 )
             audit_columns = "".join(
                 f", {column}"

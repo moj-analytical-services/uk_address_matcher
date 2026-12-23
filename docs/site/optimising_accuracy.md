@@ -224,6 +224,11 @@ With the bundled model, precision can leave an address unmatched that
 balanced would match, but it never substitutes a different property.
 Matches already made by earlier stages are unaffected.
 
+Balanced can also accept a previously rejected first choice when an extra
+organisation name precedes a complete, unique commercial or worship address
+at the same postcode. This requires OS classification data and a strong lead
+over the runner-up. It does not change the candidate ranking or match weight.
+
 ## Stage API docs
 
 ### ExactMatchStage

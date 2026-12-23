@@ -622,6 +622,104 @@ def test_primary_numeric_comparison_neutralises_numericless_source_evidence(duck
     """).fetchall() == [(1,), (2,)]
 
 
+def test_primary_numeric_comparison_refines_plain_and_bare_suffix_scores(duck_con):
+    comparison = next(
+        comparison
+        for comparison in _get_model_settings_dict()["comparisons"]
+        if comparison["output_column_name"] == "numeric_token_1"
+    )
+    levels = comparison["comparison_levels"]
+    labels = [level.get("label_for_charts") for level in levels]
+    generic_label = "Exact primary token or matching numeric part"
+    generic_index = labels.index(generic_label)
+    assert labels[generic_index - 2 : generic_index] == [
+        "Exact plain property number",
+        "Bare number versus letter suffix",
+    ]
+
+    levels_by_label = {
+        level["label_for_charts"]: level
+        for level in levels
+        if level.get("label_for_charts")
+    }
+    generic_level = levels_by_label[generic_label]
+    weights = {
+        label: math.log2(level["m_probability"] / level["u_probability"])
+        for label, level in levels_by_label.items()
+        if "m_probability" in level and "u_probability" in level
+    }
+    plain_number_delta = weights["Exact plain property number"] - weights[generic_label]
+    bare_suffix_delta = (
+        weights["Bare number versus letter suffix"] - weights[generic_label]
+    )
+    assert plain_number_delta == pytest.approx(1.0)
+    assert bare_suffix_delta == pytest.approx(-1.0)
+    for label in ("Exact plain property number", "Bare number versus letter suffix"):
+        level = levels_by_label[label]
+        assert level["tf_adjustment_column"] == generic_level["tf_adjustment_column"]
+        assert level["tf_adjustment_weight"] == generic_level["tf_adjustment_weight"]
+        assert (
+            level["disable_tf_exact_match_detection"]
+            == generic_level["disable_tf_exact_match_detection"]
+        )
+
+    canonical = duck_con.sql("""
+        SELECT * FROM (VALUES
+            ('plain_canonical', '37 HIGH STREET', 'AA1 1AA'),
+            ('suffix_canonical', '37A HIGH STREET', 'BB1 1BB'),
+            ('range_canonical', '37-39 HIGH STREET', 'CC1 1CC')
+        ) AS t(unique_id, address_concat, postcode)
+    """)
+    messy = duck_con.sql("""
+        SELECT * FROM (VALUES
+            ('plain_input', '37 HIGH STREET', 'AA1 1AA'),
+            ('bare_input', '37 HIGH STREET', 'BB1 1BB'),
+            ('range_input', '37-39 HIGH STREET', 'CC1 1CC')
+        ) AS t(unique_id, address_concat, postcode)
+    """)
+    canonical_clean = prepare_data_for_matching(
+        canonical,
+        con=duck_con,
+        num_of_chunks=1,
+        dataset_role="canonical",
+        show_progress=False,
+    )
+    messy_clean = prepare_data_for_matching(
+        messy,
+        con=duck_con,
+        num_of_chunks=1,
+        dataset_role="messy",
+        show_progress=False,
+    )
+    linker = _get_linker(
+        messy_clean,
+        canonical_clean,
+        con=duck_con,
+        include_full_postcode_block=True,
+        include_outside_postcode_block=False,
+        retain_intermediate_calculation_columns=True,
+    )
+    predictions = linker.inference.predict(threshold_match_weight=-100)
+    prediction_rows = predictions.as_pandas_dataframe()
+
+    expected_weights = {
+        frozenset(("plain_canonical", "plain_input")): weights[
+            "Exact plain property number"
+        ],
+        frozenset(("suffix_canonical", "bare_input")): weights[
+            "Bare number versus letter suffix"
+        ],
+        frozenset(("range_canonical", "range_input")): weights[generic_label],
+    }
+    actual_weights = {}
+    for _, row in prediction_rows.iterrows():
+        pair = frozenset((row["unique_id_l"], row["unique_id_r"]))
+        if pair in expected_weights:
+            actual_weights[pair] = float(row["mw_numeric_token_1"])
+
+    assert actual_weights == pytest.approx(expected_weights)
+
+
 def test_packaged_address_model_uses_inline_address_signatures():
     settings = _get_model_settings_dict()
     blocking_rules = settings["blocking_rules_to_generate_predictions"]
@@ -721,7 +819,15 @@ def test_unseen_initials_use_only_unknown_keys(duck_con):
                string_split(original_address_concat, ' ') AS clean_full_address_tokens
     """)
     evidence = _with_unseen_words(
-        duck_con, source, duck_con.sql("SELECT 'ROAD' AS token")
+        duck_con,
+        source,
+        duck_con.sql("""
+            SELECT token, rel_freq FROM (VALUES
+                ('ROAD', 0.3::DOUBLE),
+                ('SINGLE', 0.01::DOUBLE),
+                ('OTHER', 0.69::DOUBLE)
+            ) AS vocabulary(token, rel_freq)
+        """),
     )
     comparison = next(
         c
@@ -737,6 +843,37 @@ def test_unseen_initials_use_only_unknown_keys(duck_con):
     )
     assert pair.project(f"list_sort(_unseen_r.keys), {conditions}").fetchall() == [
         (["CCN", "DOWNIING"], True, True)
+    ]
+
+
+def test_unseen_token_frequency_cutoff_uses_twenty_occurrences(duck_con):
+    source = duck_con.sql("""
+        SELECT 1 AS ukam_address_id, 'CCN COMMON' AS original_address_concat,
+               ['CCN', 'COMMON'] AS clean_full_address_tokens
+    """)
+    vocabulary = duck_con.sql("""
+        SELECT token, rel_freq FROM (VALUES
+            ('SINGLE', 1.0 / 463583460),
+            ('CCN', 12.0 / 463583460),
+            ('COMMON', 20.0 / 463583460),
+            ('OTHER', 1.0 - 33.0 / 463583460)
+        ) AS vocabulary(token, rel_freq)
+    """)
+
+    evidence = _with_unseen_words(duck_con, source, vocabulary)
+    comparison = next(
+        c
+        for c in _get_model_settings_dict()["comparisons"]
+        if c["output_column_name"] == "unseen_token_evidence"
+    )
+    acronym_condition = comparison["comparison_levels"][1]["sql_condition"]
+    pair = evidence.project(
+        "_unseen AS _unseen_r, "
+        "['CAMDEN', 'COMMUNITY', 'NURSERY'] AS clean_full_address_tokens_l"
+    )
+
+    assert pair.project(f"list_sort(_unseen_r.keys), {acronym_condition}").fetchall() == [
+        (["CCN"], True)
     ]
 
 
