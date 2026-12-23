@@ -37,8 +37,12 @@ def test_premises_suffix_requires_unambiguous_venue_and_safe_prefix(duck_con):
             (4, 'ZZ1 1AA', 'UNIT GREEN BIRD NURSERY'),
             (5, 'ZZ1 1AA', '2 GREEN BIRD NURSERY'),
             (6, 'ZZ1 1AA', 'GREEN BIRD HOUSE'),
-            (7, 'ZZ1 1DD', 'GREEN BIRD NURSERY')
+            (7, 'ZZ1 1DD', 'GREEN BIRD NURSERY'),
+            (8, 'ZZ1 1AA', 'HAPPY LITTLE SILVER BIRD SONG NURSERY'),
+            (9, 'ZZ1 1AA', 'HAPPY LITTLE SILVER BIRD MORNING SONG NURSERY')
         ) inputs(id, postcode, prefix_text)
+        UNION ALL
+        SELECT 10, 'ZZ1 1EE', 'GREEN BIRD NURSERY FALLOW TEST LANE'
     """)
     canonical = duck_con.sql("""
         SELECT * FROM (VALUES
@@ -47,10 +51,14 @@ def test_premises_suffix_requires_unambiguous_venue_and_safe_prefix(duck_con):
             ('b', 'ZZ1 1BB', 'FALLOW HALL TEST LANE', 'CC04'),
             ('c', 'ZZ1 1BB', 'FALLOW HALL TEST LANE', 'CE02'),
             ('d', 'ZZ1 1CC', 'FALLOW HALL TEST LANE', 'CC04'),
-            ('e', 'ZZ1 1CC', 'GREEN BIRD NURSERY TEST LANE', 'CE02')
+            ('e', 'ZZ1 1CC', 'GREEN BIRD NURSERY TEST LANE', 'CE02'),
+            ('f', 'ZZ1 1EE', 'FALLOW TEST LANE', 'CC04')
         ) aliases(unique_id, postcode, clean_full_address, classificationcode)
     """)
-    assert duck_con.sql(_premises_suffix_sql(canonical)).fetchall() == [(1, "a", True)]
+    assert duck_con.sql(_premises_suffix_sql(canonical)).order("id").fetchall() == [
+        (1, "a", True),
+        (8, "a", True),
+    ]
 
 
 @pytest.mark.parametrize("postcode", ["ZZ1 1ZZ", "ZZ2 1ZZ", "WR9 9XX", None, "missing"])

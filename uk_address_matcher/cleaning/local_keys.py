@@ -65,8 +65,9 @@ def _premises_suffix_sql(canonical: duckdb.DuckDBPyRelation) -> str:
             SELECT id, postcode, words[:n] AS prefix_words,
                 array_to_string(prefix_words, ' ') AS organisation,
                 array_to_string(words[n+1:], ' ') AS premises
-            FROM inputs, unnest(range(3, least(7, len(words) - 3))) positions(n)
-            WHERE regexp_full_match(organisation, '[A-Z]+( [A-Z]+)*')
+            FROM inputs CROSS JOIN range(3, 7) AS positions(n)
+            WHERE len(words) - n >= 4
+                AND regexp_full_match(organisation, '[A-Z]+( [A-Z]+)*')
                 AND NOT regexp_matches(organisation, '(^| )({protected})( |$)')
                 AND len({vocab.semantic_types_sql("prefix_words")}) > 0
         ), aliases AS MATERIALIZED (
