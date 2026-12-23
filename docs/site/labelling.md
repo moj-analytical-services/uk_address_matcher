@@ -1,18 +1,10 @@
 # Labelling
 
-The labelling tool lets a reviewer check address matches without rerunning the
-matching pipeline. It processes review and canonical lookup data locally.
-**Open in Maps** shows which raw input address and postcode would be sent to
-Google Maps and asks for confirmation before sharing. Only confirm if you
-are allowed to share that data with Google.
+Review address matches without rerunning matching or uploading your data.
 
-!!! warning "Use with trusted data on a trusted machine"
-    The local server is a single-user tool. Its launch URL contains a private,
-    per-launch key. Do not share that URL or expose the server through port
-    forwarding, a proxy or a shared host. Only open trusted bundles and app
-    HTML, and keep bundle folders under your control.
-
-It is powered by [DuckDB-WASM](https://duckdb.org/docs/current/clients/wasm/overview) in the browser. Labels can be downloaded manually and saved to a folder chosen by the user.
+!!! warning "Keep review data private"
+    Only open trusted bundles and app HTML. The local server is for one user:
+    do not share its private launch URL or expose the server to others.
 
 ## Preview
 
@@ -51,10 +43,6 @@ entity ID. Closing the result does not remove an exported bundle.
 
 3. Open the printed localhost URL and review the records.
 
-The app runs review queries in DuckDB-WASM. The local server supplies files,
-persists labelling events to `labelling_updates.json`, materialises labelled
-review data, and searches an external canonical path when supplied.
-
 The local workflow is also available from the command line:
 
 ```bash
@@ -65,32 +53,21 @@ uv run python -m uk_address_matcher.labelling.server \
 
 ## Sharing a static HTML page
 
-UKAM does not host this app. You can generate a self-contained static HTML page
-and share the file directly or publish it on a trusted HTTPS static host. Publish
-only the generated HTML, not the labelling bundle, canonical data or a local
-server URL. Serve it unchanged as `text/html`. The static page does not need
-a backend, and selected folders are processed in each reviewer's browser rather
-than uploaded to the host. Check the host's per-file size limit: the generated
-HTML includes the WebAssembly runtime and is tens of megabytes.
+Generate the page to share as a file or host yourself:
 
 ```bash
 uv run ukam-labelling --output ukam_labelling.html
 ```
 
-Reviewers open the file or HTTPS URL directly in a current desktop browser
-that supports folder selection, WebAssembly and Web Workers. The page loads
-signed DuckDB extensions from `extensions.duckdb.org`; those requests do not
-include review data. Reviewers need network access to that host. Preview frames,
-extra content security policies or managed browser settings can also block the
-page's embedded scripts or `data:` worker. A plain HTTP site is not supported.
-The page validates both manifests before loading. Reviewers choose **Download
-labels** to save their work before closing or reloading the page.
+If hosting, serve only the generated file, unchanged, as `text/html` over
+trusted HTTPS. Do not publish bundles or canonical data. Check your host's
+file size limit: the HTML is tens of megabytes.
 
-!!! warning
-    The static HTML option is slower because DuckDB-WASM runs in a single
-    browser thread. It is suitable for smaller labelling tasks. For a full
-    canonical dataset of around 70 million records, use the local server so
-    DuckDB can keep the database in memory on the user's machine.
+Open the file or link directly in a current desktop browser with access to
+`extensions.duckdb.org`. Select your labelling bundle and, optionally, a
+prepared canonical folder. The data stays in your browser. Use **Download
+labels** before closing or reloading the page. For large datasets, use the
+local app.
 
 ### Controlling export size and chunks
 
@@ -126,23 +103,16 @@ number of files.
 
 ## Review workflow
 
-There are two main panels in the labelling app:
-- Use **Overview** to filter and open records in a tabulated view. This gives you a high-level view of the review data and lets label directly or drill down into a selected record for review.
-- In **Review**, accept the model match, choose a candidate, mark no match or
-  uncertain, or search canonical data and select a record.
+- **Overview**: filter, label or open records for review.
+- **Review**: accept the model match, choose a candidate, search canonical data,
+  or mark the record as no match or uncertain.
 
-The candidate table distinguishes the model suggestion, the original (root)
-label, and the candidate you have selected for review. The selection summary
-shows the selected ID and rank and whether it differs from the original label.
-Changing the selection does not save it; confirm it using the review action.
-**Current decision** shows the effective label or outcome separately from its
-source or save status.
+The candidate table marks the model suggestion and original label. Selecting
+a candidate does not change **Current decision** until you confirm it. Use
+**?** for help with match scores.
 
-Hover over or focus the **?** beside a match metric to see what it means.
-**Match stage** shows extra detail only when the match reason adds information.
-
-Use **Theme** in the header to choose Light or Dark, or leave it on System to
-follow your device setting.
+**Open in Maps** asks before sending the input address and postcode to Google
+Maps. Only confirm if you have permission to share them.
 
 ## Bundle artefacts
 
@@ -173,12 +143,9 @@ The CSV columns are:
 | `ukam_label` | Effective current label, including an imported label or a label selected during the session. Blank for skipped, no-match, uncertain, or cleared records. |
 | `label_available` | `TRUE` when `ukam_label` is present, otherwise `FALSE`. |
 
-The downloaded CSV is a manual export: the user chooses where to save it, and
-the app does not automatically overwrite the original messy dataset.
-The default **Spreadsheet** format prefixes values that could be interpreted
-as formulas with an apostrophe. Import CSV columns as text in your spreadsheet.
-Use **Raw data** only for machine ingestion that needs exact values; do not
-open a raw export directly in a spreadsheet.
+Use **Spreadsheet** (the default) and import columns as text to prevent values
+being read as formulas. Use **Raw data** only when another program needs the
+exact values; do not open raw exports in a spreadsheet.
 
 ## Canonical data
 
