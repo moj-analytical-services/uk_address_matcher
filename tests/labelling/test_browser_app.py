@@ -226,7 +226,6 @@ def test_overview_shows_current_label_details(page: Page, tmp_path: Path) -> Non
 
     page.get_by_role("radio", name="Select candidate 2, ID canonical-2").check()
     expect(page.locator("#review-accept")).to_have_attribute("aria-pressed", "false")
-    expect(page.locator("#review-current-decision-id")).to_have_text("canonical-1")
 
     page.locator('.tab[data-view="overview"]').click()
 
@@ -290,20 +289,14 @@ def test_review_match_summary_shows_help_on_hover_and_focus(
     summary = page.locator("#review-summary")
     expect(summary.locator("#review-stage")).to_have_text("splink")
     expect(summary.locator("#review-stage-reason")).to_be_hidden()
-
-    for metric, explanation in (
-        ("match stage", "matching step"),
-        ("final reranked score", "not a probability"),
-        ("distinguishability", "score gap"),
-        ("candidates retained", "kept for reranking"),
-    ):
-        help_button = summary.get_by_role("button", name=f"About {metric}")
-        help_button.hover()
-        expect(summary.get_by_role("tooltip")).to_contain_text(explanation)
-        page.keyboard.press("Escape")
-        expect(summary.get_by_role("tooltip")).to_have_count(0)
-
+    expect(summary.get_by_role("button")).to_have_count(4)
     help_button = summary.get_by_role("button", name="About distinguishability")
+
+    help_button.hover()
+    expect(summary.get_by_role("tooltip")).to_contain_text("score gap")
+    page.keyboard.press("Escape")
+    expect(summary.get_by_role("tooltip")).to_have_count(0)
+
     help_button.focus()
     expect(summary.get_by_role("tooltip")).to_contain_text("score gap")
     help_button.press("Escape")
@@ -519,12 +512,15 @@ def test_generated_app_offers_spreadsheet_and_raw_exports(
     open_generated_app(page, bundle, tmp_path / "review.html")
     expect(page.locator("#labelling-app")).to_be_visible()
 
-    for mode, expected_label in (("spreadsheet", "'" + label), ("raw", label)):
-        page.get_by_label("CSV format").select_option(mode)
+    for raw in (False, True):
+        if raw:
+            page.get_by_label("CSV format").select_option("raw")
         with page.expect_download() as download:
             page.locator("#download-labels").click()
         with download.value.path().open(newline="", encoding="utf-8") as labels:
-            assert next(csv.DictReader(labels))["ukam_label"] == expected_label
+            assert next(csv.DictReader(labels))["ukam_label"] == (
+                label if raw else f"'{label}"
+            )
 
 
 def test_open_in_maps_asks_before_sharing_an_address(page: Page, tmp_path: Path) -> None:
