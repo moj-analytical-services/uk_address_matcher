@@ -1,4 +1,4 @@
-__version__ = "2.0.0.dev3"
+__version__ = "2.0.0.dev4"
 
 # === Primary API ===
 from uk_address_matcher.address_matcher import AddressMatcher

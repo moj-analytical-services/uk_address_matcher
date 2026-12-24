@@ -1,0 +1,1925 @@
+{
+  "target_release": "v2.0.0.dev4",
+  "software_version": "2.0.0.dev3",
+  "status": "completed",
+  "precleaning": {
+    "software_version": "2.0.0.dev3",
+    "canonical_rows": 73058999,
+    "os_peak_rss_bytes": 16764813312,
+    "stages": [],
+    "e2e_seconds": 641.7755583329126,
+    "sampled_peak_rss_bytes": 16252370944,
+    "sampled_peak_spill_bytes": 42822762496,
+    "final_spill_bytes": 0
+  },
+  "datasets": {
+    "pooled_councils_filtered": {
+      "eligible_rows": 347343,
+      "runtime_seconds": 90.24461483303457,
+      "os_peak_rss_bytes": 18218582016,
+      "stages": [
+        {
+          "stage": "exact_matches",
+          "runtime_seconds": 0.7942
+        },
+        {
+          "stage": "peeled_address",
+          "runtime_seconds": 0.6319
+        },
+        {
+          "stage": "splink",
+          "runtime_seconds": 72.6533
+        }
+      ],
+      "operating_points": [
+        {
+          "match_weight": 10,
+          "precision": 0.9957312111023264,
+          "recall": 0.9898659250366353,
+          "f1": 0.9927899052899053,
+          "tp": 343823,
+          "fp": 1474,
+          "unmatched": 2046
+        },
+        {
+          "match_weight": 20,
+          "precision": 0.9967697101809723,
+          "recall": 0.9807625315610218,
+          "f1": 0.9887013356396965,
+          "tp": 340661,
+          "fp": 1104,
+          "unmatched": 5578
+        },
+        {
+          "match_weight": 30,
+          "precision": 0.9979637436633715,
+          "recall": 0.9425409465571496,
+          "f1": 0.969460879247138,
+          "tp": 327385,
+          "fp": 668,
+          "unmatched": 19290
+        }
+      ],
+      "e2e_seconds": 117.50894195900764,
+      "sampled_peak_rss_bytes": 18214092800,
+      "sampled_peak_spill_bytes": 3789127680,
+      "final_spill_bytes": 0
+    },
+    "pooled_councils_unfiltered": {
+      "eligible_rows": 348199,
+      "runtime_seconds": 90.21994820807595,
+      "os_peak_rss_bytes": 13304037376,
+      "stages": [
+        {
+          "stage": "exact_matches",
+          "runtime_seconds": 0.858
+        },
+        {
+          "stage": "peeled_address",
+          "runtime_seconds": 0.6771
+        },
+        {
+          "stage": "splink",
+          "runtime_seconds": 78.5299
+        }
+      ],
+      "operating_points": [
+        {
+          "match_weight": 10,
+          "precision": 0.9915505407653911,
+          "recall": 0.98578973518017,
+          "f1": 0.9886617461746174,
+          "tp": 343251,
+          "fp": 2925,
+          "unmatched": 2023
+        },
+        {
+          "match_weight": 20,
+          "precision": 0.9934635555217755,
+          "recall": 0.9760108443734761,
+          "f1": 0.984659870400605,
+          "tp": 339846,
+          "fp": 2236,
+          "unmatched": 6117
+        },
+        {
+          "match_weight": 30,
+          "precision": 0.9956898396375797,
+          "recall": 0.9354535768339369,
+          "f1": 0.9646322628984516,
+          "tp": 325724,
+          "fp": 1410,
+          "unmatched": 21065
+        }
+      ],
+      "e2e_seconds": 99.0569479999831,
+      "sampled_peak_rss_bytes": 13303709696,
+      "sampled_peak_spill_bytes": 0,
+      "final_spill_bytes": 0
+    },
+    "hackney": {
+      "eligible_rows": 113773,
+      "runtime_seconds": 40.47540300001856,
+      "os_peak_rss_bytes": 7868055552,
+      "stages": [
+        {
+          "stage": "exact_matches",
+          "runtime_seconds": 0.3635
+        },
+        {
+          "stage": "peeled_address",
+          "runtime_seconds": 0.2514
+        },
+        {
+          "stage": "splink",
+          "runtime_seconds": 33.0117
+        }
+      ],
+      "operating_points": [
+        {
+          "match_weight": 10,
+          "precision": 0.9977988888791062,
+          "recall": 0.9960974923751681,
+          "f1": 0.9969474647243042,
+          "tp": 113329,
+          "fp": 250,
+          "unmatched": 194
+        },
+        {
+          "match_weight": 20,
+          "precision": 0.9986024501348901,
+          "recall": 0.9923004579293857,
+          "f1": 0.9954414798878445,
+          "tp": 112897,
+          "fp": 158,
+          "unmatched": 718
+        },
+        {
+          "match_weight": 30,
+          "precision": 0.9992760281792109,
+          "recall": 0.9462789941374491,
+          "f1": 0.9720556899851927,
+          "tp": 107661,
+          "fp": 78,
+          "unmatched": 6034
+        }
+      ],
+      "e2e_seconds": 43.63802829198539,
+      "sampled_peak_rss_bytes": 7639842816,
+      "sampled_peak_spill_bytes": 0,
+      "final_spill_bytes": 0
+    },
+    "rhondda": {
+      "eligible_rows": 111241,
+      "runtime_seconds": 33.360893833916634,
+      "os_peak_rss_bytes": 7672315904,
+      "stages": [
+        {
+          "stage": "exact_matches",
+          "runtime_seconds": 0.3018
+        },
+        {
+          "stage": "peeled_address",
+          "runtime_seconds": 0.3257
+        },
+        {
+          "stage": "splink",
+          "runtime_seconds": 25.6754
+        }
+      ],
+      "operating_points": [
+        {
+          "match_weight": 10,
+          "precision": 0.9950174841012447,
+          "recall": 0.987369764745013,
+          "f1": 0.9911788726102867,
+          "tp": 109836,
+          "fp": 550,
+          "unmatched": 855
+        },
+        {
+          "match_weight": 20,
+          "precision": 0.9962876177348955,
+          "recall": 0.9746496345771792,
+          "f1": 0.9853498495905774,
+          "tp": 108421,
+          "fp": 404,
+          "unmatched": 2416
+        },
+        {
+          "match_weight": 30,
+          "precision": 0.9974603053362231,
+          "recall": 0.9391411440026609,
+          "f1": 0.9674226078582078,
+          "tp": 104471,
+          "fp": 266,
+          "unmatched": 6504
+        }
+      ],
+      "e2e_seconds": 35.99344945792109,
+      "sampled_peak_rss_bytes": 7554170880,
+      "sampled_peak_spill_bytes": 0,
+      "final_spill_bytes": 0
+    },
+    "aberdeenshire": {
+      "eligible_rows": 122259,
+      "runtime_seconds": 22.73958366701845,
+      "os_peak_rss_bytes": 7203667968,
+      "stages": [
+        {
+          "stage": "exact_matches",
+          "runtime_seconds": 0.2865
+        },
+        {
+          "stage": "peeled_address",
+          "runtime_seconds": 0.2029
+        },
+        {
+          "stage": "splink",
+          "runtime_seconds": 15.8674
+        }
+      ],
+      "operating_points": [
+        {
+          "match_weight": 10,
+          "precision": 0.9945589542655823,
+          "recall": 0.988254443435657,
+          "f1": 0.9913966760071058,
+          "tp": 120823,
+          "fp": 661,
+          "unmatched": 775
+        },
+        {
+          "match_weight": 20,
+          "precision": 0.9958100558659218,
+          "recall": 0.9797560915760802,
+          "f1": 0.9877178443765539,
+          "tp": 119784,
+          "fp": 504,
+          "unmatched": 1971
+        },
+        {
+          "match_weight": 30,
+          "precision": 0.9972190750849727,
+          "recall": 0.9503104065958334,
+          "f1": 0.9731998140446544,
+          "tp": 116184,
+          "fp": 324,
+          "unmatched": 5751
+        }
+      ],
+      "e2e_seconds": 25.31420970801264,
+      "sampled_peak_rss_bytes": 7147110400,
+      "sampled_peak_spill_bytes": 0,
+      "final_spill_bytes": 0
+    },
+    "mid_sussex": {
+      "eligible_rows": 3701,
+      "runtime_seconds": 9.643563374993391,
+      "os_peak_rss_bytes": 6063702016,
+      "stages": [
+        {
+          "stage": "exact_matches",
+          "runtime_seconds": 0.1445
+        },
+        {
+          "stage": "peeled_address",
+          "runtime_seconds": 0.1511
+        },
+        {
+          "stage": "splink",
+          "runtime_seconds": 5.8736
+        }
+      ],
+      "operating_points": [
+        {
+          "match_weight": 10,
+          "precision": 0.9679817038307604,
+          "recall": 0.9148878681437449,
+          "f1": 0.940686206417558,
+          "tp": 3386,
+          "fp": 112,
+          "unmatched": 203
+        },
+        {
+          "match_weight": 20,
+          "precision": 0.9748728686808256,
+          "recall": 0.8805728181572547,
+          "f1": 0.9253265190232822,
+          "tp": 3259,
+          "fp": 84,
+          "unmatched": 358
+        },
+        {
+          "match_weight": 30,
+          "precision": 0.984998295260825,
+          "recall": 0.7805998378816537,
+          "f1": 0.8709677419354839,
+          "tp": 2889,
+          "fp": 44,
+          "unmatched": 768
+        }
+      ],
+      "e2e_seconds": 11.92830662499182,
+      "sampled_peak_rss_bytes": 6012420096,
+      "sampled_peak_spill_bytes": 0,
+      "final_spill_bytes": 0
+    },
+    "gwynedd": {
+      "eligible_rows": 62408,
+      "runtime_seconds": 23.227423334028572,
+      "os_peak_rss_bytes": 6983991296,
+      "stages": [
+        {
+          "stage": "exact_matches",
+          "runtime_seconds": 0.2271
+        },
+        {
+          "stage": "peeled_address",
+          "runtime_seconds": 0.2474
+        },
+        {
+          "stage": "splink",
+          "runtime_seconds": 17.2924
+        }
+      ],
+      "operating_points": [
+        {
+          "match_weight": 10,
+          "precision": 0.9852519928633395,
+          "recall": 0.9644917318292526,
+          "f1": 0.9747613379648747,
+          "tp": 60192,
+          "fp": 901,
+          "unmatched": 1315
+        },
+        {
+          "match_weight": 20,
+          "precision": 0.9883738461796191,
+          "recall": 0.9453755928727087,
+          "f1": 0.9663966716079312,
+          "tp": 58999,
+          "fp": 694,
+          "unmatched": 2715
+        },
+        {
+          "match_weight": 30,
+          "precision": 0.991597393037327,
+          "recall": 0.8849666709396231,
+          "f1": 0.9352525295288091,
+          "tp": 55229,
+          "fp": 468,
+          "unmatched": 6711
+        }
+      ],
+      "e2e_seconds": 25.732023374992423,
+      "sampled_peak_rss_bytes": 6918127616,
+      "sampled_peak_spill_bytes": 0,
+      "final_spill_bytes": 0
+    }
+  },
+  "postcodeless_datasets": {
+    "pooled_councils_filtered": {
+      "eligible_rows": 347343,
+      "runtime_seconds": 90.00527837499976,
+      "os_peak_rss_bytes": 18085445632,
+      "stages": [
+        {
+          "stage": "exact_matches",
+          "runtime_seconds": 0.2056
+        },
+        {
+          "stage": "peeled_address",
+          "runtime_seconds": 0.2554
+        },
+        {
+          "stage": "splink",
+          "runtime_seconds": 73.3075
+        }
+      ],
+      "operating_points": [
+        {
+          "match_weight": 10,
+          "precision": 0.9735822932789958,
+          "recall": 0.8583561493969938,
+          "f1": 0.912345446672695,
+          "tp": 298144,
+          "fp": 8090,
+          "unmatched": 41109
+        },
+        {
+          "match_weight": 20,
+          "precision": 0.9919343421632165,
+          "recall": 0.7261899620835889,
+          "f1": 0.8385106485536816,
+          "tp": 252237,
+          "fp": 2051,
+          "unmatched": 93055
+        },
+        {
+          "match_weight": 30,
+          "precision": 0.99746288754598,
+          "recall": 0.34974938317455656,
+          "f1": 0.5179020964114807,
+          "tp": 121483,
+          "fp": 309,
+          "unmatched": 225551
+        }
+      ],
+      "e2e_seconds": 119.56725458393339,
+      "sampled_peak_rss_bytes": 17585176576,
+      "sampled_peak_spill_bytes": 1316061184,
+      "final_spill_bytes": 0
+    },
+    "pooled_councils_unfiltered": {
+      "eligible_rows": 348199,
+      "runtime_seconds": 102.11433891602792,
+      "os_peak_rss_bytes": 18326011904,
+      "stages": [
+        {
+          "stage": "exact_matches",
+          "runtime_seconds": 0.2762
+        },
+        {
+          "stage": "peeled_address",
+          "runtime_seconds": 0.255
+        },
+        {
+          "stage": "splink",
+          "runtime_seconds": 91.2284
+        }
+      ],
+      "operating_points": [
+        {
+          "match_weight": 10,
+          "precision": 0.9717972150978254,
+          "recall": 0.8520386330805085,
+          "f1": 0.9079860686041672,
+          "tp": 296679,
+          "fp": 8610,
+          "unmatched": 42910
+        },
+        {
+          "match_weight": 20,
+          "precision": 0.9907922748473763,
+          "recall": 0.7070640639404479,
+          "f1": 0.8252213056783635,
+          "tp": 246199,
+          "fp": 2288,
+          "unmatched": 99712
+        },
+        {
+          "match_weight": 30,
+          "precision": 0.9967486122125297,
+          "recall": 0.32487456885286864,
+          "f1": 0.49003116816731607,
+          "tp": 113121,
+          "fp": 369,
+          "unmatched": 234709
+        }
+      ],
+      "e2e_seconds": 111.84524350007996,
+      "sampled_peak_rss_bytes": 18204540928,
+      "sampled_peak_spill_bytes": 2947252224,
+      "final_spill_bytes": 0
+    },
+    "hackney": {
+      "eligible_rows": 113773,
+      "runtime_seconds": 25.759828290902078,
+      "os_peak_rss_bytes": 7487684608,
+      "stages": [
+        {
+          "stage": "exact_matches",
+          "runtime_seconds": 0.2167
+        },
+        {
+          "stage": "peeled_address",
+          "runtime_seconds": 0.2127
+        },
+        {
+          "stage": "splink",
+          "runtime_seconds": 18.6299
+        }
+      ],
+      "operating_points": [
+        {
+          "match_weight": 10,
+          "precision": 0.9962423763597298,
+          "recall": 0.9088184367116978,
+          "f1": 0.9505244482032708,
+          "tp": 103399,
+          "fp": 390,
+          "unmatched": 9984
+        },
+        {
+          "match_weight": 20,
+          "precision": 0.9986922658519367,
+          "recall": 0.7584927882713824,
+          "f1": 0.8621754203674656,
+          "tp": 86296,
+          "fp": 113,
+          "unmatched": 27364
+        },
+        {
+          "match_weight": 30,
+          "precision": 0.999417466679094,
+          "recall": 0.3769875102177142,
+          "f1": 0.5474666377346208,
+          "tp": 42891,
+          "fp": 25,
+          "unmatched": 70857
+        }
+      ],
+      "e2e_seconds": 28.484726832946762,
+      "sampled_peak_rss_bytes": 7379845120,
+      "sampled_peak_spill_bytes": 0,
+      "final_spill_bytes": 0
+    },
+    "rhondda": {
+      "eligible_rows": 111241,
+      "runtime_seconds": 38.46347966697067,
+      "os_peak_rss_bytes": 7614119936,
+      "stages": [
+        {
+          "stage": "exact_matches",
+          "runtime_seconds": 0.2059
+        },
+        {
+          "stage": "peeled_address",
+          "runtime_seconds": 0.2175
+        },
+        {
+          "stage": "splink",
+          "runtime_seconds": 31.1613
+        }
+      ],
+      "operating_points": [
+        {
+          "match_weight": 10,
+          "precision": 0.9814711532502943,
+          "recall": 0.8542533778013502,
+          "f1": 0.9134540980376136,
+          "tp": 95028,
+          "fp": 1794,
+          "unmatched": 14419
+        },
+        {
+          "match_weight": 20,
+          "precision": 0.991404116717891,
+          "recall": 0.7278341618647801,
+          "f1": 0.8394156800132706,
+          "tp": 80965,
+          "fp": 702,
+          "unmatched": 29574
+        },
+        {
+          "match_weight": 30,
+          "precision": 0.9963367669620213,
+          "recall": 0.28606359166134787,
+          "f1": 0.44450342226567957,
+          "tp": 31822,
+          "fp": 117,
+          "unmatched": 79302
+        }
+      ],
+      "e2e_seconds": 41.08553954097442,
+      "sampled_peak_rss_bytes": 7413907456,
+      "sampled_peak_spill_bytes": 0,
+      "final_spill_bytes": 0
+    },
+    "aberdeenshire": {
+      "eligible_rows": 122259,
+      "runtime_seconds": 23.15834162500687,
+      "os_peak_rss_bytes": 7907049472,
+      "stages": [
+        {
+          "stage": "exact_matches",
+          "runtime_seconds": 0.1939
+        },
+        {
+          "stage": "peeled_address",
+          "runtime_seconds": 0.2057
+        },
+        {
+          "stage": "splink",
+          "runtime_seconds": 16.5277
+        }
+      ],
+      "operating_points": [
+        {
+          "match_weight": 10,
+          "precision": 0.9947285951071942,
+          "recall": 0.898297875821003,
+          "f1": 0.9440571462955482,
+          "tp": 109825,
+          "fp": 582,
+          "unmatched": 11852
+        },
+        {
+          "match_weight": 20,
+          "precision": 0.9981825879534495,
+          "recall": 0.7906575385043227,
+          "f1": 0.8823824737562757,
+          "tp": 96665,
+          "fp": 176,
+          "unmatched": 25418
+        },
+        {
+          "match_weight": 30,
+          "precision": 0.9983797722553114,
+          "recall": 0.3578468660793888,
+          "f1": 0.526854527938343,
+          "tp": 43750,
+          "fp": 71,
+          "unmatched": 78438
+        }
+      ],
+      "e2e_seconds": 25.8193760830909,
+      "sampled_peak_rss_bytes": 7906672640,
+      "sampled_peak_spill_bytes": 0,
+      "final_spill_bytes": 0
+    },
+    "mid_sussex": {
+      "eligible_rows": 3701,
+      "runtime_seconds": 9.091054333024658,
+      "os_peak_rss_bytes": 5996265472,
+      "stages": [
+        {
+          "stage": "exact_matches",
+          "runtime_seconds": 0.1257
+        },
+        {
+          "stage": "peeled_address",
+          "runtime_seconds": 0.1289
+        },
+        {
+          "stage": "splink",
+          "runtime_seconds": 5.413
+        }
+      ],
+      "operating_points": [
+        {
+          "match_weight": 10,
+          "precision": 0.9737851662404092,
+          "recall": 0.8230208051877871,
+          "f1": 0.8920779030604774,
+          "tp": 3046,
+          "fp": 82,
+          "unmatched": 573
+        },
+        {
+          "match_weight": 20,
+          "precision": 0.9851883199322895,
+          "recall": 0.6290191840043231,
+          "f1": 0.7678100263852242,
+          "tp": 2328,
+          "fp": 35,
+          "unmatched": 1338
+        },
+        {
+          "match_weight": 30,
+          "precision": 0.9932546374367622,
+          "recall": 0.3182923534179951,
+          "f1": 0.48209535502353185,
+          "tp": 1178,
+          "fp": 8,
+          "unmatched": 2515
+        }
+      ],
+      "e2e_seconds": 11.44651200005319,
+      "sampled_peak_rss_bytes": 5943934976,
+      "sampled_peak_spill_bytes": 0,
+      "final_spill_bytes": 0
+    },
+    "gwynedd": {
+      "eligible_rows": 62408,
+      "runtime_seconds": 17.956179499975406,
+      "os_peak_rss_bytes": 7068008448,
+      "stages": [
+        {
+          "stage": "exact_matches",
+          "runtime_seconds": 0.1633
+        },
+        {
+          "stage": "peeled_address",
+          "runtime_seconds": 0.1722
+        },
+        {
+          "stage": "splink",
+          "runtime_seconds": 12.2109
+        }
+      ],
+      "operating_points": [
+        {
+          "match_weight": 10,
+          "precision": 0.9843875021955075,
+          "recall": 0.8082457377259326,
+          "f1": 0.8876628918864222,
+          "tp": 50441,
+          "fp": 800,
+          "unmatched": 11167
+        },
+        {
+          "match_weight": 20,
+          "precision": 0.9925383042566186,
+          "recall": 0.5989296244071273,
+          "f1": 0.7470594701549962,
+          "tp": 37378,
+          "fp": 281,
+          "unmatched": 24749
+        },
+        {
+          "match_weight": 30,
+          "precision": 0.9936739269698911,
+          "recall": 0.19883668760415332,
+          "f1": 0.33136616107669303,
+          "tp": 12409,
+          "fp": 79,
+          "unmatched": 49920
+        }
+      ],
+      "e2e_seconds": 20.533528707921505,
+      "sampled_peak_rss_bytes": 7008452608,
+      "sampled_peak_spill_bytes": 0,
+      "final_spill_bytes": 0
+    }
+  },
+  "pooled_precision": {
+    "datasets": {
+      "pooled_councils_filtered": {
+        "eligible_rows": 347343,
+        "runtime_seconds": 91.29844570800196,
+        "os_peak_rss_bytes": 18960072704,
+        "stages": [
+          {
+            "stage": "exact_matches",
+            "runtime_seconds": 0.7949
+          },
+          {
+            "stage": "peeled_address",
+            "runtime_seconds": 0.6387
+          },
+          {
+            "stage": "splink",
+            "runtime_seconds": 73.862
+          }
+        ],
+        "operating_points": [
+          {
+            "match_weight": 10,
+            "precision": 0.9977088339139579,
+            "recall": 0.9778748959961767,
+            "f1": 0.9876923032186118,
+            "tp": 339658,
+            "fp": 780,
+            "unmatched": 6905
+          },
+          {
+            "match_weight": 20,
+            "precision": 0.997832903260093,
+            "recall": 0.9730093884143339,
+            "f1": 0.9852648149902703,
+            "tp": 337968,
+            "fp": 734,
+            "unmatched": 8641
+          },
+          {
+            "match_weight": 30,
+            "precision": 0.9981976367657661,
+            "recall": 0.9407358144543002,
+            "f1": 0.9686152623941923,
+            "tp": 326758,
+            "fp": 590,
+            "unmatched": 19995
+          }
+        ],
+        "e2e_seconds": 118.90663850004785,
+        "sampled_peak_rss_bytes": 18945753088,
+        "sampled_peak_spill_bytes": 3545006080,
+        "final_spill_bytes": 0
+      },
+      "pooled_councils_unfiltered": {
+        "eligible_rows": 348199,
+        "runtime_seconds": 91.17767108301632,
+        "os_peak_rss_bytes": 13416497152,
+        "stages": [
+          {
+            "stage": "exact_matches",
+            "runtime_seconds": 0.9129
+          },
+          {
+            "stage": "peeled_address",
+            "runtime_seconds": 0.7014
+          },
+          {
+            "stage": "splink",
+            "runtime_seconds": 79.5189
+          }
+        ],
+        "operating_points": [
+          {
+            "match_weight": 10,
+            "precision": 0.9950337533420979,
+            "recall": 0.9672744608686412,
+            "f1": 0.9809577622312446,
+            "tp": 336804,
+            "fp": 1681,
+            "unmatched": 9714
+          },
+          {
+            "match_weight": 20,
+            "precision": 0.9954201513341299,
+            "recall": 0.9619010967866076,
+            "f1": 0.9783736177708191,
+            "tp": 334933,
+            "fp": 1541,
+            "unmatched": 11725
+          },
+          {
+            "match_weight": 30,
+            "precision": 0.9962354037590782,
+            "recall": 0.9332852765229078,
+            "f1": 0.9637334741012699,
+            "tp": 324969,
+            "fp": 1228,
+            "unmatched": 22002
+          }
+        ],
+        "e2e_seconds": 100.06735516700428,
+        "sampled_peak_rss_bytes": 13416185856,
+        "sampled_peak_spill_bytes": 0,
+        "final_spill_bytes": 0
+      }
+    },
+    "postcodeless_datasets": {
+      "pooled_councils_filtered": {
+        "eligible_rows": 347343,
+        "runtime_seconds": 95.74649091705214,
+        "os_peak_rss_bytes": 18715066368,
+        "stages": [
+          {
+            "stage": "exact_matches",
+            "runtime_seconds": 0.2263
+          },
+          {
+            "stage": "peeled_address",
+            "runtime_seconds": 0.2644
+          },
+          {
+            "stage": "splink",
+            "runtime_seconds": 78.2149
+          }
+        ],
+        "operating_points": [
+          {
+            "match_weight": 10,
+            "precision": 0.989442057265522,
+            "recall": 0.7802805872005482,
+            "f1": 0.8725010462608248,
+            "tp": 271025,
+            "fp": 2892,
+            "unmatched": 73426
+          },
+          {
+            "match_weight": 20,
+            "precision": 0.9953603076408627,
+            "recall": 0.6855759292687632,
+            "f1": 0.8119226094175931,
+            "tp": 238130,
+            "fp": 1110,
+            "unmatched": 108103
+          },
+          {
+            "match_weight": 30,
+            "precision": 0.9975817605114742,
+            "recall": 0.34679553064262125,
+            "f1": 0.5146723293711493,
+            "tp": 120457,
+            "fp": 292,
+            "unmatched": 226594
+          }
+        ],
+        "e2e_seconds": 125.58077625010628,
+        "sampled_peak_rss_bytes": 18420662272,
+        "sampled_peak_spill_bytes": 1503985664,
+        "final_spill_bytes": 0
+      },
+      "pooled_councils_unfiltered": {
+        "eligible_rows": 348199,
+        "runtime_seconds": 107.71163525001612,
+        "os_peak_rss_bytes": 17595318272,
+        "stages": [
+          {
+            "stage": "exact_matches",
+            "runtime_seconds": 0.2765
+          },
+          {
+            "stage": "peeled_address",
+            "runtime_seconds": 0.2606
+          },
+          {
+            "stage": "splink",
+            "runtime_seconds": 97.0981
+          }
+        ],
+        "operating_points": [
+          {
+            "match_weight": 10,
+            "precision": 0.9880321541755259,
+            "recall": 0.7727018170643799,
+            "f1": 0.8671999896859368,
+            "tp": 269054,
+            "fp": 3259,
+            "unmatched": 75886
+          },
+          {
+            "match_weight": 20,
+            "precision": 0.9942140088652862,
+            "recall": 0.6666992151040066,
+            "f1": 0.7981653584186875,
+            "tp": 232144,
+            "fp": 1351,
+            "unmatched": 114704
+          },
+          {
+            "match_weight": 30,
+            "precision": 0.9970290512533134,
+            "recall": 0.3219078745200302,
+            "f1": 0.4866821095868404,
+            "tp": 112088,
+            "fp": 334,
+            "unmatched": 235777
+          }
+        ],
+        "e2e_seconds": 117.90372370905243,
+        "sampled_peak_rss_bytes": 17593647104,
+        "sampled_peak_spill_bytes": 2837970944,
+        "final_spill_bytes": 0
+      }
+    }
+  },
+  "notes": [
+    "Independent full national Medium and High builds used ten cleaning chunks and a single canonical Parquet per bundle. No reliable per-stage preparation timings were collected.",
+    "Both modes ran 14 Balanced and four pooled Precision jobs. Only rows with labels present in the matching canonical subset were eligible. The postcode-less condition is an artificial stress test using the same eligible cohorts.",
+    "Preparation and job E2E timings include process setup and teardown. Matching runtime excludes accuracy reporting and persistence. RSS and allocated spill were sampled at one-second intervals.",
+    "This anticipates v2.0.0.dev4; the selected pre-release source still installs as 2.0.0.dev3. No materially comparable persisted run was used to update performance documentation."
+  ],
+  "high": {
+    "precleaning": {
+      "software_version": "2.0.0.dev3",
+      "canonical_rows": 73058999,
+      "os_peak_rss_bytes": 17200758784,
+      "stages": [],
+      "e2e_seconds": 638.445344415959,
+      "sampled_peak_rss_bytes": 17193844736,
+      "sampled_peak_spill_bytes": 41014755328,
+      "final_spill_bytes": 0
+    },
+    "pooled_precision": {
+      "datasets": {
+        "pooled_councils_filtered": {
+          "eligible_rows": 347343,
+          "runtime_seconds": 91.5431489580078,
+          "os_peak_rss_bytes": 18583076864,
+          "stages": [
+            {
+              "stage": "exact_matches",
+              "runtime_seconds": 0.8051
+            },
+            {
+              "stage": "peeled_address",
+              "runtime_seconds": 0.6313
+            },
+            {
+              "stage": "splink",
+              "runtime_seconds": 74.1991
+            }
+          ],
+          "operating_points": [
+            {
+              "match_weight": 10,
+              "precision": 0.9977053977506434,
+              "recall": 0.9776589711034913,
+              "f1": 0.9875804666813047,
+              "tp": 339583,
+              "fp": 781,
+              "unmatched": 6979
+            },
+            {
+              "match_weight": 20,
+              "precision": 0.997835024751013,
+              "recall": 0.9726379975989152,
+              "f1": 0.9850754102184673,
+              "tp": 337839,
+              "fp": 733,
+              "unmatched": 8771
+            },
+            {
+              "match_weight": 30,
+              "precision": 0.9982207221666834,
+              "recall": 0.9400419757991381,
+              "f1": 0.9682582045602143,
+              "tp": 326517,
+              "fp": 582,
+              "unmatched": 20244
+            }
+          ],
+          "e2e_seconds": 118.97929800010752,
+          "sampled_peak_rss_bytes": 18568871936,
+          "sampled_peak_spill_bytes": 3750199296,
+          "final_spill_bytes": 0
+        },
+        "pooled_councils_unfiltered": {
+          "eligible_rows": 348199,
+          "runtime_seconds": 89.9424785830779,
+          "os_peak_rss_bytes": 14087585792,
+          "stages": [
+            {
+              "stage": "exact_matches",
+              "runtime_seconds": 0.8802
+            },
+            {
+              "stage": "peeled_address",
+              "runtime_seconds": 0.6788
+            },
+            {
+              "stage": "splink",
+              "runtime_seconds": 78.181
+            }
+          ],
+          "operating_points": [
+            {
+              "match_weight": 10,
+              "precision": 0.9950416642042432,
+              "recall": 0.967096401770252,
+              "f1": 0.980870031269161,
+              "tp": 336742,
+              "fp": 1678,
+              "unmatched": 9779
+            },
+            {
+              "match_weight": 20,
+              "precision": 0.9954335184502503,
+              "recall": 0.9615995450877228,
+              "f1": 0.978224064110973,
+              "tp": 334828,
+              "fp": 1536,
+              "unmatched": 11835
+            },
+            {
+              "match_weight": 30,
+              "precision": 0.9962744965660311,
+              "recall": 0.9323633899006029,
+              "f1": 0.9632600016912416,
+              "tp": 324648,
+              "fp": 1214,
+              "unmatched": 22337
+            }
+          ],
+          "e2e_seconds": 99.62793650000822,
+          "sampled_peak_rss_bytes": 14069334016,
+          "sampled_peak_spill_bytes": 0,
+          "final_spill_bytes": 0
+        }
+      },
+      "postcodeless_datasets": {
+        "pooled_councils_filtered": {
+          "eligible_rows": 347343,
+          "runtime_seconds": 105.13926295901183,
+          "os_peak_rss_bytes": 17472028672,
+          "stages": [
+            {
+              "stage": "exact_matches",
+              "runtime_seconds": 0.2157
+            },
+            {
+              "stage": "peeled_address",
+              "runtime_seconds": 0.2577
+            },
+            {
+              "stage": "splink",
+              "runtime_seconds": 87.7141
+            }
+          ],
+          "operating_points": [
+            {
+              "match_weight": 10,
+              "precision": 0.9890079369318364,
+              "recall": 0.7996476105751376,
+              "f1": 0.884304230302683,
+              "tp": 277752,
+              "fp": 3087,
+              "unmatched": 66504
+            },
+            {
+              "match_weight": 20,
+              "precision": 0.9953780463341644,
+              "recall": 0.6999997121001431,
+              "f1": 0.821957634395516,
+              "tp": 243140,
+              "fp": 1129,
+              "unmatched": 103074
+            },
+            {
+              "match_weight": 30,
+              "precision": 0.9976503797736859,
+              "recall": 0.352058340027005,
+              "f1": 0.5204547195669014,
+              "tp": 122285,
+              "fp": 288,
+              "unmatched": 224770
+            }
+          ],
+          "e2e_seconds": 135.88950370799284,
+          "sampled_peak_rss_bytes": 17380294656,
+          "sampled_peak_spill_bytes": 1383530496,
+          "final_spill_bytes": 0
+        },
+        "pooled_councils_unfiltered": {
+          "eligible_rows": 348199,
+          "runtime_seconds": 111.94746004207991,
+          "os_peak_rss_bytes": 18294915072,
+          "stages": [
+            {
+              "stage": "exact_matches",
+              "runtime_seconds": 0.2603
+            },
+            {
+              "stage": "peeled_address",
+              "runtime_seconds": 0.2549
+            },
+            {
+              "stage": "splink",
+              "runtime_seconds": 101.3942
+            }
+          ],
+          "operating_points": [
+            {
+              "match_weight": 10,
+              "precision": 0.9875950881995679,
+              "recall": 0.7915617218889198,
+              "f1": 0.878778603562672,
+              "tp": 275621,
+              "fp": 3462,
+              "unmatched": 69116
+            },
+            {
+              "match_weight": 20,
+              "precision": 0.9942534533928586,
+              "recall": 0.679252381540441,
+              "f1": 0.8071068674807749,
+              "tp": 236515,
+              "fp": 1367,
+              "unmatched": 110317
+            },
+            {
+              "match_weight": 30,
+              "precision": 0.9970175515770026,
+              "recall": 0.3254633126459295,
+              "f1": 0.4907332028475915,
+              "tp": 113326,
+              "fp": 339,
+              "unmatched": 234534
+            }
+          ],
+          "e2e_seconds": 121.98972458404023,
+          "sampled_peak_rss_bytes": 18163744768,
+          "sampled_peak_spill_bytes": 3073474560,
+          "final_spill_bytes": 0
+        }
+      }
+    },
+    "datasets": {
+      "pooled_councils_filtered": {
+        "eligible_rows": 347343,
+        "runtime_seconds": 101.23079433303792,
+        "os_peak_rss_bytes": 18517377024,
+        "stages": [
+          {
+            "stage": "exact_matches",
+            "runtime_seconds": 0.8146
+          },
+          {
+            "stage": "peeled_address",
+            "runtime_seconds": 0.65
+          },
+          {
+            "stage": "splink",
+            "runtime_seconds": 82.9392
+          }
+        ],
+        "operating_points": [
+          {
+            "match_weight": 10,
+            "precision": 0.9957453587047818,
+            "recall": 0.9898025870681142,
+            "f1": 0.9927650794888343,
+            "tp": 343801,
+            "fp": 1469,
+            "unmatched": 2073
+          },
+          {
+            "match_weight": 20,
+            "precision": 0.9967978082255935,
+            "recall": 0.9804343257241401,
+            "f1": 0.9885483552593384,
+            "tp": 340547,
+            "fp": 1094,
+            "unmatched": 5702
+          },
+          {
+            "match_weight": 30,
+            "precision": 0.9979866508852635,
+            "recall": 0.9418701398905405,
+            "f1": 0.9691167213454688,
+            "tp": 327152,
+            "fp": 660,
+            "unmatched": 19531
+          }
+        ],
+        "e2e_seconds": 131.6657368330052,
+        "sampled_peak_rss_bytes": 18506530816,
+        "sampled_peak_spill_bytes": 3747414016,
+        "final_spill_bytes": 0
+      },
+      "pooled_councils_unfiltered": {
+        "eligible_rows": 348199,
+        "runtime_seconds": 94.76778004097287,
+        "os_peak_rss_bytes": 14113079296,
+        "stages": [
+          {
+            "stage": "exact_matches",
+            "runtime_seconds": 0.8501
+          },
+          {
+            "stage": "peeled_address",
+            "runtime_seconds": 0.6842
+          },
+          {
+            "stage": "splink",
+            "runtime_seconds": 83.0874
+          }
+        ],
+        "operating_points": [
+          {
+            "match_weight": 10,
+            "precision": 0.9915759307354305,
+            "recall": 0.9857437844451018,
+            "f1": 0.9886512565708936,
+            "tp": 343235,
+            "fp": 2916,
+            "unmatched": 2048
+          },
+          {
+            "match_weight": 20,
+            "precision": 0.9934909425852011,
+            "recall": 0.9757609872515429,
+            "f1": 0.9845461500121707,
+            "tp": 339759,
+            "fp": 2226,
+            "unmatched": 6214
+          },
+          {
+            "match_weight": 30,
+            "precision": 0.9957254104003794,
+            "recall": 0.9345747690257583,
+            "f1": 0.9641814836433023,
+            "tp": 325418,
+            "fp": 1397,
+            "unmatched": 21384
+          }
+        ],
+        "e2e_seconds": 103.87341020908207,
+        "sampled_peak_rss_bytes": 14113046528,
+        "sampled_peak_spill_bytes": 0,
+        "final_spill_bytes": 0
+      },
+      "hackney": {
+        "eligible_rows": 113773,
+        "runtime_seconds": 41.03172974998597,
+        "os_peak_rss_bytes": 8110653440,
+        "stages": [
+          {
+            "stage": "exact_matches",
+            "runtime_seconds": 0.3568
+          },
+          {
+            "stage": "peeled_address",
+            "runtime_seconds": 0.2589
+          },
+          {
+            "stage": "splink",
+            "runtime_seconds": 33.6077
+          }
+        ],
+        "operating_points": [
+          {
+            "match_weight": 10,
+            "precision": 0.9978076547188252,
+            "recall": 0.9960887029435807,
+            "f1": 0.9969474378711238,
+            "tp": 113328,
+            "fp": 249,
+            "unmatched": 196
+          },
+          {
+            "match_weight": 20,
+            "precision": 0.9986112339672711,
+            "recall": 0.9922653002030358,
+            "f1": 0.9954281532296108,
+            "tp": 112893,
+            "fp": 157,
+            "unmatched": 723
+          },
+          {
+            "match_weight": 30,
+            "precision": 0.9992757660167131,
+            "recall": 0.9459362063055382,
+            "f1": 0.9718746754683415,
+            "tp": 107622,
+            "fp": 78,
+            "unmatched": 6073
+          }
+        ],
+        "e2e_seconds": 43.72807316703256,
+        "sampled_peak_rss_bytes": 7682113536,
+        "sampled_peak_spill_bytes": 0,
+        "final_spill_bytes": 0
+      },
+      "rhondda": {
+        "eligible_rows": 111241,
+        "runtime_seconds": 33.57659212499857,
+        "os_peak_rss_bytes": 7941488640,
+        "stages": [
+          {
+            "stage": "exact_matches",
+            "runtime_seconds": 0.3143
+          },
+          {
+            "stage": "peeled_address",
+            "runtime_seconds": 0.3255
+          },
+          {
+            "stage": "splink",
+            "runtime_seconds": 25.8427
+          }
+        ],
+        "operating_points": [
+          {
+            "match_weight": 10,
+            "precision": 0.9950438532908089,
+            "recall": 0.9872349223757427,
+            "f1": 0.9911240066964789,
+            "tp": 109821,
+            "fp": 547,
+            "unmatched": 873
+          },
+          {
+            "match_weight": 20,
+            "precision": 0.9963125080462729,
+            "recall": 0.973966433239543,
+            "f1": 0.9850127507534536,
+            "tp": 108345,
+            "fp": 401,
+            "unmatched": 2495
+          },
+          {
+            "match_weight": 30,
+            "precision": 0.9975244449117306,
+            "recall": 0.9381792684351993,
+            "f1": 0.9669421487603306,
+            "tp": 104364,
+            "fp": 259,
+            "unmatched": 6618
+          }
+        ],
+        "e2e_seconds": 36.20670762506779,
+        "sampled_peak_rss_bytes": 7570898944,
+        "sampled_peak_spill_bytes": 0,
+        "final_spill_bytes": 0
+      },
+      "aberdeenshire": {
+        "eligible_rows": 122259,
+        "runtime_seconds": 22.99347837502137,
+        "os_peak_rss_bytes": 7201931264,
+        "stages": [
+          {
+            "stage": "exact_matches",
+            "runtime_seconds": 0.2844
+          },
+          {
+            "stage": "peeled_address",
+            "runtime_seconds": 0.2057
+          },
+          {
+            "stage": "splink",
+            "runtime_seconds": 16.0851
+          }
+        ],
+        "operating_points": [
+          {
+            "match_weight": 10,
+            "precision": 0.9945754619911923,
+            "recall": 0.988278981506474,
+            "f1": 0.9914172246291191,
+            "tp": 120826,
+            "fp": 659,
+            "unmatched": 774
+          },
+          {
+            "match_weight": 20,
+            "precision": 0.9958423415932147,
+            "recall": 0.9795597870095453,
+            "f1": 0.9876339585764414,
+            "tp": 119760,
+            "fp": 500,
+            "unmatched": 1999
+          },
+          {
+            "match_weight": 30,
+            "precision": 0.9972341759648173,
+            "recall": 0.9496151612560221,
+            "f1": 0.9728422993128876,
+            "tp": 116099,
+            "fp": 322,
+            "unmatched": 5838
+          }
+        ],
+        "e2e_seconds": 25.526284208055586,
+        "sampled_peak_rss_bytes": 7151173632,
+        "sampled_peak_spill_bytes": 0,
+        "final_spill_bytes": 0
+      },
+      "mid_sussex": {
+        "eligible_rows": 3701,
+        "runtime_seconds": 9.803330666036345,
+        "os_peak_rss_bytes": 6056067072,
+        "stages": [
+          {
+            "stage": "exact_matches",
+            "runtime_seconds": 0.1488
+          },
+          {
+            "stage": "peeled_address",
+            "runtime_seconds": 0.1551
+          },
+          {
+            "stage": "splink",
+            "runtime_seconds": 5.9734
+          }
+        ],
+        "operating_points": [
+          {
+            "match_weight": 10,
+            "precision": 0.9682494279176201,
+            "recall": 0.9146176708997569,
+            "f1": 0.9406697234959011,
+            "tp": 3385,
+            "fp": 111,
+            "unmatched": 205
+          },
+          {
+            "match_weight": 20,
+            "precision": 0.9748502994011976,
+            "recall": 0.8797622264252905,
+            "f1": 0.9248686266155376,
+            "tp": 3256,
+            "fp": 84,
+            "unmatched": 361
+          },
+          {
+            "match_weight": 30,
+            "precision": 0.9849469722887444,
+            "recall": 0.7778978654417725,
+            "f1": 0.8692632850241546,
+            "tp": 2879,
+            "fp": 44,
+            "unmatched": 778
+          }
+        ],
+        "e2e_seconds": 12.119996582972817,
+        "sampled_peak_rss_bytes": 6007799808,
+        "sampled_peak_spill_bytes": 0,
+        "final_spill_bytes": 0
+      },
+      "gwynedd": {
+        "eligible_rows": 62408,
+        "runtime_seconds": 23.80135408404749,
+        "os_peak_rss_bytes": 6960414720,
+        "stages": [
+          {
+            "stage": "exact_matches",
+            "runtime_seconds": 0.2273
+          },
+          {
+            "stage": "peeled_address",
+            "runtime_seconds": 0.2524
+          },
+          {
+            "stage": "splink",
+            "runtime_seconds": 17.7604
+          }
+        ],
+        "operating_points": [
+          {
+            "match_weight": 10,
+            "precision": 0.9852736644031743,
+            "recall": 0.9648602743238046,
+            "f1": 0.9749601288828801,
+            "tp": 60215,
+            "fp": 900,
+            "unmatched": 1293
+          },
+          {
+            "match_weight": 20,
+            "precision": 0.9883833981493898,
+            "recall": 0.9447987437508012,
+            "f1": 0.9660997509503212,
+            "tp": 58963,
+            "fp": 693,
+            "unmatched": 2752
+          },
+          {
+            "match_weight": 30,
+            "precision": 0.991630217614342,
+            "recall": 0.8827714395590309,
+            "f1": 0.9340397575552071,
+            "tp": 55092,
+            "fp": 465,
+            "unmatched": 6851
+          }
+        ],
+        "e2e_seconds": 26.343576874933206,
+        "sampled_peak_rss_bytes": 6950158336,
+        "sampled_peak_spill_bytes": 0,
+        "final_spill_bytes": 0
+      }
+    },
+    "postcodeless_datasets": {
+      "pooled_councils_filtered": {
+        "eligible_rows": 347343,
+        "runtime_seconds": 94.89372091705445,
+        "os_peak_rss_bytes": 17775083520,
+        "stages": [
+          {
+            "stage": "exact_matches",
+            "runtime_seconds": 0.2194
+          },
+          {
+            "stage": "peeled_address",
+            "runtime_seconds": 0.2517
+          },
+          {
+            "stage": "splink",
+            "runtime_seconds": 77.8123
+          }
+        ],
+        "operating_points": [
+          {
+            "match_weight": 10,
+            "precision": 0.9741760748271759,
+            "recall": 0.8791713090518594,
+            "f1": 0.9242386639467807,
+            "tp": 305374,
+            "fp": 8095,
+            "unmatched": 33874
+          },
+          {
+            "match_weight": 20,
+            "precision": 0.9923098898214134,
+            "recall": 0.7400235502082956,
+            "f1": 0.8477960080939746,
+            "tp": 257042,
+            "fp": 1992,
+            "unmatched": 88309
+          },
+          {
+            "match_weight": 30,
+            "precision": 0.9975408509949847,
+            "recall": 0.355026587551786,
+            "f1": 0.5236759575592987,
+            "tp": 123316,
+            "fp": 304,
+            "unmatched": 223723
+          }
+        ],
+        "e2e_seconds": 122.98315075004939,
+        "sampled_peak_rss_bytes": 17644322816,
+        "sampled_peak_spill_bytes": 1397882880,
+        "final_spill_bytes": 0
+      },
+      "pooled_councils_unfiltered": {
+        "eligible_rows": 348199,
+        "runtime_seconds": 105.90499033301603,
+        "os_peak_rss_bytes": 18058199040,
+        "stages": [
+          {
+            "stage": "exact_matches",
+            "runtime_seconds": 0.2675
+          },
+          {
+            "stage": "peeled_address",
+            "runtime_seconds": 0.2655
+          },
+          {
+            "stage": "splink",
+            "runtime_seconds": 95.1904
+          }
+        ],
+        "operating_points": [
+          {
+            "match_weight": 10,
+            "precision": 0.9722082587577604,
+            "recall": 0.8720386905189274,
+            "f1": 0.9194031387296714,
+            "tp": 303643,
+            "fp": 8680,
+            "unmatched": 35876
+          },
+          {
+            "match_weight": 20,
+            "precision": 0.9910220885123902,
+            "recall": 0.7189911516115784,
+            "f1": 0.8333691178208412,
+            "tp": 250352,
+            "fp": 2268,
+            "unmatched": 95579
+          },
+          {
+            "match_weight": 30,
+            "precision": 0.9967572939094658,
+            "recall": 0.3283955439274668,
+            "f1": 0.4940270199041731,
+            "tp": 114347,
+            "fp": 372,
+            "unmatched": 233480
+          }
+        ],
+        "e2e_seconds": 115.78125887492206,
+        "sampled_peak_rss_bytes": 18051612672,
+        "sampled_peak_spill_bytes": 3125903360,
+        "final_spill_bytes": 0
+      },
+      "hackney": {
+        "eligible_rows": 113773,
+        "runtime_seconds": 39.56270858400967,
+        "os_peak_rss_bytes": 7581892608,
+        "stages": [
+          {
+            "stage": "exact_matches",
+            "runtime_seconds": 0.2125
+          },
+          {
+            "stage": "peeled_address",
+            "runtime_seconds": 0.2167
+          },
+          {
+            "stage": "splink",
+            "runtime_seconds": 32.5624
+          }
+        ],
+        "operating_points": [
+          {
+            "match_weight": 10,
+            "precision": 0.9963662443222567,
+            "recall": 0.9158148242553155,
+            "f1": 0.9543939033103119,
+            "tp": 104195,
+            "fp": 380,
+            "unmatched": 9198
+          },
+          {
+            "match_weight": 20,
+            "precision": 0.9986788123218135,
+            "recall": 0.7574028987545376,
+            "f1": 0.8614658675690672,
+            "tp": 86172,
+            "fp": 114,
+            "unmatched": 27487
+          },
+          {
+            "match_weight": 30,
+            "precision": 0.9994226466838269,
+            "recall": 0.3651569353009941,
+            "f1": 0.5348843197589834,
+            "tp": 41545,
+            "fp": 24,
+            "unmatched": 72204
+          }
+        ],
+        "e2e_seconds": 42.31708416703623,
+        "sampled_peak_rss_bytes": 7381483520,
+        "sampled_peak_spill_bytes": 0,
+        "final_spill_bytes": 0
+      },
+      "rhondda": {
+        "eligible_rows": 111241,
+        "runtime_seconds": 39.112921499996446,
+        "os_peak_rss_bytes": 7664074752,
+        "stages": [
+          {
+            "stage": "exact_matches",
+            "runtime_seconds": 0.2058
+          },
+          {
+            "stage": "peeled_address",
+            "runtime_seconds": 0.2196
+          },
+          {
+            "stage": "splink",
+            "runtime_seconds": 31.8399
+          }
+        ],
+        "operating_points": [
+          {
+            "match_weight": 10,
+            "precision": 0.9861174929365413,
+            "recall": 0.9067430174126446,
+            "f1": 0.9447660260012738,
+            "tp": 100867,
+            "fp": 1420,
+            "unmatched": 8954
+          },
+          {
+            "match_weight": 20,
+            "precision": 0.9933725117593929,
+            "recall": 0.7612840589351049,
+            "f1": 0.8619791136534821,
+            "tp": 84686,
+            "fp": 565,
+            "unmatched": 25990
+          },
+          {
+            "match_weight": 30,
+            "precision": 0.996713360349724,
+            "recall": 0.2807957497685206,
+            "f1": 0.43815401879646515,
+            "tp": 31236,
+            "fp": 103,
+            "unmatched": 79902
+          }
+        ],
+        "e2e_seconds": 41.75684958300553,
+        "sampled_peak_rss_bytes": 7460044800,
+        "sampled_peak_spill_bytes": 0,
+        "final_spill_bytes": 0
+      },
+      "aberdeenshire": {
+        "eligible_rows": 122259,
+        "runtime_seconds": 23.161416541901417,
+        "os_peak_rss_bytes": 7910883328,
+        "stages": [
+          {
+            "stage": "exact_matches",
+            "runtime_seconds": 0.1935
+          },
+          {
+            "stage": "peeled_address",
+            "runtime_seconds": 0.2085
+          },
+          {
+            "stage": "splink",
+            "runtime_seconds": 16.53
+          }
+        ],
+        "operating_points": [
+          {
+            "match_weight": 10,
+            "precision": 0.9950203469693725,
+            "recall": 0.9119819399798788,
+            "f1": 0.9516932334677678,
+            "tp": 111498,
+            "fp": 558,
+            "unmatched": 10203
+          },
+          {
+            "match_weight": 20,
+            "precision": 0.9982244208840947,
+            "recall": 0.7955242558830025,
+            "f1": 0.8854214081532327,
+            "tp": 97260,
+            "fp": 173,
+            "unmatched": 24826
+          },
+          {
+            "match_weight": 30,
+            "precision": 0.9983772342427093,
+            "recall": 0.3472218814156831,
+            "f1": 0.5152476953980787,
+            "tp": 42451,
+            "fp": 69,
+            "unmatched": 79739
+          }
+        ],
+        "e2e_seconds": 26.037072791019455,
+        "sampled_peak_rss_bytes": 7909965824,
+        "sampled_peak_spill_bytes": 0,
+        "final_spill_bytes": 0
+      },
+      "mid_sussex": {
+        "eligible_rows": 3701,
+        "runtime_seconds": 9.197411249973811,
+        "os_peak_rss_bytes": 6005374976,
+        "stages": [
+          {
+            "stage": "exact_matches",
+            "runtime_seconds": 0.1286
+          },
+          {
+            "stage": "peeled_address",
+            "runtime_seconds": 0.1305
+          },
+          {
+            "stage": "splink",
+            "runtime_seconds": 5.5395
+          }
+        ],
+        "operating_points": [
+          {
+            "match_weight": 10,
+            "precision": 0.973507819980849,
+            "recall": 0.8241015941637395,
+            "f1": 0.8925958443078724,
+            "tp": 3050,
+            "fp": 83,
+            "unmatched": 568
+          },
+          {
+            "match_weight": 20,
+            "precision": 0.9851694915254238,
+            "recall": 0.6282085922723588,
+            "f1": 0.7672001319914206,
+            "tp": 2325,
+            "fp": 35,
+            "unmatched": 1341
+          },
+          {
+            "match_weight": 30,
+            "precision": 0.9932088285229203,
+            "recall": 0.31613077546609025,
+            "f1": 0.47960647673703627,
+            "tp": 1170,
+            "fp": 8,
+            "unmatched": 2523
+          }
+        ],
+        "e2e_seconds": 11.524037083028816,
+        "sampled_peak_rss_bytes": 5954961408,
+        "sampled_peak_spill_bytes": 0,
+        "final_spill_bytes": 0
+      },
+      "gwynedd": {
+        "eligible_rows": 62408,
+        "runtime_seconds": 25.056686541996896,
+        "os_peak_rss_bytes": 6977880064,
+        "stages": [
+          {
+            "stage": "exact_matches",
+            "runtime_seconds": 0.1656
+          },
+          {
+            "stage": "peeled_address",
+            "runtime_seconds": 0.1718
+          },
+          {
+            "stage": "splink",
+            "runtime_seconds": 19.3417
+          }
+        ],
+        "operating_points": [
+          {
+            "match_weight": 10,
+            "precision": 0.9836569704471607,
+            "recall": 0.8149435969747468,
+            "f1": 0.8913874088614694,
+            "tp": 50859,
+            "fp": 845,
+            "unmatched": 10704
+          },
+          {
+            "match_weight": 20,
+            "precision": 0.9917328838590577,
+            "recall": 0.5939623125240354,
+            "f1": 0.7429573583203888,
+            "tp": 37068,
+            "fp": 309,
+            "unmatched": 25031
+          },
+          {
+            "match_weight": 30,
+            "precision": 0.9937040065412919,
+            "recall": 0.19473464940392257,
+            "f1": 0.32565181274953775,
+            "tp": 12153,
+            "fp": 77,
+            "unmatched": 50178
+          }
+        ],
+        "e2e_seconds": 27.684142250102013,
+        "sampled_peak_rss_bytes": 6925451264,
+        "sampled_peak_spill_bytes": 0,
+        "final_spill_bytes": 0
+      }
+    }
+  }
+}

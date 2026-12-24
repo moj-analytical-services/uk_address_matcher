@@ -2510,7 +2510,7 @@ wheels = [
 
 [[package]]
 name = "uk-address-matcher"
-version = "2.0.0.dev3"
+version = "2.0.0.dev4"
 source = { editable = "." }
 dependencies = [
     { name = "duckdb" },
