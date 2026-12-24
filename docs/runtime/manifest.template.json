@@ -170,5 +170,15 @@
       "operating_points": []
     }
   },
+  "pooled_precision": {
+    "datasets": {
+      "pooled_councils_filtered": {},
+      "pooled_councils_unfiltered": {}
+    },
+    "postcodeless_datasets": {
+      "pooled_councils_filtered": {},
+      "pooled_councils_unfiltered": {}
+    }
+  },
   "notes": []
 }
