@@ -1,12 +1,12 @@
 # Release validation: `<target-release>`
 
-**Matching completed in supplied-postcode and postcode-less modes.** Overall
-status: `<completed|incomplete>`.
+Postcode conditions: supplied and postcode-less. Overall status:
+`<completed|incomplete>`.
 
 Target release: **`<target-release>`**. Installed/source software version:
 **`<software-version>`**.
 
-## Preparation
+## Medium Preparation
 
 `<canonical-rows>` canonical rows; E2E runtime **`<precleaning-runtime>` seconds**.
 
@@ -20,7 +20,7 @@ Sampled peak RSS **`<precleaning-rss>` GB**; sampled peak allocated spill
 | `<stage>` | `<runtime-or-Unavailable>` |
 | Overall full-canonical preparation | `<precleaning-runtime>` |
 
-## Resource Usage
+## Medium Balanced Resource Usage
 
 | Mode | Dataset | Runtime (s) | Peak RSS (GB) | Peak spill (GB) |
 |---|---|---:|---:|---:|
@@ -41,7 +41,7 @@ Sampled peak RSS **`<precleaning-rss>` GB**; sampled peak allocated spill
 
 All monitored jobs finished with `<zero-or-other>` spill remaining.
 
-## Supplied Postcodes
+## Medium Balanced: Supplied Postcodes
 
 ### Matching Summary At MW 10
 
@@ -113,7 +113,7 @@ All monitored jobs finished with `<zero-or-other>` spill remaining.
 | 20 | `<percent>` | `<percent>` | `<percent>` | `<count>` | `<count>` | `<count>` |
 | 30 | `<percent>` | `<percent>` | `<percent>` | `<count>` | `<count>` | `<count>` |
 
-## Postcode-less Inputs
+## Medium Balanced: Postcode-less Inputs
 
 ### Matching Summary At MW 10
 
@@ -184,6 +184,24 @@ All monitored jobs finished with `<zero-or-other>` spill remaining.
 | 10 | `<percent>` | `<percent>` | `<percent>` | `<count>` | `<count>` | `<count>` |
 | 20 | `<percent>` | `<percent>` | `<percent>` | `<count>` | `<count>` | `<count>` |
 | 30 | `<percent>` | `<percent>` | `<percent>` | `<count>` | `<count>` | `<count>` |
+
+## Medium Pooled Councils With Precision Acceptance
+
+| Postcode condition | Pooled view | Eligible | Runtime (s) | Peak RSS (GB) | Peak spill (GB) |
+|---|---|---:|---:|---:|---:|
+| Supplied | Restricted | `<count>` | `<runtime>` | `<rss>` | `<spill>` |
+| Supplied | Unrestricted | `<count>` | `<runtime>` | `<rss>` | `<spill>` |
+| Postcode-less | Restricted | `<count>` | `<runtime>` | `<rss>` | `<spill>` |
+| Postcode-less | Unrestricted | `<count>` | `<runtime>` | `<rss>` | `<spill>` |
+
+| Postcode condition | Pooled view | MW | Precision | Recall | F1 | TP | FP | Unmatched |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `<condition>` | `<view>` | `<weight>` | `<percent>` | `<percent>` | `<percent>` | `<count>` | `<count>` | `<count>` |
+
+<!-- Fill one row per postcode condition, pooled view and MW (10, 20, 30). -->
+
+<!-- If High was selected, repeat the Medium sections with High headings,
+using only the High manifest data. -->
 
 ## Notes
 
