@@ -23,14 +23,18 @@ Existing CI checks still apply; this does not automatically publish a release.
 
 The check covers:
 
-1. Ask for the target release version (`v1.x.x`) and raw canonical data path.
-2. Verify a fresh installation and prepare the full national canonical data,
-   using 10 chunks and a 16GB DuckDB limit unless explicitly overridden. Measure
-   total and stage runtime, peak RSS and spill usage.
-3. Verify the prepared output and activate its path in the private benchmark config.
-4. Run pooled councils against the full canonical, then Hackney, Rhondda,
-   Aberdeenshire, Mid Sussex and Gwynedd against regional filters on that same
-   prepared data. Retain national term frequencies and indexes.
+1. Confirm the target release version, source ref, raw canonical data path and
+   whether to include High alongside Medium.
+2. Verify a fresh installation and prepare the full national canonical data
+   separately for each selected mode, using 10 cleaning chunks and a single
+   canonical Parquet output per mode. Use a 16 GB DuckDB limit unless explicitly
+   overridden. Measure total and stage runtime, peak RSS and spill usage.
+3. Verify each prepared bundle. Offer to activate Medium in the private
+   benchmark config after validation.
+4. For each selected mode, run the Balanced matrix for both postcode conditions
+   as specified in the skill. Repeat the restricted and unrestricted pooled
+   views with Precision acceptance and record those results separately. Retain
+   national term frequencies and indexes.
 5. Record precision, recall, F1, TP, FP and unmatched at MW 10, 20 and 30, alongside
    labelled stage timings and resources. Detailed curves are a separate exercise.
 6. Review the results before updating the existing performance figures. Leave
@@ -42,8 +46,9 @@ replacing that version's pair on a rerun: a self-contained `manifest.json` and a
 readable `report.md` generated from its values. Start from
 [manifest.template.json](../runtime/manifest.template.json). The JSON contains only
 the release label, installed software version, status, national precleaning count
-and E2E runtime, eligible counts and matching runtimes, MW 10/20/30 precision,
-recall, F1, TP, FP and unmatched for all six datasets, and short limitation notes.
+and E2E runtime for each selected mode, eligible counts and matching runtimes,
+MW 10/20/30 precision, recall, F1, TP, FP and unmatched for each job, and short
+limitation notes.
 Keep exact values and consistent units. The Markdown presents these results as
 concise tables, not a diagnostic log.
 
