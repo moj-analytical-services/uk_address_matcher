@@ -1798,7 +1798,7 @@ def _apply_contextual_acceptance(
         ),
         prediction_floor=prediction_floor,
     )
-    # Bind the exported trees once, before ranking and returning the winning rows.
+    # Bind the exported model once, before ranking and returning the winning rows.
     scored = f"__ukam__tmp_context_{_uid()}"
     con.execute(f"""
         CREATE TEMP TABLE "{scored}" AS
@@ -1826,7 +1826,7 @@ def _contextual_decisions(
         ),
         strengths AS (
             SELECT *, greatest(0.000001, least(0.999999, score)) AS p,
-                IF(eligible, exp(0.4798381971 + 0.9149296219 * ln(p / (1 - p))), 0)
+                IF(eligible, exp(0.4991232871 + 0.9060746527 * ln(p / (1 - p))), 0)
                     AS strength
             FROM checked
         ),

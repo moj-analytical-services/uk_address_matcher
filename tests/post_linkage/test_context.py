@@ -94,19 +94,20 @@ def test_postcode_requires_other_anchors_and_two_known_comparisons() -> None:
           (52, 104, 1, 14, 'Orbit End', 'ORBIT 4', 'ZZ1 1AA', 'ZZ1 1AA', NULL),
           (52, 5, 2, 12, 'Orbit End', 'ORBIT 5', 'ZZ1 1AA', '', NULL),
           (53, 106, 1, 10, 'Orbit Yard', 'ORBIT 6', 'ZZ2 1AA', 'ZZ2 1BB', NULL),
-          (54, 2, 1, 20, 'Orbit Two', 'ORBIT 2', 'ZZ1 1AA', 'ZZ1 1AA', NULL)
+          (54, 2, 1, 20, 'Orbit Two', 'ORBIT 2', 'ZZ1 1AA', 'ZZ1 1AA', NULL),
+          (55, 107, 1, 20, 'Orbit Barn', 'ORBIT BARN', 'ZZ1 1AA', 'ZZ1 1AA', NULL)
     """)
-    assert [r["input_id"] for r in rows] == [2, 51, 51, 52, 52, 53, 54]
-    assert [r["use_postcode_model"] for r in rows] == [
-        False,
-        True,
-        True,
-        False,
-        False,
-        False,
-        False,
+    assert [r["input_id"] for r in rows] == [2, 51, 51, 52, 52, 53, 54, 55]
+    assert [(r["postcode_agrees"], r["postcode_advantage"]) for r in rows] == [
+        (None, None),
+        (1, 1),
+        (0, -1),
+        (None, None),
+        (None, None),
+        (None, None),
+        (None, None),
+        (1, 0),
     ]
-    assert [r["postcode_advantage"] for r in rows] == [0, 1, -1, 0, 0, 0, 0]
 
 
 def test_conflicting_district_does_not_confer_an_advantage() -> None:
@@ -121,8 +122,7 @@ def test_conflicting_district_does_not_confer_an_advantage() -> None:
     assert len(rows) == 2
     for row in rows:
         assert row["postcode_agrees"] is None
-        assert row["postcode_advantage"] == 0
-        assert not row["use_postcode_model"]
+        assert row["postcode_advantage"] is None
 
 
 def test_repeated_and_contradictory_votes_do_not_supply_a_fiftieth_property() -> None:
@@ -137,7 +137,7 @@ def test_repeated_and_contradictory_votes_do_not_supply_a_fiftieth_property() ->
     """)
     assert rows[-1]["input_id"] == 53
     assert rows[-1]["postcode_agrees"] is None
-    assert not rows[-1]["use_postcode_model"]
+    assert rows[-1]["postcode_advantage"] is None
 
 
 def test_reporting_chooses_once_then_applies_each_policy() -> None:

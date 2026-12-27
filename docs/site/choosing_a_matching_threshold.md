@@ -10,6 +10,31 @@ Suppose you enter ‘12 Rose Lane’. If the register lists both ‘Flat 1, 12 R
 
 The matcher also considers other inputs that point to the same property. With `matching_num_chunks` above 1, it can only compare inputs in the same chunk. This can change scores and matches. We used the default of 1 below.
 
+## How does the matcher decide?
+
+```mermaid
+flowchart TD
+    A["1. Blocking"] --> B["2. Splink weights"]
+    B --> C["3. Rerank shortlist"]
+    C --> D["4. First-pass classifier"]
+    D --> E{"Clear and undisputed?"}
+    E -->|Yes| F["Keep the leader"]
+    E -->|No| G["5. Contextual reranking"]
+    G --> H{"One eligible winner?"}
+    H -->|No| X["Leave unmatched"]
+    H -->|Yes| J["Calculate confidence"]
+    F --> J
+    J --> K{"Meets profile and minimum?"}
+    K -->|Yes| L["Report the match"]
+    K -->|No| X
+```
+
+Blocking finds plausible properties. Splink scores each pair, then the reranker compares the shortlist. The first classifier gives the leading property a provisional score from 0 to 1.
+
+If the choice is uncertain or another input points to the same property, the matcher looks again. It can keep the leader, promote the runner-up or leave the address unmatched.
+
+Only the final `match_confidence` is compared with your minimum. A higher minimum can remove a match, but it cannot change which property wins.
+
 ## Setting a minimum
 
 Use this as the last stage in your matcher's `stages` list.
@@ -33,16 +58,16 @@ We replayed saved `SplinkStage` shortlists for 133,971 residential addresses fro
 
 | Minimum | Balanced<br>Precision | Balanced<br>Recall | Precision mode<br>Precision | Precision mode<br>Recall |
 |---|---:|---:|---:|---:|
-| None | 98.68% | 97.22% | 99.52% | 94.02% |
-| 0.80 | 99.17% | 96.21% | 99.52% | 94.01% |
-| 0.90 | 99.38% | 95.06% | 99.52% | 93.94% |
-| 0.94 | 99.53% | 93.72% | 99.53% | 93.72% |
-| 0.95 | 99.55% | 93.12% | 99.55% | 93.12% |
-| 0.96 | 99.59% | 92.27% | 99.59% | 92.27% |
-| 0.98 | 99.69% | 87.97% | 99.69% | 87.97% |
-| 0.99 | 99.77% | 79.61% | 99.77% | 79.61% |
+| None | 98.68% | 97.24% | 99.50% | 94.15% |
+| 0.80 | 99.16% | 96.26% | 99.50% | 94.14% |
+| 0.90 | 99.36% | 95.18% | 99.50% | 94.08% |
+| 0.94 | 99.51% | 93.90% | 99.51% | 93.90% |
+| 0.95 | 99.55% | 93.34% | 99.55% | 93.34% |
+| 0.96 | 99.58% | 92.54% | 99.58% | 92.54% |
+| 0.98 | 99.67% | 88.71% | 99.67% | 88.71% |
+| 0.99 | 99.78% | 80.15% | 99.78% | 80.15% |
 
-Why is precision so high at 0.95? Of the 1,191 matches scoring from 0.95 to just below 0.96, 95.55% were correct. The minimum also keeps every higher score, bringing precision to 99.55% overall.
+Why is precision so high at 0.95? Of the 1,122 matches scoring from 0.95 to just below 0.96, 95.45% were correct. The minimum also keeps every higher score, bringing precision to 99.55% overall.
 
 Both profiles kept the same matches from 0.94 upwards in this trial. Check a labelled sample of your own addresses before choosing a minimum.
 
