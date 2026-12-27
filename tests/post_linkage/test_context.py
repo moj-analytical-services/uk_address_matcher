@@ -48,3 +48,21 @@ def test_frozen_claims_exclude_repeated_text_and_use_the_actual_floor() -> None:
     assert second["other_advantage"] == -12
     assert second["margin"] == -3
     assert second["support"] == first["support"]
+
+
+def test_distinguish_full_address_equality_from_partial_word_coverage() -> None:
+    first, second, single = _features("""
+        VALUES
+          (1, 21, 1, 20, '7 Lunar-Rise', '7 LUNAR RISE', NULL, NULL, NULL),
+          (1, 22, 2, 17, '7 Lunar-Rise', 'LUNAR RISE', NULL, NULL, NULL),
+          (2, 23, 1, 12, 'Lunar Lodge', 'LUNAR LODGE', NULL, NULL, NULL)
+    """)
+    assert first["same_text"] == 1 and second["same_text"] == 0
+    assert first["words_gap"] == -second["words_gap"] == 1
+    assert second["candidate_coverage"] == 1
+    assert second["source_coverage"] == 2 / 3
+    assert second["source_has_number"] == 1
+    assert second["length_difference"] == 1
+    assert single["source_has_number"] == 0
+    assert single["other_weight"] is None
+    assert single["support"] is None

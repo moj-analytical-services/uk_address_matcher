@@ -40,7 +40,14 @@ def contextual_evidence(
         ),
         pairs AS MATERIALIZED (
             SELECT s.input_id, property_id, original_rank, weight, r.support,
-                r.source_key
+                r.source_key,
+                regexp_replace(upper(candidate_text), '[^A-Z0-9]', '', 'g')
+                    AS candidate_key,
+                greatest(len(r.source_key), len(candidate_key)) AS longest,
+                regexp_split_to_array(upper(source_text), '[^A-Z0-9]+') AS source_words,
+                string_split(candidate_text, ' ') AS candidate_words,
+                regexp_extract(upper(source_text), '[0-9]+[A-Z]?') AS source_number,
+                regexp_extract(candidate_text, '[0-9]+[A-Z]?') AS candidate_number
             FROM shortlist s JOIN review r USING (input_id)
             WHERE original_rank <= 2
         ),
@@ -69,7 +76,43 @@ def contextual_evidence(
                 rival_weight, rival_support, coalesce(claims, 0) AS rival_count,
                 weight - rival_weight AS weight_advantage, rival_lead,
                 rival_similarity, rival_length_gap, weight - third_weight AS third_gap,
-                weight - trusted_weight AS trusted_advantage
+                weight - trusted_weight AS trusted_advantage,
+                levenshtein(left(source_key, 8), left(candidate_key, 8)) AS head_distance,
+                (right(source_key, 6) = right(candidate_key, 6))::INTEGER AS same_tail,
+                jaro_winkler_similarity(source_words[1], candidate_words[1])
+                    AS first_similarity,
+                len(list_intersect(source_words[1:3], candidate_words[1:3]))
+                    AS early_hits,
+                starts_with(source_key, candidate_key)::INTEGER AS starts_with_candidate,
+                (source_number = candidate_number)::INTEGER AS first_number_equal,
+                1 - levenshtein(left(source_key, 12), left(candidate_key, 12))
+                    / greatest(1, least(12, longest))
+                    AS prefix_similarity,
+                len(list_intersect(source_words, candidate_words)) AS common_words,
+                common_words / greatest(1, len(list_distinct(candidate_words)))
+                    AS candidate_coverage,
+                common_words / greatest(1, len(list_distinct(source_words)))
+                    AS source_coverage,
+                (source_words[1] = candidate_words[1])::INTEGER AS same_first_word,
+                (regexp_extract_all(source_key, '[0-9]+')
+                    = regexp_extract_all(candidate_key, '[0-9]+'))::INTEGER
+                    AS same_digits,
+                1 - levenshtein(left(source_key, 32), left(candidate_key, 32))
+                    / greatest(1, least(32, longest))
+                    AS text_similarity,
+                jaro_winkler_similarity(left(source_key, 16), left(candidate_key, 16))
+                    AS start_similarity,
+                jaro_winkler_similarity(right(source_key, 16), right(candidate_key, 16))
+                    AS end_similarity,
+                (head_distance = 0)::INTEGER AS same_head,
+                (contains(source_key, candidate_key)
+                    OR contains(candidate_key, source_key))::INTEGER AS contained,
+                least(len(source_key), len(candidate_key))
+                    / greatest(1, longest) AS length_ratio,
+                len(source_key) AS source_length,
+                (source_key = candidate_key)::INTEGER AS same_text,
+                (source_number <> '')::INTEGER AS source_has_number,
+                abs(len(source_key) - len(candidate_key)) AS length_difference
             FROM pairs p
             LEFT JOIN competition USING (input_id, original_rank)
             LEFT JOIN alternatives USING (input_id)
@@ -78,9 +121,18 @@ def contextual_evidence(
             b.weight AS other_weight, a.weight - b.weight AS margin,
             b.rival_support AS other_rival_support,
             b.weight_advantage AS other_advantage, b.rival_count AS other_rival_count,
+            b.text_similarity AS other_similarity,
+            a.text_similarity - b.text_similarity AS similarity_gap,
+            a.start_similarity - b.start_similarity AS start_gap,
+            a.end_similarity - b.end_similarity AS end_gap,
+            a.candidate_coverage - b.candidate_coverage AS coverage_gap,
+            a.common_words - b.common_words AS words_gap,
+            a.prefix_similarity - b.prefix_similarity AS prefix_gap,
             b.trusted_advantage AS other_trusted_advantage,
             b.rival_lead AS other_rival_lead,
-            b.rival_similarity AS other_rival_similarity
+            b.rival_similarity AS other_rival_similarity,
+            a.early_hits - b.early_hits AS early_gap,
+            a.head_distance - b.head_distance AS distance_gap
         FROM evidence a LEFT JOIN evidence b
             ON a.input_id = b.input_id AND a.original_rank <> b.original_rank
     """)
