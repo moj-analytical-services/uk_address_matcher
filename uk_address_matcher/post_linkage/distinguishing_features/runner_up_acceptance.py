@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from importlib.resources import files
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 
 from uk_address_matcher.cleaning.local_keys import _premises_suffix_sql
 from uk_address_matcher.cleaning.pipelines import _classify_numericless
@@ -37,10 +37,8 @@ def _caller_limits(weight: float, lead: float | None) -> list[tuple[str, str]]:
 
 
 def _acceptance_conditions(
-    profile: str, weight: float, lead: float | None | Literal["auto"]
+    profile: str, weight: float, lead: float | None
 ) -> list[tuple[str, str]]:
-    if lead == "auto":
-        lead = 0.1
     conditions = _caller_limits(weight, lead)
     if profile == "balanced" and (lead is None or lead < _BALANCED_NUMERICLESS_LEAD):
         conditions.append(
@@ -147,39 +145,18 @@ def _acceptance_sql(name: str) -> str:
     )
 
 
-def _apply_learned_acceptance(
-    con: duckdb.DuckDBPyConnection,
-    accepted: duckdb.DuckDBPyRelation,
-    best: duckdb.DuckDBPyRelation,
-    adjusted: duckdb.DuckDBPyRelation,
-    raw: duckdb.DuckDBPyRelation,
-    profile: Literal["balanced", "precision"],
-    *,
-    canonical: duckdb.DuckDBPyRelation | None = None,
-) -> duckdb.DuckDBPyRelation:
-    reports = _learned_reports_with_support(
-        con, accepted, best, adjusted, raw, profile, canonical=canonical
-    )
-    return reports.project("* EXCLUDE (first_pass_support)")
-
-
 def _learned_reports_with_support(
     con: duckdb.DuckDBPyConnection,
     accepted: duckdb.DuckDBPyRelation,
     best: duckdb.DuckDBPyRelation,
     adjusted: duckdb.DuckDBPyRelation,
     raw: duckdb.DuckDBPyRelation,
-    profile: Literal["balanced", "precision"],
     *,
     canonical: duckdb.DuckDBPyRelation | None = None,
 ) -> duckdb.DuckDBPyRelation:
     """Retain support only on reports that survived the full first pass."""
     recovery = ""
-    if (
-        profile == "balanced"
-        and canonical is not None
-        and "classificationcode" in canonical.columns
-    ):
+    if canonical is not None and "classificationcode" in canonical.columns:
         recovery = f"""
             OR proposals.id IN (
                 WITH premises_inputs AS (
@@ -217,7 +194,7 @@ def _learned_reports_with_support(
         WHERE CASE
             WHEN proposals.status = 'missing or invalid score'
             THEN error('Missing model evidence for eligible reports')
-            ELSE proposals.{profile}_uprn IS NOT NULL {recovery}
+            ELSE proposals.balanced_uprn IS NOT NULL {recovery}
         END
     """)
 
@@ -227,16 +204,12 @@ def _contextual_eligibility(
     shortlist: duckdb.DuckDBPyRelation,
     source: duckdb.DuckDBPyRelation,
     minimum_match_weight: float,
-    minimum_distinguishability: float | None,
 ) -> duckdb.DuckDBPyRelation:
-    """Check each property against caller limits and all rival premises."""
-    limits = _caller_limits(minimum_match_weight, minimum_distinguishability)
-    # Compare the runner-up with the leader, preserving its published gap to third.
-    alternate = shortlist.project("""
-        * REPLACE (IF(candidate_rank = 2, 1, 2) AS candidate_rank,
-            match_weight - max(match_weight) OVER (PARTITION BY ukam_address_id_r)
-                AS distinguishability)
-    """)
+    """Apply the weight floor and premise checks to both candidates."""
+    limits = _caller_limits(minimum_match_weight, None)
+    alternate = shortlist.project(
+        "* REPLACE (IF(candidate_rank = 2, 1, 2) AS candidate_rank)"
+    )
     allowed = _accept_shortlist(con, shortlist, source, limits).union(
         _accept_shortlist(con, alternate, source, limits)
     )

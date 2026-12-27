@@ -8,6 +8,5 @@ WITH scored AS (
     FROM cases c LEFT JOIN ukam_scores s USING (id)
 )
 SELECT *,
-    CASE WHEN status='scored' AND support >= 0.30 THEN emitted END AS balanced_uprn,
-    CASE WHEN status='scored' AND weight >= 8 AND support >= 0.90 THEN emitted END AS precision_uprn
+    CASE WHEN status='scored' AND support >= 0.30 THEN emitted END AS balanced_uprn
 FROM scored

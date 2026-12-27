@@ -48,6 +48,8 @@ Both profiles kept the same matches from 0.94 upwards in this trial. Check a lab
 
 ## Existing settings
 
-`match_weight` and `distinguishability` describe the original shortlist. By default, `minimum_distinguishability="auto"` applies a 0.1 gap on the first pass. The review can then choose a different address. An explicit gap applies to both passes, so a positive gap prevents the runner-up from taking first place. `minimum_match_weight` still applies to both.
+Use `minimum_match_confidence` to filter matches from the bundled model. There is no direct conversion from a gap in match weights to a confidence score. The original `match_weight` and `distinguishability` are still available for inspection.
+
+`minimum_distinguishability` is only configurable with custom Splink settings or when reranking is disabled. These runs do not produce confidence scores.
 
 See [performance and benchmarking](./performance.md) to check the trade-off on your own data.

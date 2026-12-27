@@ -55,6 +55,7 @@ if TYPE_CHECKING:
     from uk_address_matcher.sql_pipeline.runner import DebugOptions
 
 
+_FIRST_PASS_GAP = 0.1
 _RERANKER_COLUMNS = (
     "common_end_tokens_hist",
     "clean_full_address",
@@ -96,12 +97,9 @@ class SplinkStage(MatchingStage):
             and recall); ``"precision"`` prioritises fewer false matches. With
             the bundled model and reranking enabled, precision reports a subset
             of balanced matches.
-        minimum_match_weight: Minimum ``match_weight`` required after reranking.
-        minimum_distinguishability: The default uses a 0.1 first-pass lead
-            and lets contextual evidence change the winner. An explicit lead
-            applies to both passes. Use ``None`` to disable this minimum.
         minimum_match_confidence: Optional inclusive minimum from 0 to 1
             applied after the profile. Requires the bundled model and reranking.
+        minimum_match_weight: Minimum ``match_weight`` required after reranking.
         custom_splink_settings: Optional custom Splink settings. Character
             retrieval is disabled so the custom blocking rules are respected.
             Use ``None`` for the bundled model.
@@ -109,15 +107,17 @@ class SplinkStage(MatchingStage):
             columns needed for debugging and waterfall charts.
         rerank_candidates: Apply candidate-level reranking to the Splink scores.
             When disabled, apply rule-based acceptance to the unadjusted scores.
+        minimum_distinguishability: Legacy weight gap for custom settings or
+            disabled reranking only. Use ``None`` to disable that gap.
     """
 
     acceptance_profile: Literal["balanced", "precision"] = "balanced"
-    minimum_match_weight: float = -20.0
-    minimum_distinguishability: float | None | Literal["auto"] = "auto"
     minimum_match_confidence: float | None = None
+    minimum_match_weight: float = -20.0
     custom_splink_settings: SettingsCreator | None = field(default=None, repr=False)
     retain_intermediate_calculation_columns: bool = False
     rerank_candidates: bool = True
+    minimum_distinguishability: float | None = _FIRST_PASS_GAP
 
     _predict_threshold_match_weight: ClassVar[float] = -20
     _improve_threshold_match_weight: ClassVar[float] = -20
@@ -151,6 +151,15 @@ class SplinkStage(MatchingStage):
         if self.acceptance_profile not in {"balanced", "precision"}:
             raise ValueError("acceptance_profile must be 'balanced' or 'precision'.")
 
+        if self._uses_confidence and self.minimum_distinguishability not in (
+            None,
+            _FIRST_PASS_GAP,
+        ):
+            raise ValueError(
+                "minimum_distinguishability is only available with custom settings "
+                "or disabled reranking. Use minimum_match_confidence instead."
+            )
+
         minimum = self.minimum_match_confidence
         if minimum is not None:
             if (
@@ -159,8 +168,12 @@ class SplinkStage(MatchingStage):
                 or not 0 <= minimum <= 1
             ):
                 raise ValueError("minimum_match_confidence must be between 0 and 1.")
-            if not self.rerank_candidates or self.custom_splink_settings is not None:
+            if not self._uses_confidence:
                 raise ValueError("minimum_match_confidence requires bundled reranking.")
+
+    @property
+    def _uses_confidence(self) -> bool:
+        return self.rerank_candidates and self.custom_splink_settings is None
 
     def _release_splink_tables(self) -> None:
         """Drop this run's Splink tables via Splink's public API."""
@@ -274,9 +287,7 @@ class SplinkStage(MatchingStage):
             owned_frames.append(df_predict)
             raw_prediction_ddb = df_predict.as_duckdbpyrelation()
             # The fitted model needs both bundled comparisons and reranker evidence.
-            use_learned_acceptance = (
-                self.rerank_candidates and self.custom_splink_settings is None
-            )
+            use_learned_acceptance = self._uses_confidence
 
             prediction_output = project_splink_predictions(
                 con,
@@ -369,7 +380,11 @@ class SplinkStage(MatchingStage):
             eligibility_profile = (
                 "balanced" if use_learned_acceptance else self.acceptance_profile
             )
-            lead = self.minimum_distinguishability
+            lead = (
+                _FIRST_PASS_GAP
+                if use_learned_acceptance
+                else self.minimum_distinguishability
+            )
             accepted = _accept_shortlist(
                 con,
                 best,
@@ -397,7 +412,6 @@ class SplinkStage(MatchingStage):
                     best,
                     evidence,
                     raw_prediction_ddb,
-                    "balanced",
                     canonical=canonical_addresses,
                 )
                 frozen = _materialise_splink_table(con, reports, "first_pass")
@@ -406,7 +420,6 @@ class SplinkStage(MatchingStage):
                     best,
                     source_context,
                     self.minimum_match_weight,
-                    None if lead == "auto" else lead,
                 )
                 accepted = _apply_contextual_acceptance(
                     con,

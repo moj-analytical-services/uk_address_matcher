@@ -227,15 +227,9 @@ def test_context_reports_keep_the_selected_alias_and_respect_abstentions() -> No
             first_pass,
             prediction_floor=stage._predict_threshold_match_weight,
         )
-        strict = _contextual_eligibility(
-            con,
-            shortlist,
-            source,
-            stage.minimum_match_weight,
-            0.1,
+        eligibility = _contextual_eligibility(
+            con, shortlist, source, stage.minimum_match_weight
         )
-        assert strict.filter("original_rank = 2 AND allowed").fetchall() == []
-        eligibility = _contextual_eligibility(con, shortlist, source, -20, None)
         scored = con.sql(f"""
             SELECT f.*, g.allowed, CASE
                 WHEN input_id = 4 THEN 0.30
