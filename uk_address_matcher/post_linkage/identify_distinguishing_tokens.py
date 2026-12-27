@@ -1776,3 +1776,34 @@ def _contextual_reranking_features(
         WHERE b.candidate_rank <= 3
     """)
     return contextual_evidence(con, candidates, prediction_floor)
+
+
+def _contextual_decisions(
+    con: DuckDBPyConnection, scored: DuckDBPyRelation
+) -> DuckDBPyRelation:
+    """Keep one decision per reviewed input, even if both candidates fail."""
+    return con.sql(f"""
+        WITH checked AS (
+            SELECT input_id, original_rank, weight, support, rival_count,
+                allowed AND isfinite(weight) AND weight >= -3 AS eligible,
+                CASE WHEN isfinite(selection_score) AND selection_score BETWEEN 0 AND 1
+                     THEN selection_score
+                     ELSE error('Missing or invalid contextual score') END AS score
+            FROM ({scored.sql_query()})
+        ),
+        winners AS (
+            SELECT * FROM checked
+            QUALIFY row_number() OVER (
+                PARTITION BY input_id
+                ORDER BY eligible DESC NULLS LAST, score DESC, original_rank
+            ) = 1
+        )
+        SELECT input_id, IF(eligible, original_rank, NULL) AS winning_rank,
+            IF(eligible, score, NULL) AS selection_score,
+            (eligible AND score >= 0.50) IS TRUE AS report_balanced,
+            report_balanced AND (score >= 0.940 OR (
+                original_rank = 1 AND weight >= 8 AND support >= 0.95
+                AND rival_count = 0
+            )) IS TRUE AS report_precision
+        FROM winners
+    """)
