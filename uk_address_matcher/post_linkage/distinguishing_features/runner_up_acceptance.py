@@ -24,9 +24,7 @@ _BOUNDARIES = {
 }
 
 
-def _acceptance_conditions(
-    profile: str, weight: float, lead: float | None
-) -> list[tuple[str, str]]:
+def _caller_limits(weight: float, lead: float | None) -> list[tuple[str, str]]:
     conditions = [("minimum_match_weight", f"match_weight >= {weight}")]
     if lead is not None:
         conditions.append(
@@ -35,6 +33,13 @@ def _acceptance_conditions(
                 f"distinguishability IS NULL OR distinguishability >= {lead}",
             )
         )
+    return conditions
+
+
+def _acceptance_conditions(
+    profile: str, weight: float, lead: float | None
+) -> list[tuple[str, str]]:
+    conditions = _caller_limits(weight, lead)
     if profile == "balanced" and (lead is None or lead < _BALANCED_NUMERICLESS_LEAD):
         conditions.append(
             (
@@ -212,4 +217,31 @@ def _learned_reports_with_support(
             THEN error('Missing model evidence for eligible reports')
             ELSE proposals.{profile}_uprn IS NOT NULL {recovery}
         END
+    """)
+
+
+def _contextual_eligibility(
+    con: duckdb.DuckDBPyConnection,
+    shortlist: duckdb.DuckDBPyRelation,
+    source: duckdb.DuckDBPyRelation,
+    minimum_match_weight: float,
+    minimum_distinguishability: float | None,
+) -> duckdb.DuckDBPyRelation:
+    """Check each property against caller limits and all rival premises."""
+    limits = _caller_limits(minimum_match_weight, minimum_distinguishability)
+    # Compare the runner-up with the leader, preserving its published gap to third.
+    alternate = shortlist.project("""
+        * REPLACE (IF(candidate_rank = 2, 1, 2) AS candidate_rank,
+            match_weight - max(match_weight) OVER (PARTITION BY ukam_address_id_r)
+                AS distinguishability)
+    """)
+    allowed = _accept_shortlist(con, shortlist, source, limits).union(
+        _accept_shortlist(con, alternate, source, limits)
+    )
+    return con.sql(f"""
+        SELECT b.ukam_address_id_r AS input_id, b.candidate_rank AS original_rank,
+            a.unique_id_l IS NOT NULL AS allowed
+        FROM ({shortlist.sql_query()}) b
+        LEFT JOIN ({allowed.sql_query()}) a USING (ukam_address_id_r, unique_id_l)
+        WHERE b.candidate_rank <= 2
     """)
