@@ -20,6 +20,8 @@ from uk_address_matcher.post_linkage.identify_distinguishing_tokens import (
     _contextual_reports,
     _contextual_reranking_features,
 )
+from uk_address_matcher.post_linkage.match_result.result import MatchResult
+from uk_address_matcher.sql_pipeline.match_reasons import MatchReason
 
 
 def _features(rows: str) -> list[dict[str, object]]:
@@ -267,3 +269,27 @@ def test_context_reports_keep_the_selected_alias_and_respect_abstentions() -> No
                 .fetchall()
                 == expected
             )
+
+
+def test_report_lists_the_displaced_leader_as_an_alternative() -> None:
+    with duckdb.connect() as con:
+        con.execute("""
+            CREATE TEMP TABLE candidates AS SELECT * FROM (VALUES
+                (1, 10, 101, 1, 'FLAT A', 'ZZ1 1AA', 12, 2),
+                (1, 20, 201, 2, 'FLAT B', 'ZZ1 1AA', 10, NULL)
+            ) t(unique_id_r, unique_id_l, ukam_address_id_l, candidate_rank,
+                clean_full_address_l, postcode_l, match_weight, distinguishability)
+        """)
+        stage = SplinkStage()
+        stage.best_matches_table = stage.improved_predictions_table = "candidates"
+        emitted = con.sql(f"""
+            SELECT 1 AS unique_id, 20 AS resolved_canonical_id, 20 AS ukam_label,
+                '{MatchReason.SPLINK.value}' AS match_reason, 0.98 AS match_confidence
+        """)
+        result = MatchResult(emitted, con, _splink_stage=stage)
+        report = result._messy_id_report(1, display_output=False)["report"]
+        summary = report.split("## Match scores:")[0]
+        assert "1st:" in summary and "FLAT A" in summary
+        assert "unique_id=10, ukam_address_id=101" in summary
+        assert "FLAT B" not in summary
+        assert "Final confidence: 0.98" in report

@@ -87,6 +87,7 @@ def _accept_shortlist(
     conditions: list[tuple[str, str]],
     *,
     third_contender_floor: float | None = None,
+    max_rank: int = 1,
 ) -> duckdb.DuckDBPyRelation:
     ordinary_filter = _acceptance_filter_sql(conditions)
     lead_projection = ""
@@ -122,14 +123,14 @@ def _accept_shortlist(
         ),
         ordinary_winners AS (
             SELECT * FROM shortlist
-            WHERE candidate_rank = 1 AND unique_id_l IS NOT NULL AND {ordinary_filter}
+            WHERE candidate_rank <= {max_rank} AND unique_id_l IS NOT NULL
+                AND {ordinary_filter}
         ),
         {_premise_conflicts_sql()}
         SELECT winner.* EXCLUDE (is_numericless, clean_full_address_r,
                                  source_key, candidate_key{raw_lead_projection})
         FROM ordinary_winners AS winner
-        LEFT JOIN premise_conflicts AS conflict USING (ukam_address_id_r)
-        WHERE conflict.ukam_address_id_r IS NULL
+        ANTI JOIN premise_conflicts USING (ukam_address_id_r, candidate_rank)
     """)
 
 
@@ -207,12 +208,7 @@ def _contextual_eligibility(
 ) -> duckdb.DuckDBPyRelation:
     """Apply the weight floor and premise checks to both candidates."""
     limits = _caller_limits(minimum_match_weight, None)
-    alternate = shortlist.project(
-        "* REPLACE (IF(candidate_rank = 2, 1, 2) AS candidate_rank)"
-    )
-    allowed = _accept_shortlist(con, shortlist, source, limits).union(
-        _accept_shortlist(con, alternate, source, limits)
-    )
+    allowed = _accept_shortlist(con, shortlist, source, limits, max_rank=2)
     return con.sql(f"""
         SELECT b.ukam_address_id_r AS input_id, b.candidate_rank AS original_rank,
             a.unique_id_l IS NOT NULL AS allowed
