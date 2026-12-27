@@ -21,6 +21,14 @@ from uk_address_matcher.post_linkage.distinguishing_features import (
     property_text,
     relation_markers,
 )
+from uk_address_matcher.post_linkage.distinguishing_features.acceptance import (
+    _accept_shortlist,
+    _acceptance_conditions,
+    _apply_contextual_acceptance,
+    _contextual_eligibility,
+    _learned_reports_with_support,
+    _source_context,
+)
 from uk_address_matcher.post_linkage.distinguishing_features.name_aliases import (
     _preserve_anchored_name_aliases,
 )
@@ -29,15 +37,7 @@ from uk_address_matcher.post_linkage.distinguishing_features.numeric_range impor
     ensure_numeric_range_struct,
     project_splink_predictions,
 )
-from uk_address_matcher.post_linkage.distinguishing_features.runner_up_acceptance import (
-    _accept_shortlist,
-    _acceptance_conditions,
-    _contextual_eligibility,
-    _learned_reports_with_support,
-    _source_context,
-)
 from uk_address_matcher.post_linkage.identify_distinguishing_tokens import (
-    _apply_contextual_acceptance,
     _improve_predictions_using_distinguishing_tokens,
     _rerank_guarded_premise_names,
 )

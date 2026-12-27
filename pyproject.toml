@@ -67,6 +67,7 @@ build-backend = "setuptools.build_meta"
     "data/*.csv",
     "data/*.json",
     "data/learned_acceptance/*.sql",
+    "data/learned_acceptance/*.json",
     "analysis/chart_defs/*.json",
     "labelling/app/*.css",
     "labelling/app/*.html",

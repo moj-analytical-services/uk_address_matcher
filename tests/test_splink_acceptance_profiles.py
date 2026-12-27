@@ -7,7 +7,7 @@ import duckdb
 import pytest
 
 from uk_address_matcher import AddressMatcher, SplinkStage, prepare_canonical_folder
-from uk_address_matcher.post_linkage.distinguishing_features.runner_up_acceptance import (
+from uk_address_matcher.post_linkage.distinguishing_features.acceptance import (
     _accept_shortlist,
     _acceptance_conditions,
     _acceptance_filter_sql,
@@ -284,7 +284,7 @@ def test_learned_acceptance_support_and_pair_integrity() -> None:
                 SELECT ukam_address_id_r AS i, i AS id FROM ({rank_one.sql_query()})
             ),
             ukam_features AS ({_acceptance_sql("features")}),
-            ukam_scores AS ({_acceptance_sql("model")})
+            ukam_scores AS ({_acceptance_sql("candidate_support")})
             SELECT support FROM ukam_scores ORDER BY id
         """).fetchall()
         assert [score for (score,) in scores[:2]] == pytest.approx(

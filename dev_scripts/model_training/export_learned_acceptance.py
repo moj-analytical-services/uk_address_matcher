@@ -13,7 +13,7 @@ from uk_address_matcher import (
     PeeledAddressStage,
     SplinkStage,
 )
-from uk_address_matcher.post_linkage.distinguishing_features.runner_up_acceptance import (
+from uk_address_matcher.post_linkage.distinguishing_features.acceptance import (
     _accept_shortlist,
     _acceptance_conditions,
     _acceptance_sql,
