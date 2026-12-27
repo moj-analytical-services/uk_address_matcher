@@ -1,110 +1,53 @@
 # Choosing a matching threshold
 
-Fuzzy matches found by `uk_address_matcher` in the `matcher.match().matches()` table have two scores associated with them: `match_weight` and `distinguishability`.[^splink-only]
+Start with **balanced** to find more correct matches. Choose **precision** if linking to the wrong address would be more costly than leaving one unmatched.
 
-By default, `SplinkStage` uses a permissive MW minimum of `-20.0`, a
-distinguishability minimum of `0.1`, and the `balanced` profile. The user
-should tune the acceptance policy to the quality of their input data and the
-cost of a false match.
+## What does the score mean?
 
-Once you have decided on a threshold, you can set it in the `SplinkStage` parameters:
+`match_confidence` runs from 0 to 1. A score near 0.95 means we expect about 95 in every 100 similar matches to be correct.
+
+Suppose you enter ‘12 Rose Lane’. If the register lists both ‘Flat 1, 12 Rose Lane’ and ‘Flat 2, 12 Rose Lane’, either could fit. The second plausible address lowers confidence in the first. Adding ‘Flat 1’ helps the matcher tell them apart.
+
+The matcher also considers other inputs that point to the same property. With `matching_num_chunks` above 1, it can only compare inputs in the same chunk. This can change scores and matches. We used the default of 1 below.
+
+## Setting a minimum
+
+Use this as the last stage in your matcher's `stages` list.
 
 ```python
-matcher = AddressMatcher(
-    canonical_addresses=df_canonical,
-    addresses_to_match=df_messy,
-    con=con,
-    stages=[
-        ExactMatchStage(),
-        PeeledAddressStage(),
-        UniqueTrigramStage(),
-        SplinkStage(
-            acceptance_profile="balanced",
-            minimum_match_weight=10.0,
-            minimum_distinguishability=1.0,
-        ),
-    ],
+from uk_address_matcher import SplinkStage
+
+stage = SplinkStage(
+    acceptance_profile="precision",
+    minimum_match_confidence=0.96,
 )
 ```
 
-## What do these scores mean?
+The profile chooses which matches to accept. Here the minimum keeps scores of **0.96 or above** and leaves the rest unmatched. Omit `minimum_match_confidence` to use the profile on its own. Earlier stages are unaffected. Read `match_confidence` in `matcher.match().matches()`. Only matches from the bundled Splink model with reranking enabled have a confidence score.
 
-### Match weight
+## How many matches will I keep?
 
-`match_weight` is Splink's score for the selected candidate.
+**Precision** is the percentage of returned matches that were correct. **Recall** is the percentage of all labelled addresses we matched correctly.
 
-Higher values mean stronger evidence that the messy address and canonical address are the same place. Lower values are weaker matches. Negative values are often a sign that the candidate was retained only because the stage is in a very permissive mode. Raising `minimum_match_weight` filters out weak matches.
+We replayed saved `SplinkStage` shortlists for 133,971 residential addresses from Aberdeenshire, Cornwall and Rhondda. For each council, we fitted the contextual model and calibrated the scores on the other two.
 
-### Distinguishability
+| Minimum | Balanced<br>Precision | Balanced<br>Recall | Precision mode<br>Precision | Precision mode<br>Recall |
+|---|---:|---:|---:|---:|
+| None | 98.68% | 97.22% | 99.52% | 94.02% |
+| 0.80 | 99.17% | 96.21% | 99.52% | 94.01% |
+| 0.90 | 99.38% | 95.06% | 99.52% | 93.94% |
+| 0.94 | 99.53% | 93.72% | 99.53% | 93.72% |
+| 0.95 | 99.55% | 93.12% | 99.55% | 93.12% |
+| 0.96 | 99.59% | 92.27% | 99.59% | 92.27% |
+| 0.98 | 99.69% | 87.97% | 99.69% | 87.97% |
+| 0.99 | 99.77% | 79.61% | 99.77% | 79.61% |
 
-`distinguishability` is the gap in `match_weight` between the best candidate and the next best candidate for the same messy address. Higher values mean the winner is clearly ahead. Low values mean the top two candidates look similar, which is often where false positives come from. Raising `minimum_distinguishability` filters out ambiguous matches.
+Why is precision so high at 0.95? Of the 1,191 matches scoring from 0.95 to just below 0.96, 95.55% were correct. The minimum also keeps every higher score, bringing precision to 99.55% overall.
 
-[^splink-only]: These scores are only calculated for `SplinkStage` matches and do not apply, for example, to `ExactMatchStage` matches.
+Both profiles kept the same matches from 0.94 upwards in this trial. Check a labelled sample of your own addresses before choosing a minimum.
 
+## Existing settings
 
-To illustrate why we need both scores, consider the following examples.
+`match_weight` and `distinguishability` describe the original shortlist. By default, `minimum_distinguishability="auto"` applies a 0.1 gap on the first pass. The review can then choose a different address. An explicit gap applies to both passes, so a positive gap prevents the runner-up from taking first place. `minimum_match_weight` still applies to both.
 
-
-#### Example 1:
-
-##### Messy address:
-```
-Flat 165 Block 3 Rose Square, Hammersmith And Fulham, EG1 2EG
-```
-
-##### Candidates
-```
-Flat 165 A Block 3 Rose Square, Hammersmith And Fulham, EG1 2EG
-Flat 165 B Block 3 Rose Square, Hammersmith And Fulham, EG1 2EG
-```
-
-These two candidates will both get a high match score due to the large amount of matching information, but will have zero distinguishability.
-
-#### Example 2:
-
-##### Messy address:
-```
-1 High St, AB1 2CD
-```
-
-##### Candidates
-```
-1 High Street, AB1 2CD
-1 High Street, WX1 2YZ
-```
-
-Neither of these candidate will have a high match score because they are very short, but they will have high distinguishability due to the different postcodes.
-
-## Choosing thresholds
-
-Unfortunately, the best thresholds to use depend on various factors such as the quality and type of your input data (e.g. businesses vs residential), and whether you are matching to a small geographical area or the whole country.  There's therefore no one-size-fits-all answer to what thresholds to use.
-
-As a starting point we recommend trying the following settings:
-
-```python
-SplinkStage(
-    minimum_match_weight=10.0,
-    minimum_distinguishability=1.0,
-    acceptance_profile="balanced",
-)
-```
-
-`acceptance_profile` determines how sensitive matching is to false positives:
-
-- `balanced` requires `MW + 2.5 * distinguishability >= 11.35`. This is the
-  F1-oriented decision boundary on the current release benchmark.
-- `precision` also requires
-  `distinguishability >= max(0, 12.85 - 0.12 * MW)`. This boundary achieved
-  99.70% precision on the current pooled release benchmark.
-
-The profile does not replace the minimum values. They still need tuning for the
-input data and use case. A sole candidate with `NULL` distinguishability passes
-the profile formula because there is no competing top-two gap.
-
-To pick optimal minimums for your use case, use labelled data and a
-precision-recall curve. See [performance and benchmarking](./performance.md)
-for more details.
-
-The previous `final_match_weight_threshold` and
-`final_distinguishability_threshold` arguments remain as compatibility aliases,
-but new code should use the minimum names.
+See [performance and benchmarking](./performance.md) to check the trade-off on your own data.

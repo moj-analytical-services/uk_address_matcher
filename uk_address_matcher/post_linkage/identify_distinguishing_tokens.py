@@ -13,6 +13,9 @@ from uk_address_matcher.post_linkage.distinguishing_features.numeric_range impor
     NumericRangeRerankerConfig,
     build_numeric_range_candidate_pool,
 )
+from uk_address_matcher.post_linkage.distinguishing_features.runner_up_acceptance import (
+    _acceptance_sql,
+)
 from uk_address_matcher.sql_pipeline.helpers import (
     _drop_table_and_registered_aliases,
     _uid,
@@ -1778,6 +1781,36 @@ def _contextual_reranking_features(
     return contextual_evidence(con, candidates, prediction_floor)
 
 
+def _apply_contextual_acceptance(
+    con: DuckDBPyConnection,
+    shortlist: DuckDBPyRelation,
+    reports: DuckDBPyRelation,
+    eligibility: DuckDBPyRelation,
+    profile: Literal["balanced", "precision"],
+    prediction_floor: float,
+) -> DuckDBPyRelation:
+    evidence = _contextual_reranking_features(
+        con,
+        shortlist,
+        reports.project(
+            "ukam_address_id_r AS id, unique_id_l AS emitted, "
+            "first_pass_support AS support"
+        ),
+        prediction_floor=prediction_floor,
+    )
+    # Bind the exported trees once, before ranking and returning the winning rows.
+    scored = f"__ukam__tmp_context_{_uid()}"
+    con.execute(f"""
+        CREATE TEMP TABLE "{scored}" AS
+        SELECT input_id, original_rank, weight, support, rival_count, allowed,
+            ({_acceptance_sql("context")}) AS selection_score
+        FROM ({evidence.sql_query()}) features
+        JOIN ({eligibility.sql_query()}) gates USING (input_id, original_rank)
+    """).fetchall()
+    decisions = _contextual_decisions(con, con.table(scored))
+    return _contextual_reports(con, shortlist, reports, decisions, profile)
+
+
 def _contextual_decisions(
     con: DuckDBPyConnection, scored: DuckDBPyRelation
 ) -> DuckDBPyRelation:
@@ -1791,19 +1824,29 @@ def _contextual_decisions(
                      ELSE error('Missing or invalid contextual score') END AS score
             FROM ({scored.sql_query()})
         ),
+        strengths AS (
+            SELECT *, greatest(0.000001, least(0.999999, score)) AS p,
+                IF(eligible, exp(0.4798381971 + 0.9149296219 * ln(p / (1 - p))), 0)
+                    AS strength
+            FROM checked
+        ),
         winners AS (
-            SELECT * FROM checked
-            QUALIFY row_number() OVER (
+            SELECT *, lead(strength, 1, 0) OVER ranked AS rival
+            FROM strengths
+            WINDOW ranked AS (
                 PARTITION BY input_id
                 ORDER BY eligible DESC NULLS LAST, score DESC, original_rank
-            ) = 1
+            )
+            QUALIFY row_number() OVER ranked = 1
         )
-        SELECT input_id, IF(eligible, original_rank, NULL) AS winning_rank,
+        SELECT input_id, IF(strength > rival, original_rank, NULL) AS winning_rank,
             IF(eligible, score, NULL) AS selection_score,
-            (eligible AND score >= 0.50) IS TRUE AS report_balanced,
-            report_balanced AND (score >= 0.940 OR (
-                original_rank = 1 AND weight >= 8 AND support >= 0.95
-                AND rival_count = 0
+            -- One unit of evidence allows for neither candidate being correct.
+            strength / (1 + strength + rival) AS match_confidence,
+            winning_rank IS NOT NULL AND match_confidence >= 0.50 AS report_balanced,
+            report_balanced AND (match_confidence >= 0.94 OR (
+                original_rank = 1 AND score >= 0.50 AND weight >= 8
+                AND support >= 0.95 AND rival_count = 0
             )) IS TRUE AS report_precision
         FROM winners
     """)
@@ -1823,13 +1866,17 @@ def _contextual_reports(
     return con.sql(f"""
         WITH reviewed AS MATERIALIZED ({decisions.sql_query()}),
         retained AS (
-            SELECT r.* EXCLUDE (first_pass_support)
+            SELECT r.* EXCLUDE (first_pass_support),
+                least(0.999999, first_pass_support) AS p
             FROM ({reports.sql_query()}) r
             ANTI JOIN reviewed d ON r.ukam_address_id_r = d.input_id
         )
-        SELECT * FROM retained
+        SELECT * EXCLUDE (p),
+            1 / (1 + exp(0.2582516604 - 1.1756923116 * ln(p / (1 - p))))
+                AS match_confidence
+        FROM retained
         UNION ALL BY NAME
-        SELECT b.* FROM ({shortlist.sql_query()}) b
+        SELECT b.*, d.match_confidence FROM ({shortlist.sql_query()}) b
         JOIN reviewed d ON b.ukam_address_id_r = d.input_id
             AND b.candidate_rank = d.winning_rank
         WHERE d.{report_column}

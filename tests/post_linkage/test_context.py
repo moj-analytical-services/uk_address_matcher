@@ -162,11 +162,11 @@ def test_reporting_chooses_once_then_applies_each_policy() -> None:
             "input_id, winning_rank, report_balanced, report_precision"
         ).fetchall() == [
             (1, 2, True, False),
-            (2, 1, True, True),
-            (3, 1, True, False),
+            (2, None, False, False),
+            (3, 1, True, True),
             (4, 1, True, True),
             (5, None, False, False),
-            (6, 1, False, False),
+            (6, 1, True, False),
         ]
 
 
@@ -232,7 +232,7 @@ def test_context_reports_keep_the_selected_alias_and_respect_abstentions() -> No
             shortlist,
             source,
             stage.minimum_match_weight,
-            stage.minimum_distinguishability,
+            0.1,
         )
         assert strict.filter("original_rank = 2 AND allowed").fetchall() == []
         eligibility = _contextual_eligibility(con, shortlist, source, -20, None)
@@ -264,7 +264,7 @@ def test_context_reports_keep_the_selected_alias_and_respect_abstentions() -> No
             ("precision", common),
         ):
             result = _contextual_reports(con, shortlist, reports, decisions, profile)
-            assert result.columns == shortlist.columns
+            assert result.columns == [*shortlist.columns, "match_confidence"]
             assert (
                 result.order("ukam_address_id_r")
                 .project(

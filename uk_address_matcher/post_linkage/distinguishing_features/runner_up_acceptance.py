@@ -37,8 +37,10 @@ def _caller_limits(weight: float, lead: float | None) -> list[tuple[str, str]]:
 
 
 def _acceptance_conditions(
-    profile: str, weight: float, lead: float | None
+    profile: str, weight: float, lead: float | None | Literal["auto"]
 ) -> list[tuple[str, str]]:
+    if lead == "auto":
+        lead = 0.1
     conditions = _caller_limits(weight, lead)
     if profile == "balanced" and (lead is None or lead < _BALANCED_NUMERICLESS_LEAD):
         conditions.append(

@@ -32,10 +32,12 @@ from uk_address_matcher.post_linkage.distinguishing_features.numeric_range impor
 from uk_address_matcher.post_linkage.distinguishing_features.runner_up_acceptance import (
     _accept_shortlist,
     _acceptance_conditions,
-    _apply_learned_acceptance,
+    _contextual_eligibility,
+    _learned_reports_with_support,
     _source_context,
 )
 from uk_address_matcher.post_linkage.identify_distinguishing_tokens import (
+    _apply_contextual_acceptance,
     _improve_predictions_using_distinguishing_tokens,
     _rerank_guarded_premise_names,
 )
@@ -85,8 +87,8 @@ def _materialise_splink_table(
 class SplinkStage(MatchingStage):
     """Probabilistic matching stage built on Splink.
 
-    Usually run after deterministic stages. Returns the winner's
-    ``match_weight`` and its lead over the runner-up (``distinguishability``).
+    With the bundled model and reranking, ``match_confidence`` estimates
+    how often similar choices are correct. Weights describe the shortlist.
 
     Args:
         acceptance_profile: Sets the cut-off for accepting the top candidate
@@ -95,9 +97,11 @@ class SplinkStage(MatchingStage):
             the bundled model and reranking enabled, precision reports a subset
             of balanced matches.
         minimum_match_weight: Minimum ``match_weight`` required after reranking.
-        minimum_distinguishability: Minimum distinguishability required after
-            reranking. Use ``None`` to disable this minimum. When there is no
-            runner-up, this minimum does not apply.
+        minimum_distinguishability: The default uses a 0.1 first-pass lead
+            and lets contextual evidence change the winner. An explicit lead
+            applies to both passes. Use ``None`` to disable this minimum.
+        minimum_match_confidence: Optional inclusive minimum from 0 to 1
+            applied after the profile. Requires the bundled model and reranking.
         custom_splink_settings: Optional custom Splink settings. Character
             retrieval is disabled so the custom blocking rules are respected.
             Use ``None`` for the bundled model.
@@ -109,7 +113,8 @@ class SplinkStage(MatchingStage):
 
     acceptance_profile: Literal["balanced", "precision"] = "balanced"
     minimum_match_weight: float = -20.0
-    minimum_distinguishability: float | None = 0.1
+    minimum_distinguishability: float | None | Literal["auto"] = "auto"
+    minimum_match_confidence: float | None = None
     custom_splink_settings: SettingsCreator | None = field(default=None, repr=False)
     retain_intermediate_calculation_columns: bool = False
     rerank_candidates: bool = True
@@ -145,6 +150,17 @@ class SplinkStage(MatchingStage):
     def __post_init__(self) -> None:
         if self.acceptance_profile not in {"balanced", "precision"}:
             raise ValueError("acceptance_profile must be 'balanced' or 'precision'.")
+
+        minimum = self.minimum_match_confidence
+        if minimum is not None:
+            if (
+                isinstance(minimum, bool)
+                or not isinstance(minimum, (float, int))
+                or not 0 <= minimum <= 1
+            ):
+                raise ValueError("minimum_match_confidence must be between 0 and 1.")
+            if not self.rerank_candidates or self.custom_splink_settings is not None:
+                raise ValueError("minimum_match_confidence requires bundled reranking.")
 
     def _release_splink_tables(self) -> None:
         """Drop this run's Splink tables via Splink's public API."""
@@ -353,6 +369,7 @@ class SplinkStage(MatchingStage):
             eligibility_profile = (
                 "balanced" if use_learned_acceptance else self.acceptance_profile
             )
+            lead = self.minimum_distinguishability
             accepted = _accept_shortlist(
                 con,
                 best,
@@ -360,7 +377,7 @@ class SplinkStage(MatchingStage):
                 _acceptance_conditions(
                     eligibility_profile,
                     self.minimum_match_weight,
-                    self.minimum_distinguishability,
+                    lead,
                 ),
                 third_contender_floor=(
                     self.minimum_match_weight
@@ -374,15 +391,37 @@ class SplinkStage(MatchingStage):
                     evidence = evidence.project(
                         "*, 0.0::DOUBLE AS numeric_range_adjustment"
                     )
-                accepted = _apply_learned_acceptance(
+                reports = _learned_reports_with_support(
                     con,
                     accepted,
                     best,
                     evidence,
                     raw_prediction_ddb,
-                    self.acceptance_profile,
+                    "balanced",
                     canonical=canonical_addresses,
                 )
+                frozen = _materialise_splink_table(con, reports, "first_pass")
+                eligibility = _contextual_eligibility(
+                    con,
+                    best,
+                    source_context,
+                    self.minimum_match_weight,
+                    None if lead == "auto" else lead,
+                )
+                accepted = _apply_contextual_acceptance(
+                    con,
+                    best,
+                    con.table(frozen),
+                    eligibility,
+                    self.acceptance_profile,
+                    self._predict_threshold_match_weight,
+                )
+                if self.minimum_match_confidence is not None:
+                    accepted = accepted.filter(
+                        f"match_confidence >= {float(self.minimum_match_confidence)}"
+                    )
+            else:
+                accepted = accepted.project("*, NULL::DOUBLE AS match_confidence")
             audit_columns = "".join(
                 f", {column}"
                 for column in _RANGE_AUDIT_COLUMNS
@@ -394,7 +433,8 @@ class SplinkStage(MatchingStage):
                 ukam_address_id_l AS canonical_ukam_address_id,
                 '{MatchReason.SPLINK.value}' AS match_reason,
                 match_weight,
-                distinguishability
+                distinguishability,
+                match_confidence
                 {audit_columns}
             """)
             workspace.close()

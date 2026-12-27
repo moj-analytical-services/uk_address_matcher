@@ -25,6 +25,7 @@ def test_public_api_is_focused_and_keyword_only() -> None:
         "acceptance_profile",
         "minimum_match_weight",
         "minimum_distinguishability",
+        "minimum_match_confidence",
         "custom_splink_settings",
         "retain_intermediate_calculation_columns",
         "rerank_candidates",
@@ -218,6 +219,17 @@ def test_acceptance_profile_is_validated(profile: str) -> None:
         SplinkStage(acceptance_profile=profile)  # type: ignore[arg-type]
 
 
+@pytest.mark.parametrize("value", [-0.01, 1.01, float("nan"), float("inf"), True])
+def test_invalid_confidence_minimum(value: float) -> None:
+    with pytest.raises(ValueError, match="minimum_match_confidence"):
+        SplinkStage(minimum_match_confidence=value)
+
+
+def test_confidence_needs_a_calibrated_model() -> None:
+    with pytest.raises(ValueError, match="minimum_match_confidence"):
+        SplinkStage(rerank_candidates=False, minimum_match_confidence=0.8)
+
+
 def test_learned_acceptance_support_and_pair_integrity() -> None:
     with duckdb.connect() as con:
         best = con.sql("""
@@ -381,11 +393,13 @@ def test_learned_profiles_preserve_physical_winners_across_execution_modes() -> 
             ).match() as result:
                 matches = result.matches(all_columns=True)
                 assert "support" not in matches.columns
+                assert "match_confidence" in result.matches().columns
                 rows = (
                     matches.order("address_id, original_address_concat")
                     .project("""
                     address_id, original_address_concat, canonical_address_id,
-                    canonical_ukam_address_id, match_weight, distinguishability
+                    canonical_ukam_address_id, match_weight, distinguishability,
+                    match_confidence
                 """)
                     .fetchall()
                 )
@@ -406,11 +420,21 @@ def test_learned_profiles_preserve_physical_winners_across_execution_modes() -> 
         balanced, shortlist = run(SplinkStage())
         assert len(balanced) == 3
         assert balanced[1][2] == "1"
+        threshold = balanced[1][-1]
+        assert 0 < threshold < 1
+        limited, _ = run(SplinkStage(minimum_match_confidence=threshold))
+        assert limited[1] == balanced[1]
+        assert all(row[-1] is None or row[-1] >= threshold for row in limited)
+        rejected, _ = run(SplinkStage(minimum_match_confidence=1))
+        assert all(row[2] is None and row[-1] is None for row in rejected)
         assert run(SplinkStage(retain_intermediate_calculation_columns=True)) == (
             balanced,
             shortlist,
         )
-        assert run(SplinkStage(), chunks=2)[0] == balanced
+        chunked, _ = run(SplinkStage(), chunks=2)
+        # The same properties win here, but only rows in the same chunk compete.
+        assert [r[:-1] for r in chunked] == [r[:-1] for r in balanced]
+        assert all(r[-1] is None or 0 <= r[-1] <= 1 for r in chunked)
         precision, precision_shortlist = run(SplinkStage(acceptance_profile="precision"))
         assert precision_shortlist == shortlist
         assert any(row[2] is not None for row in precision)
