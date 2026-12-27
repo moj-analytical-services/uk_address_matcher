@@ -66,3 +66,60 @@ def test_distinguish_full_address_equality_from_partial_word_coverage() -> None:
     assert single["source_has_number"] == 0
     assert single["other_weight"] is None
     assert single["support"] is None
+
+
+def test_postcode_requires_other_anchors_and_two_known_comparisons() -> None:
+    rows = _features("""
+        SELECT i, i, 1, 30, 'Orbit ' || i, 'ORBIT ' || i, 'ZZ1 1AA',
+            IF(i=1, 'ZZ1 1BB', 'ZZ1 1AA'), 0.99
+        FROM range(1, 51) t(i)
+        UNION ALL VALUES
+          (51, 102, 1, 20, 'Orbit Annex', 'ORBIT 2', 'ZZ1 1AA', 'ZZ1 1AA', NULL),
+          (51, 3, 2, 18, 'Orbit Annex', 'ORBIT 3', 'ZZ1 1AA', 'ZZ1 1BB', NULL),
+          (52, 104, 1, 14, 'Orbit End', 'ORBIT 4', 'ZZ1 1AA', 'ZZ1 1AA', NULL),
+          (52, 5, 2, 12, 'Orbit End', 'ORBIT 5', 'ZZ1 1AA', '', NULL),
+          (53, 106, 1, 10, 'Orbit Yard', 'ORBIT 6', 'ZZ2 1AA', 'ZZ2 1BB', NULL),
+          (54, 2, 1, 20, 'Orbit Two', 'ORBIT 2', 'ZZ1 1AA', 'ZZ1 1AA', NULL)
+    """)
+    assert [r["input_id"] for r in rows] == [2, 51, 51, 52, 52, 53, 54]
+    assert [r["use_postcode_model"] for r in rows] == [
+        False,
+        True,
+        True,
+        False,
+        False,
+        False,
+        False,
+    ]
+    assert [r["postcode_advantage"] for r in rows] == [0, 1, -1, 0, 0, 0, 0]
+
+
+def test_conflicting_district_does_not_confer_an_advantage() -> None:
+    rows = _features("""
+        SELECT i, i, 1, 30, 'Orbit ' || i, 'ORBIT ' || i, 'ZZ1 1AA',
+            IF(i<=2, 'ZZ1 1BB', 'ZZ1 1AA'), 0.99
+        FROM range(1, 51) t(i)
+        UNION ALL VALUES
+          (51, 60, 1, 20, 'Orbit Annex', 'ANNEX', 'ZZ1 1AA', 'ZZ1 1AA', NULL),
+          (51, 61, 2, 18, 'Orbit Annex', 'ORBIT', 'ZZ1 1AA', 'ZZ1 1BB', NULL)
+    """)
+    assert len(rows) == 2
+    for row in rows:
+        assert row["postcode_agrees"] is None
+        assert row["postcode_advantage"] == 0
+        assert not row["use_postcode_model"]
+
+
+def test_repeated_and_contradictory_votes_do_not_supply_a_fiftieth_property() -> None:
+    rows = _features("""
+        SELECT i, i, 1, 22, 'Comet ' || i, 'COMET ' || i, 'ZZ9 1AA', 'ZZ9 1AA', 0.99
+        FROM range(1, 50) t(i)
+        UNION ALL VALUES
+          (50, 49, 1, 22, 'Comet 49', 'COMET 49', 'ZZ9 1AA', 'ZZ9 1AA', 0.99),
+          (51, 50, 1, 22, 'Comet 50', 'COMET 50', 'ZZ9 1AA', 'ZZ9 1AA', 0.99),
+          (52, 50, 1, 22, 'Comet 50', 'COMET 50', 'ZZ9 1AA', 'ZZ9 1BB', 0.99),
+          (53, 51, 1, 12, 'Comet Barn', 'COMET BARN', 'ZZ9 1AA', 'ZZ9 1AA', NULL)
+    """)
+    assert rows[-1]["input_id"] == 53
+    assert rows[-1]["postcode_agrees"] is None
+    assert not rows[-1]["use_postcode_model"]

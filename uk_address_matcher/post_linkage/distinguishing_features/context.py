@@ -13,6 +13,8 @@ if TYPE_CHECKING:
 class _ContextPolicy:
     anchor_support: float = 0.97
     trusted_support: float = 0.90
+    minimum_other_anchors: int = 50
+    maximum_conflict_rate: float = 0.02
 
 
 def contextual_evidence(
@@ -23,23 +25,42 @@ def contextual_evidence(
     return con.sql(f"""
         WITH shortlist AS MATERIALIZED ({candidates.sql_query()}),
         leaders AS MATERIALIZED (
-            SELECT input_id, property_id, weight, support,
+            SELECT input_id, property_id, weight, support, district, postcode_match,
                 regexp_replace(upper(source_text), '[^A-Z0-9]', '', 'g') AS source_key,
                 support >= {policy.anchor_support} AS confident
             FROM shortlist WHERE original_rank = 1
+        ),
+        anchors AS MATERIALIZED (
+            SELECT district, property_id, min(postcode_match)::INTEGER AS agrees
+            FROM leaders
+            WHERE confident AND postcode_match IS NOT NULL
+            GROUP BY district, property_id
+            HAVING min(postcode_match) = max(postcode_match)
+        ),
+        districts AS (
+            SELECT district, count(*) AS observations, sum(1 - agrees) AS disagreements
+            FROM anchors GROUP BY district
         ),
         disputed AS (
             SELECT property_id FROM leaders GROUP BY property_id HAVING count(*) > 1
         ),
         review AS (
-            SELECT l.input_id, l.source_key, l.support
+            SELECT l.input_id, l.source_key, l.support,
+                observations - (a.agrees IS NOT NULL)::INTEGER AS other_anchors,
+                other_anchors >= {policy.minimum_other_anchors}
+                    AND disagreements - coalesce(1 - a.agrees, 0)
+                        <= {policy.maximum_conflict_rate} * other_anchors AS use_postcode
             FROM leaders l
+            LEFT JOIN districts USING (district)
+            LEFT JOIN anchors a USING (district, property_id)
             LEFT JOIN disputed d USING (property_id)
             WHERE l.confident IS NOT TRUE
                 OR d.property_id IS NOT NULL
         ),
         pairs AS MATERIALIZED (
             SELECT s.input_id, property_id, original_rank, weight, r.support,
+                CASE WHEN use_postcode THEN postcode_match::INTEGER END
+                    AS postcode_agrees,
                 r.source_key,
                 regexp_replace(upper(candidate_text), '[^A-Z0-9]', '', 'g')
                     AS candidate_key,
@@ -72,7 +93,7 @@ def contextual_evidence(
             GROUP BY p.input_id, p.original_rank
         ),
         evidence AS MATERIALIZED (
-            SELECT p.input_id, p.original_rank, weight, support,
+            SELECT p.input_id, p.original_rank, weight, support, postcode_agrees,
                 rival_weight, rival_support, coalesce(claims, 0) AS rival_count,
                 weight - rival_weight AS weight_advantage, rival_lead,
                 rival_similarity, rival_length_gap, weight - third_weight AS third_gap,
@@ -117,7 +138,9 @@ def contextual_evidence(
             LEFT JOIN competition USING (input_id, original_rank)
             LEFT JOIN alternatives USING (input_id)
         )
-        SELECT a.*,
+        SELECT a.*, (a.postcode_agrees IS NOT NULL AND (b.original_rank IS NULL
+                   OR b.postcode_agrees IS NOT NULL)) AS use_postcode_model,
+            coalesce(a.postcode_agrees - b.postcode_agrees, 0) AS postcode_advantage,
             b.weight AS other_weight, a.weight - b.weight AS margin,
             b.rival_support AS other_rival_support,
             b.weight_advantage AS other_advantage, b.rival_count AS other_rival_count,
