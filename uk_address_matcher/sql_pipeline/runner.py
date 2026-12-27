@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+from contextlib import contextmanager
 from dataclasses import dataclass
 from time import perf_counter
 from types import MappingProxyType
@@ -39,6 +40,18 @@ StageLike = Union[Stage, StageFactory]
 
 
 _CON_RELATION_ALIAS_CACHE: dict[int, dict[str, str]] = {}
+
+
+@contextmanager
+def _request_aliases(con: duckdb.DuckDBPyConnection):
+    """Do not retain request SQL in the connection-wide registration cache."""
+    previous = _CON_RELATION_ALIAS_CACHE.pop(id(con), None)
+    try:
+        yield
+    finally:
+        _CON_RELATION_ALIAS_CACHE.pop(id(con), None)
+        if previous is not None:
+            _CON_RELATION_ALIAS_CACHE[id(con)] = previous
 
 
 class InputBinding(NamedTuple):

@@ -15,10 +15,18 @@ from uk_address_matcher.post_linkage.match_result import MatchResult
 from uk_address_matcher.prepare_canonical import (
     prepare_canonical_folder,
 )
+from uk_address_matcher.realtime import (
+    RealTimeAddressMatcher,
+    prepare_canonical_folder_for_realtime,
+    prepare_realtime_index,
+)
 
 __all__ = [
     # Primary API
     "AddressMatcher",
+    "RealTimeAddressMatcher",
+    "prepare_realtime_index",
+    "prepare_canonical_folder_for_realtime",
     "AddressRecord",
     "MatchResult",
     "prepare_canonical_folder",

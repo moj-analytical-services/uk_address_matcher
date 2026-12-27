@@ -246,6 +246,15 @@ def _register_input_relation_once(
     while _duckdb_table_exists(con, alias):
         alias = f"__ukam__tmp_input_{role}_{_uid()}"
 
+    _register_relation(con, alias, relation)
+    registration_cache[relation_sql] = alias
+    return _relation_from_registered_alias(con, alias)
+
+
+def _register_relation(
+    con: duckdb.DuckDBPyConnection, alias: str, relation: duckdb.DuckDBPyRelation
+) -> None:
+    """Register a relation, transferring foreign connection inputs via Arrow."""
     try:
         con.register(alias, relation)
     except duckdb.InvalidInputException as exc:
@@ -258,9 +267,6 @@ def _register_input_relation_once(
         ):
             raise
         con.register(alias, relation.to_arrow_table())
-
-    registration_cache[relation_sql] = alias
-    return _relation_from_registered_alias(con, alias)
 
 
 def _explain_debug(con: duckdb.DuckDBPyConnection, sql: str) -> None:

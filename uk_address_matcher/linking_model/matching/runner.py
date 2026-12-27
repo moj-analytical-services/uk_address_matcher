@@ -330,6 +330,7 @@ def _stage_name_for_instance(stage: MatchingStage) -> str:
         ExactMatchStage: "exact_matches",
         UniqueTrigramStage: "unique_trigram",
         PeeledAddressStage: "peeled_address",
-        SplinkStage: "splink",
     }
+    if isinstance(stage, SplinkStage):
+        return "splink"
     return _names.get(type(stage), stage.__class__.__name__.lower())
