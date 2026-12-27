@@ -114,6 +114,7 @@ def _accept_shortlist(
             FROM ({shortlist.sql_query()}) AS best
             JOIN ({source.sql_query()}) AS source
               ON source.ukam_address_id = best.ukam_address_id_r
+            WHERE best.candidate_rank = 1 OR source.is_numericless
         ),
         ordinary_winners AS (
             SELECT * FROM shortlist
