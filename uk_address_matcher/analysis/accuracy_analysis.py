@@ -1,18 +1,12 @@
 from __future__ import annotations
 
-import json
-from importlib.resources import files
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from uk_address_matcher.analysis.chart_defs import _load_chart_definition
+
 if TYPE_CHECKING:
     import duckdb
-
-
-def _load_chart_definition(file_name: str) -> dict[str, Any]:
-    chart_path = files("uk_address_matcher.analysis.chart_defs").joinpath(file_name)
-    with chart_path.open("r", encoding="utf-8") as f:
-        return json.load(f)
 
 
 _MAX_PLOTTED_TRUTH_THRESHOLD = 50.0

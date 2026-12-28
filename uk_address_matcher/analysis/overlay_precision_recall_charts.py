@@ -3,10 +3,11 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Sequence
-from importlib.resources import files
 from os import PathLike
 from pathlib import Path
 from typing import Any
+
+from uk_address_matcher.analysis.chart_defs import _load_chart_definition
 
 _OVERLAY_COLOUR_RANGE = [
     "#005D5D",
@@ -25,12 +26,6 @@ _HOVER_GUIDE_COLOUR = "#A0A5B4"
 _LABEL_MIN_VERTICAL_GAP = 0.001
 
 _ALTAIR_SPEC_ASSIGNMENT_RE = re.compile(r"\b(?:var|const|let)\s+spec\s*=\s*")
-
-
-def _load_chart_definition(file_name: str) -> dict[str, Any]:
-    chart_path = files("uk_address_matcher.analysis.chart_defs").joinpath(file_name)
-    with chart_path.open("r", encoding="utf-8") as f:
-        return json.load(f)
 
 
 def _prepare_nested_chart_definition(
