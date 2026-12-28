@@ -1698,10 +1698,7 @@ def test_stage_repr_is_concise_and_informative():
 
     assert trigram_repr.startswith("UniqueTrigramStage(min_unique_hits=2)")
     assert "\n  Purpose:" in trigram_repr
-    assert (
-        "Deterministic matching using n-grams that identify one canonical row."
-        in trigram_repr
-    )  # noqa: E501
+    assert "Match a distinctive opening phrase within a postcode." in trigram_repr
     assert (
         "\n  Import:  from uk_address_matcher import UniqueTrigramStage" in trigram_repr
     )
