@@ -491,8 +491,24 @@ def test_enabled_splink_path_collapses_intermediate_numeric_columns():
         stages=[stage],
         show_progress=False,
     )
-    matcher.match()
-    prediction_columns = con.table(stage.predictions_table).columns
+    result = matcher.match()
+    predictions = result._splink_predictions()
+    prediction_columns = predictions.columns
+    [(raw_table,)] = con.sql("""
+        SELECT table_name FROM duckdb_tables()
+        WHERE starts_with(table_name, '__splink__df_predict_')
+    """).fetchall()
+    stored = con.table(raw_table)
+    assert "mw_numeric_token_1" in stored.columns
+    assert {
+        "numeric_range_l",
+        "clean_full_address_r",
+        "common_end_tokens_hist_l",
+    }.isdisjoint(stored.columns)
+    assert predictions.select(
+        "numeric_range_l.lower, numeric_range_l.upper, "
+        "numeric_range_r, clean_full_address_r"
+    ).fetchall() == [(20, 23, None, "21 HIGH STREET")]
 
     assert "legacy_numeric_bits" not in prediction_columns
     assert "numeric_range_l" in prediction_columns

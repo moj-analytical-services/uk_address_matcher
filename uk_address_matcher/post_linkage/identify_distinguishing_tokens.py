@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Literal
 
 from duckdb import DuckDBPyConnection, DuckDBPyRelation
@@ -148,6 +149,7 @@ def _improve_predictions_using_distinguishing_tokens(
     df_addresses_to_search_within: DuckDBPyRelation | None = None,
     _projection: _RerankerProjection,
     _retain_acceptance_features: bool = False,
+    attach_addresses: Callable[[DuckDBPyRelation], DuckDBPyRelation] | None = None,
 ) -> DuckDBPyRelation:
     run_id = _uid()
     matches_table = f"__ukam__tmp_distinguishability_matches_{run_id}"
@@ -160,6 +162,10 @@ def _improve_predictions_using_distinguishing_tokens(
     alias_table = f"__rerank_uprn_evidence_{run_id}"
     canonical_token_lookup_table = f"__ukam__tmp_canonical_token_lookup_{run_id}"
     messy_token_lookup_table = f"__ukam__tmp_messy_token_lookup_{run_id}"
+
+    scoring_pairs = df_predict
+    if attach_addresses is not None:
+        df_predict = attach_addresses(scoring_pairs)
 
     if numeric_range_reranker is not None:
         required_range_columns = {
@@ -325,7 +331,7 @@ def _improve_predictions_using_distinguishing_tokens(
                             ukam_address_id_l := ukam_address_id_l
                         )
                     ) AS best
-                FROM df_predict
+                FROM scoring_pairs
                 WHERE match_weight > {match_weight_threshold}
                 GROUP BY unique_id_l, unique_id_r, ukam_address_id_r
             )
@@ -368,10 +374,11 @@ def _improve_predictions_using_distinguishing_tokens(
                 unnest(candidates, recursive := true)
             FROM grouped
         """).create(candidate_search_keys_table)
+        _drop_table_and_registered_aliases(con, good_match_keys_table)
 
-        con.sql(f"""
+        selected = con.sql(f"""
             SELECT prediction.*
-            FROM df_predict AS prediction
+            FROM ({scoring_pairs.sql_query()}) AS prediction
             INNER JOIN {candidate_search_keys_table} AS candidate
               ON candidate.unique_id_l = prediction.unique_id_l
              AND candidate.unique_id_r = prediction.unique_id_r
@@ -385,7 +392,11 @@ def _improve_predictions_using_distinguishing_tokens(
                     prediction.ukam_address_id_r DESC,
                     prediction.ukam_address_id_l DESC
             ) = 1
-        """).create(good_matches_table)
+        """)
+        if attach_addresses is not None:
+            selected = attach_addresses(selected)
+        selected.create(good_matches_table)
+        _drop_table_and_registered_aliases(con, candidate_search_keys_table)
 
         reranker_source = ""
         range_intermediate_columns = ""
@@ -482,6 +493,7 @@ def _improve_predictions_using_distinguishing_tokens(
             """).create(top_n_matches_table)
             reranker_source = top_n_matches_table
 
+        _drop_table_and_registered_aliases(con, good_matches_table)
         if (
             "clean_full_address_tokens_l" not in df_predict.columns
             and "clean_full_address_tokens_r" not in df_predict.columns
@@ -618,6 +630,10 @@ def _improve_predictions_using_distinguishing_tokens(
                     .list_reverse() AS __token_address_tokens_r
             FROM enriched
         """).create(token_addresses_table)
+        _drop_table_and_registered_aliases(con, top_n_matches_table)
+        if token_lookup_joins:
+            _drop_table_and_registered_aliases(con, canonical_token_lookup_table)
+            _drop_table_and_registered_aliases(con, messy_token_lookup_table)
 
         alternate_unit_guard = (
             (
@@ -765,6 +781,7 @@ def _improve_predictions_using_distinguishing_tokens(
                 {block_bigram_overlap_sql}
             FROM block_overlap_statistics
         """).create(block_statistics_table)
+        _drop_table_and_registered_aliases(con, token_addresses_table)
 
         missing_token_penalty_sql = (
             f"COALESCE(len(missing_tokens), 0)::DOUBLE * {MISSING_TOKEN_PENALTY}"
@@ -1431,19 +1448,19 @@ def _improve_predictions_using_distinguishing_tokens(
         completed = True
     finally:
         if not completed:
-            _drop_table_and_registered_aliases(con, matches_table)
-        for table_name in (
-            good_match_keys_table,
-            candidate_search_keys_table,
-            good_matches_table,
-            top_n_matches_table,
-            token_addresses_table,
-            block_statistics_table,
-            alias_table,
-            canonical_token_lookup_table,
-            messy_token_lookup_table,
-        ):
-            _drop_table_and_registered_aliases(con, table_name)
+            for table_name in (
+                matches_table,
+                good_match_keys_table,
+                candidate_search_keys_table,
+                good_matches_table,
+                top_n_matches_table,
+                token_addresses_table,
+                canonical_token_lookup_table,
+                messy_token_lookup_table,
+            ):
+                _drop_table_and_registered_aliases(con, table_name)
+        _drop_table_and_registered_aliases(con, block_statistics_table)
+        _drop_table_and_registered_aliases(con, alias_table)
 
     return con.table(matches_table)
 

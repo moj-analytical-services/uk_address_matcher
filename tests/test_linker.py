@@ -7,6 +7,7 @@ from splink.internals.testing import is_in_level
 
 from uk_address_matcher import AddressMatcher, SplinkStage
 from uk_address_matcher.cleaning.chunking_strategies import prepare_data_for_matching
+from uk_address_matcher.cleaning.rehydration.token_views import _with_comparison_inputs
 from uk_address_matcher.cleaning.steps.roadlike_places import add_road_blocking_features
 from uk_address_matcher.cleaning.steps.unseen_tokens import _with_unseen_words
 from uk_address_matcher.linking_model.splink_model import (
@@ -20,6 +21,10 @@ from uk_address_matcher.linking_model.splink_model import (
     _get_model_settings_dict,
     _get_production_model_settings,
     _sanitise_null_comparison_levels,
+)
+from uk_address_matcher.linking_model.training import (
+    array_reduce_by_freq,
+    get_address_without_numbers_comparison,
 )
 from uk_address_matcher.sql_pipeline.match_reasons import MatchReason
 
@@ -71,6 +76,40 @@ def test_inline_histogram_keeps_guards_and_strict_thresholds(
     ] == expected
     plan = duck_con.sql("EXPLAIN (FORMAT JSON) " + vectors).fetchall()[0][1]
     assert plan.lower().count("list_reduce(") == 1
+
+
+def test_histogram_product_matches_bundled_levels_and_counts(duck_con):
+    comparison = next(
+        c
+        for c in _get_model_settings_dict()["comparisons"]
+        if c["output_column_name"] == "token_rel_freq_arr_hist"
+    )
+    product = array_reduce_by_freq("token_rel_freq_arr_hist")
+    for level in comparison["comparison_levels"]:
+        condition = level["sql_condition"]
+        if condition != "ELSE":
+            assert "".join(product.split()) in "".join(condition.split())
+
+    # Equal words with different frequencies and different words with equal
+    # frequencies are both distinct keys. Only the shared repetitions count.
+    rows = duck_con.sql(f"""
+        WITH tokens AS (
+            SELECT struct_pack(tok := 'A', rel_freq := 0.25::DOUBLE) AS a,
+                   struct_pack(tok := 'B', rel_freq := 0.25::DOUBLE) AS b,
+                   struct_pack(tok := 'A', rel_freq := 0.5::DOUBLE) AS a2,
+                   struct_pack(tok := 'C', rel_freq := 0.125::DOUBLE) AS c,
+                   struct_pack(tok := 'D', rel_freq := NULL::DOUBLE) AS d
+        ), pairs AS (
+            SELECT map([a, b, c, d], [3, 4, 1, 1]) AS token_rel_freq_arr_hist_l,
+                   map([c, a, d], [2, 2, 1]) AS token_rel_freq_arr_hist_r
+            FROM tokens
+            UNION ALL SELECT map([a], [1]), map([b, a2], [1, 2]) FROM tokens
+            UNION ALL SELECT map(), map([a], [1]) FROM tokens
+            UNION ALL SELECT map([a], [1]), map() FROM tokens
+        )
+        SELECT {product} AS score FROM pairs ORDER BY score
+    """).fetchall()
+    assert rows == [(0.25**2 * 0.125,), (1.0,), (1.0,), (1.0,)]
 
 
 @pytest.fixture
@@ -720,7 +759,7 @@ def test_primary_numeric_comparison_refines_plain_and_bare_suffix_scores(duck_co
     assert actual_weights == pytest.approx(expected_weights)
 
 
-def test_packaged_address_model_uses_inline_address_signatures():
+def test_packaged_address_model_reuses_address_signatures():
     settings = _get_model_settings_dict()
     blocking_rules = settings["blocking_rules_to_generate_predictions"]
     assert not any(
@@ -730,39 +769,90 @@ def test_packaged_address_model_uses_inline_address_signatures():
         for rule in blocking_rules
     )
 
-    numeric_context = next(
-        comparison
-        for comparison in settings["comparisons"]
-        if comparison["output_column_name"] == "address_structure_numeric_context"
-    )
-    numeric_conditions = [
-        level["sql_condition"]
-        for level in numeric_context["comparison_levels"]
-        if "regexp_replace(regexp_replace(clean_full_address_l" in level["sql_condition"]
-    ]
-    assert len(numeric_conditions) == 2
-    assert all(
-        "clean_full_address_numeric_context" not in condition
-        for condition in numeric_conditions
-    )
-    assert all("clean_full_address_r" in condition for condition in numeric_conditions)
-
     numberless = next(
         comparison
         for comparison in settings["comparisons"]
         if comparison["output_column_name"] == "address_without_numbers"
     )
-    numberless_conditions = [
-        level["sql_condition"]
-        for level in numberless["comparison_levels"]
-        if level["sql_condition"] != "ELSE"
-    ]
-    assert len(numberless_conditions) == 5
-    assert all("regexp_replace" in condition for condition in numberless_conditions)
-    assert all(
-        "clean_full_address_without_numbers" not in condition
-        for condition in numberless_conditions
+    for level in numberless["comparison_levels"]:
+        condition = level["sql_condition"]
+        if condition != "ELSE":
+            assert "ukam_non_numeric_text_l" in condition
+            assert "ukam_non_numeric_text_r" in condition
+            assert "regexp_replace" not in condition
+
+
+def test_comparison_inputs_preserve_numeric_ranges_and_nulls(duck_con):
+    rows = duck_con.sql("""
+        SELECT * FROM (VALUES
+            (1, NULL), (2, ''), (3, '  '), (4, '123'), (5, '12-14'),
+            (6, '12-14 WILLOW   ROAD'), (7, 'FLAT 2B 10 PINE LANE'),
+            (8, 'A1 123456 HOUSE')
+        ) AS input(id, clean_full_address)
+    """)
+    inputs = _with_comparison_inputs(
+        rows, {"ukam_numeric_shape", "ukam_non_numeric_text"}
     )
+    assert inputs.order("id").project(
+        "ukam_numeric_shape, ukam_non_numeric_text"
+    ).fetchall() == [
+        (None, None),
+        ("", None),
+        (" ", None),
+        ("#", None),
+        ("# #", None),
+        ("# # WILLOW ROAD", "WILLOW ROAD"),
+        ("FLAT #B # PINE LANE", "FLAT PINE LANE"),
+        ("A# # HOUSE", "123456 HOUSE"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("comparison_name", "expected"),
+    [
+        ("address_structure_numeric_context", {"ukam_numeric_shape"}),
+        ("address_without_numbers", {"ukam_non_numeric_text"}),
+        ("legacy", set()),
+    ],
+)
+def test_custom_linker_derives_only_requested_text(duck_con, comparison_name, expected):
+    comparison = (
+        get_address_without_numbers_comparison()
+        if comparison_name == "legacy"
+        else next(
+            item
+            for item in _get_model_settings_dict()["comparisons"]
+            if item["output_column_name"] == comparison_name
+        )
+    )
+    settings = SettingsCreator(
+        link_type="link_only",
+        comparisons=[comparison],
+        blocking_rules_to_generate_predictions=[block_on("postcode")],
+    )
+    source = duck_con.sql("""
+        SELECT 'm' AS unique_id, '1 WILLOW ROAD' AS clean_full_address,
+            ['1', 'WILLOW', 'ROAD'] AS clean_full_address_tokens,
+            ['1'] AS numeric_tokens, 'AB1 2CD' AS postcode
+    """)
+    canonical = source.project("* REPLACE ('c' AS unique_id)")
+    linker = _get_linker(
+        source,
+        canonical,
+        con=duck_con,
+        settings=settings,
+        project_input_columns=True,
+        include_full_postcode_block=True,
+        retain_intermediate_calculation_columns=True,
+    )
+    for frame in linker._input_tables_dict.values():
+        columns = duck_con.table(frame.physical_name).columns
+        assert {"ukam_numeric_shape", "ukam_non_numeric_text"}.intersection(
+            columns
+        ) == expected
+    predictions = linker.inference.predict().as_duckdbpyrelation()
+    weight = "mw_" + comparison["output_column_name"]
+    assert predictions.project(weight).fetchall()[0][0] > 0
 
 
 @pytest.mark.parametrize(

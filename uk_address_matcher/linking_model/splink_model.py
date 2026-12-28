@@ -24,6 +24,7 @@ from uk_address_matcher.cleaning.rehydration.token_views import (
     _distinguishing_lexical_tokens_expression,
     _distinguishing_token_parts_view_expressions,
     _ensure_sub_premise_views,
+    _with_comparison_inputs,
 )
 from uk_address_matcher.post_linkage.distinguishing_features.numeric_range import (
     ensure_numeric_range_struct,
@@ -443,6 +444,22 @@ def _uses_unseen_evidence(settings: dict) -> bool:
     )
 
 
+def _required_input_columns(settings: SettingsCreator) -> set[str]:
+    model_settings = settings.get_settings("duckdb")
+    queries = ["SELECT " + ", ".join(model_settings._columns_to_select_for_blocking)]
+    for rule in model_settings._blocking_rules_to_generate_predictions:
+        definition = rule.as_dict()
+        queries.append("SELECT 1 WHERE " + definition["blocking_rule"])
+        queries.extend(
+            "SELECT " + column for column in definition.get("arrays_to_explode", [])
+        )
+    return {
+        column.name
+        for query in queries
+        for column in parse_one(query, read="duckdb").find_all(exp.Column)
+    }
+
+
 def _get_linker(
     df_addresses_to_match: DuckDBPyRelation,
     df_addresses_to_search_within: DuckDBPyRelation,
@@ -792,6 +809,14 @@ def _get_linker(
 
     settings = SettingsCreator.from_path_or_dict(settings_as_dict)
 
+    required_columns = _required_input_columns(settings)
+    df_addresses_to_match = _with_comparison_inputs(
+        df_addresses_to_match, required_columns
+    )
+    df_addresses_to_search_within = _with_comparison_inputs(
+        df_addresses_to_search_within, required_columns
+    )
+
     shared_columns = ", ".join(
         column
         for column in df_addresses_to_match.columns
@@ -805,19 +830,6 @@ def _get_linker(
     )
 
     if project_input_columns or canonical_cache_path is not None:
-        model_settings = settings.get_settings("duckdb")
-        queries = ["SELECT " + ", ".join(model_settings._columns_to_select_for_blocking)]
-        for rule in model_settings._blocking_rules_to_generate_predictions:
-            definition = rule.as_dict()
-            queries.append("SELECT 1 WHERE " + definition["blocking_rule"])
-            queries.extend(
-                "SELECT " + column for column in definition.get("arrays_to_explode", [])
-            )
-        required_columns = {
-            column.name
-            for query in queries
-            for column in parse_one(query, read="duckdb").find_all(exp.Column)
-        }
         columns = [
             column
             for column in df_addresses_to_search_within_fix.columns

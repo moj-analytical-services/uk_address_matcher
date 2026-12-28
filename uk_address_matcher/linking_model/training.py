@@ -5,29 +5,12 @@ import splink.comparison_level_library as cll
 from splink import SettingsCreator, block_on
 from splink.internals.misc import match_weight_to_bayes_factor
 
-toggle_u_probability_fix = True
-toggle_m_probability_fix = True
-
-
-ADDRESS_WITHOUT_NUMERIC_REGEX_PATTERN = (
-    r"\b"
-    r"(\d{1,5}-\d{1,5}|[A-Za-z]?\d{1,5}[A-Za-z]?)"
-    r"\b"
+from uk_address_matcher.cleaning.rehydration.token_views import (
+    create_address_without_numeric,
 )
 
-
-def create_address_without_numeric(expr: str) -> str:
-    """Strip numeric tokens and normalise empty strings to NULL.
-
-    DuckDB's jaccard raises when an input is a zero-length string, so this
-    helper emits NULL for empty post-strip values to keep downstream
-    comparisons safe and consistent with other null-level handling.
-    """
-    return (
-        "nullif(trim(regexp_replace(regexp_replace("  # remove numbers and tidy spaces
-        f"{expr}, '{ADDRESS_WITHOUT_NUMERIC_REGEX_PATTERN}', '', 'g'), "
-        "'\\s+', ' ', 'g')), '')"
-    )
+toggle_u_probability_fix = True
+toggle_m_probability_fix = True
 
 
 def get_address_without_numbers_comparison(
@@ -907,48 +890,25 @@ num_3_comparison = {
 
 
 def array_reduce_by_freq(column_name: str) -> str:
-    """Generate SQL for reducing arrays by frequency.
-
-    Args:
-        column_name: Name of the column containing arrays to compare
-        power: Power to raise the denominator to in the second reduction
-
-    Returns:
-        SQL string for comparing arrays by frequency
-    """
-    # First part - multiply frequencies of matching tokens
-    matching_tokens = f"""
-    list_reduce(
-        list_prepend(
-            1.0,
-            list_filter(
-                list_transform(
-                    flatten(
-                        list_transform(
-                            map_entries({column_name}_l),
-                            lambda entry: CASE
-                                WHEN COALESCE({column_name}_r[entry.key], 0) > 0
-                                THEN list_value(
-                                    POW(
-                                        entry.key.rel_freq,
-                                        LEAST(entry.value, {column_name}_r[entry.key])
-                                    )
-                                )
-                                ELSE list_value()
-                            END
-                        )
-                    ),
-                    lambda x: x
+    """Multiply shared token frequencies in the original left-hand map order."""
+    # Missing keys contribute x**0 = 1. Keep the exponentiation for repeated
+    # tokens and the ordered double product for strict comparison thresholds.
+    return f"""
+    LIST_REDUCE(
+        LIST_TRANSFORM(
+            MAP_ENTRIES({column_name}_l),
+            lambda entry: COALESCE(
+                POWER(
+                    entry.key.rel_freq,
+                    LEAST(entry.value, COALESCE({column_name}_r[entry.key], 0))
                 ),
-                lambda x: x IS NOT NULL
+                1.0
             )
         ),
-        lambda p, q: p * q
+        lambda p, q: p * q,
+        CAST(1 AS DOUBLE)
     )
     """
-
-    # return f"{matching_tokens} / POW({missing_tokens_product}, 0.33)"
-    return matching_tokens
 
 
 def generate_arr_reduce_data(

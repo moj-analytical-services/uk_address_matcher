@@ -13,11 +13,14 @@ from benchmarking.constants import (
     SPLINK_COMPARISON_WEIGHTS,
     TOP_K_PRECISION_AT_METRICS,
 )
-from benchmarking.insights.reporting import (
-    print_benchmark_summary,
-)
+from benchmarking.insights.reporting import print_benchmark_summary
+from benchmarking.insights.run_persistence import generate_benchmark_run_id
 from benchmarking.insights.types import BenchmarkOutputOptions
-from benchmarking.runner import print_available_datasets, run_selected_datasets
+from benchmarking.runner import (
+    print_available_datasets,
+    resolve_dataset_selection,
+    run_selected_datasets,
+)
 from benchmarking.settings import (
     CANONICAL_PATH,
     SAMPLE_MODE,
@@ -55,30 +58,40 @@ OUTPUT_OPTIONS = BenchmarkOutputOptions(
     show_splink_comparisons=False,
 )
 
-print(f"Applying canonical filter: {APPLY_CANONICAL_FILTER}")
+
+def main() -> None:
+    print(f"Applying canonical filter: {APPLY_CANONICAL_FILTER}")
+    print_available_datasets()
+    run_id = generate_benchmark_run_id()
+    for key in resolve_dataset_selection(SELECTED_DATASETS):
+        [result] = run_selected_datasets(
+            selected_datasets=key,
+            run_id=run_id,
+            canonical_path=CANONICAL_PATH,
+            stages=STAGES,
+            sample_mode=SAMPLE_MODE,
+            filter_out_missing_uprns=FILTER_OUT_MISSING_UPRNS,
+            canonical_address_filter=(
+                CANONICAL_FILTER_SQL if APPLY_CANONICAL_FILTER else None
+            ),
+            diagnostic_output_options=OUTPUT_OPTIONS,
+            cleaning_num_chunks=CLEANING_NUM_CHUNKS,
+            matching_num_chunks=MATCHING_NUM_CHUNKS,
+            persist_results=True,
+            results_root=BENCHMARK_RESULTS_ROOT,
+            enable_comparison_charts=True,
+            comparison_baseline_run_id=COMPARISON_BASELINE_RUN_ID,
+        )
+        # Consume lazy diagnostics before opening the next council's database.
+        with result.con:
+            print_benchmark_summary(
+                [result],
+                splink_baseline_weight=SPLINK_BASELINE_WEIGHT,
+                splink_comparison_weights=SPLINK_COMPARISON_WEIGHTS,
+                top_k_precision_at_metrics=TOP_K_PRECISION_AT_METRICS,
+                output_options=OUTPUT_OPTIONS,
+            )
 
 
-print_available_datasets()
-
-results = run_selected_datasets(
-    selected_datasets=SELECTED_DATASETS,
-    canonical_path=CANONICAL_PATH,
-    stages=STAGES,
-    sample_mode=SAMPLE_MODE,
-    filter_out_missing_uprns=FILTER_OUT_MISSING_UPRNS,
-    canonical_address_filter=(CANONICAL_FILTER_SQL if APPLY_CANONICAL_FILTER else None),
-    diagnostic_output_options=OUTPUT_OPTIONS,
-    cleaning_num_chunks=CLEANING_NUM_CHUNKS,
-    matching_num_chunks=MATCHING_NUM_CHUNKS,
-    persist_results=True,
-    results_root=BENCHMARK_RESULTS_ROOT,
-    enable_comparison_charts=True,
-    comparison_baseline_run_id=COMPARISON_BASELINE_RUN_ID,
-)
-print_benchmark_summary(
-    results,
-    splink_baseline_weight=SPLINK_BASELINE_WEIGHT,
-    splink_comparison_weights=SPLINK_COMPARISON_WEIGHTS,
-    top_k_precision_at_metrics=TOP_K_PRECISION_AT_METRICS,
-    output_options=OUTPUT_OPTIONS,
-)
+if __name__ == "__main__":
+    main()

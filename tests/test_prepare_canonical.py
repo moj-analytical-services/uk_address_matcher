@@ -25,7 +25,11 @@ from uk_address_matcher.cleaning.materialisation import (
     _input_has_collation,
     _parquet_preserves_type,
 )
-from uk_address_matcher.cleaning.pipelines import _clean_data_pre_term_frequencies
+from uk_address_matcher.cleaning.pipelines import (
+    _clean_data_pre_term_frequencies,
+    _clean_data_using_precomputed_rel_tok_freq,
+    _create_term_frequency_tables,
+)
 from uk_address_matcher.logging import progress as progress_helpers
 from uk_address_matcher.logging.progress import _ProgressBar
 from uk_address_matcher.memory_profiles import _resolve_memory_profile
@@ -111,6 +115,34 @@ def con():
 @pytest.fixture
 def canonical_data(con):
     return con.from_arrow(pyarrow.Table.from_pylist(CANONICAL_RECORDS))
+
+
+def test_skip_numeric_slot_lookups_preserves_range_and_token_features(con):
+    source = con.sql("""
+        SELECT *, 'ZZ1 1ZZ' AS postcode FROM (VALUES
+            (1, 'A', 'FLAT 4 12-14 DEMO ROAD'),
+            (2, 'B', 'DEMO COTTAGE'),
+            (3, 'C', '8 HIGH STREET')
+        ) AS t(ukam_address_id, unique_id, address_concat)
+    """)
+    clean = _clean_data_pre_term_frequencies(source, con)
+    _create_term_frequency_tables(con)
+
+    def apply_frequencies(include_numeric_tf):
+        return _clean_data_using_precomputed_rel_tok_freq(
+            clean,
+            con=con,
+            pre_cleaned_addresses=True,
+            narrow_post_tf=True,
+            include_numeric_tf=include_numeric_tf,
+        ).order("ukam_address_id")
+
+    full = apply_frequencies(True)
+    narrow = apply_frequencies(False)
+    slots = {"tf_numeric_token_1", "tf_numeric_token_2", "tf_numeric_token_3"}
+    assert set(full.columns) - set(narrow.columns) == slots
+    assert narrow.select("numeric_range.lower_tf").fetchall()[0][0] is not None
+    assert narrow.fetchall() == full.select(", ".join(narrow.columns)).fetchall()
 
 
 @pytest.mark.parametrize(

@@ -124,12 +124,17 @@ def project_splink_predictions(
     relation: duckdb.DuckDBPyRelation,
     *,
     retain_intermediate_calculation_columns: bool,
+    retain_numeric_factors: bool = False,
 ) -> duckdb.DuckDBPyRelation:
     """Project prediction output without calculating range bits for all rows."""
     if retain_intermediate_calculation_columns:
         return relation
+    columns = _stable_prediction_columns(relation)
+    if retain_numeric_factors:
+        _validate_numeric_factors(relation)
+        columns.extend(_NUMERIC_FACTOR_COLUMNS)
     return con.sql(f"""
-        SELECT {", ".join(_stable_prediction_columns(relation))}
+        SELECT {", ".join(columns)}
         FROM ({relation.sql_query()}) AS predictions
     """)
 
@@ -200,22 +205,18 @@ def build_numeric_range_candidate_pool(
     search_depth = max(top_n_matches, numeric_search_depth or top_n_matches)
     search_top_name = f"__ukam_numeric_search_top_{_uid()}"
     con.sql(f"""
-        SELECT {pair_key_projection}, match_weight
-        FROM ({relation.sql_query()}) AS candidate
-        QUALIFY ROW_NUMBER() OVER (
+        SELECT {pair_key_projection}, ROW_NUMBER() OVER (
             PARTITION BY ukam_address_id_r
             ORDER BY match_weight DESC, unique_id_l DESC
-        ) <= {search_depth}
+        ) AS raw_rank
+        FROM ({relation.sql_query()}) AS candidate
+        QUALIFY raw_rank <= {search_depth}
     """).create(search_top_name)
-    raw_top_name = f"__ukam_numeric_raw_top_{_uid()}"
-    con.sql(f"""
+    raw_top = con.sql(f"""
         SELECT {pair_key_projection}
         FROM {search_top_name}
-        QUALIFY ROW_NUMBER() OVER (
-            PARTITION BY ukam_address_id_r
-            ORDER BY match_weight DESC, unique_id_l DESC
-        ) <= {top_n_matches}
-    """).create(raw_top_name)
+        WHERE raw_rank <= {top_n_matches}
+    """)
 
     adjustment_input_columns = sorted(
         (_RANGE_STRUCT_COLUMNS - {"legacy_numeric_bits"})
@@ -236,27 +237,22 @@ def build_numeric_range_candidate_pool(
         config,
     )
 
-    pool_name = raw_top_name
+    pool = raw_top
     if numeric_candidate_slots:
-        numeric_top_name = f"__ukam_numeric_top_{_uid()}"
-        con.sql(f"""
-                        SELECT {pair_key_projection}
-                        FROM {adjustment_name}
-                        WHERE numeric_range_guard_passed
-                            AND numeric_range_adjustment > 0.0
-            QUALIFY ROW_NUMBER() OVER (
-                                PARTITION BY ukam_address_id_r
-                ORDER BY
-                                        match_weight + numeric_range_adjustment DESC,
-                                        unique_id_l DESC
-            ) <= {numeric_candidate_slots}
-        """).create(numeric_top_name)
-        pool_name = f"__ukam_numeric_candidate_pool_{_uid()}"
-        con.sql(f"""
-            SELECT * FROM {raw_top_name}
+        pool = con.sql(f"""
+            SELECT {pair_key_projection} FROM ({raw_top.sql_query()}) AS ranked
             UNION
-            SELECT * FROM {numeric_top_name}
-        """).create(pool_name)
+            SELECT {pair_key_projection}
+            FROM {adjustment_name}
+            WHERE numeric_range_guard_passed AND numeric_range_adjustment > 0.0
+            QUALIFY ROW_NUMBER() OVER (
+                PARTITION BY ukam_address_id_r
+                ORDER BY match_weight + numeric_range_adjustment DESC, unique_id_l DESC
+            ) <= {numeric_candidate_slots}
+        """)
+    pool_name = f"__ukam_numeric_candidate_pool_{_uid()}"
+    pool.create(pool_name)
+    con.execute(f"DROP TABLE {search_top_name}")
 
     return con.sql(f"""
         WITH candidate_pool AS (
