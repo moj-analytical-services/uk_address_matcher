@@ -318,7 +318,6 @@ def _clean_data_using_precomputed_rel_tok_freq(
     additional_stages: list = [],
     debug_options: DebugOptions | None = None,
     narrow_post_tf: bool = False,
-    include_numeric_tf: bool = True,
 ) -> DuckDBPyRelation:
     # Ensure postcode column exists before pipeline entry
     if not pre_cleaned_addresses:
@@ -329,12 +328,12 @@ def _clean_data_using_precomputed_rel_tok_freq(
         else QUEUE_PRE_TF
     )
 
-    tf_and_post = [_add_term_frequencies_to_address_tokens_using_registered_df]
-    if include_numeric_tf:
-        tf_and_post.append(_add_numeric_term_frequencies_using_registered_df)
+    tf_and_post = [
+        _add_term_frequencies_to_address_tokens_using_registered_df,
+        _add_numeric_term_frequencies_using_registered_df,
+    ] + QUEUE_POST_TF
     if not pre_cleaned_addresses or "numeric_range" in address_table.columns:
-        tf_and_post.append(_add_numeric_range_lower_endpoint_tf)
-    tf_and_post.extend(QUEUE_POST_TF)
+        tf_and_post.insert(2, _add_numeric_range_lower_endpoint_tf)
     stage_queue = (
         pre_queue + tf_and_post + additional_stages
         if not pre_cleaned_addresses

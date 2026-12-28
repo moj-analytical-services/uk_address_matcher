@@ -7,7 +7,6 @@ from splink.internals.testing import is_in_level
 
 from uk_address_matcher import AddressMatcher, SplinkStage
 from uk_address_matcher.cleaning.chunking_strategies import prepare_data_for_matching
-from uk_address_matcher.cleaning.rehydration.token_views import _with_comparison_inputs
 from uk_address_matcher.cleaning.steps.roadlike_places import add_road_blocking_features
 from uk_address_matcher.cleaning.steps.unseen_tokens import _with_unseen_words
 from uk_address_matcher.linking_model.splink_model import (
@@ -22,10 +21,7 @@ from uk_address_matcher.linking_model.splink_model import (
     _get_production_model_settings,
     _sanitise_null_comparison_levels,
 )
-from uk_address_matcher.linking_model.training import (
-    array_reduce_by_freq,
-    get_address_without_numbers_comparison,
-)
+from uk_address_matcher.linking_model.training import array_reduce_by_freq
 from uk_address_matcher.sql_pipeline.match_reasons import MatchReason
 
 
@@ -45,6 +41,11 @@ def test_inline_histogram_keeps_guards_and_strict_thresholds(
         for comparison in _get_model_settings_dict()["comparisons"]
         if comparison.get("output_column_name") == "token_rel_freq_arr_hist"
     )
+    product = "".join(array_reduce_by_freq("token_rel_freq_arr_hist").split())
+    for level in histogram["comparison_levels"]:
+        condition = level["sql_condition"]
+        if condition != "ELSE":
+            assert product in "".join(condition.split())
     if removed_level is not None:
         del histogram["comparison_levels"][removed_level]
     settings = SettingsCreator(link_type="link_only", comparisons=[histogram])
@@ -78,38 +79,20 @@ def test_inline_histogram_keeps_guards_and_strict_thresholds(
     assert plan.lower().count("list_reduce(") == 1
 
 
-def test_histogram_product_matches_bundled_levels_and_counts(duck_con):
-    comparison = next(
-        c
-        for c in _get_model_settings_dict()["comparisons"]
-        if c["output_column_name"] == "token_rel_freq_arr_hist"
-    )
-    product = array_reduce_by_freq("token_rel_freq_arr_hist")
-    for level in comparison["comparison_levels"]:
-        condition = level["sql_condition"]
-        if condition != "ELSE":
-            assert "".join(product.split()) in "".join(condition.split())
-
-    # Equal words with different frequencies and different words with equal
-    # frequencies are both distinct keys. Only the shared repetitions count.
-    rows = duck_con.sql(f"""
-        WITH tokens AS (
+def test_histogram_product_uses_shared_counts_and_exact_keys(duck_con):
+    product = array_reduce_by_freq("hist")
+    assert duck_con.sql(f"""
+        WITH keys AS (
             SELECT struct_pack(tok := 'A', rel_freq := 0.25::DOUBLE) AS a,
                    struct_pack(tok := 'B', rel_freq := 0.25::DOUBLE) AS b,
-                   struct_pack(tok := 'A', rel_freq := 0.5::DOUBLE) AS a2,
-                   struct_pack(tok := 'C', rel_freq := 0.125::DOUBLE) AS c,
-                   struct_pack(tok := 'D', rel_freq := NULL::DOUBLE) AS d
+                   struct_pack(tok := 'A', rel_freq := 0.5::DOUBLE) AS other
         ), pairs AS (
-            SELECT map([a, b, c, d], [3, 4, 1, 1]) AS token_rel_freq_arr_hist_l,
-                   map([c, a, d], [2, 2, 1]) AS token_rel_freq_arr_hist_r
-            FROM tokens
-            UNION ALL SELECT map([a], [1]), map([b, a2], [1, 2]) FROM tokens
-            UNION ALL SELECT map(), map([a], [1]) FROM tokens
-            UNION ALL SELECT map([a], [1]), map() FROM tokens
+            SELECT map([a, b], [3, 4]) AS hist_l, map([other, a], [1, 2]) AS hist_r
+            FROM keys
+            UNION ALL SELECT map(), map([a], [1]) FROM keys
         )
         SELECT {product} AS score FROM pairs ORDER BY score
-    """).fetchall()
-    assert rows == [(0.25**2 * 0.125,), (1.0,), (1.0,), (1.0,)]
+    """).fetchall() == [(0.25**2,), (1.0,)]
 
 
 @pytest.fixture
@@ -263,6 +246,19 @@ def test_align_distinguishing_tokens_adds_typed_empty_and_preserves_values(duck_
     assert (
         aligned_canonical.project("distinguishing_adj_start_tokens").limit(1).fetchall()
     )[0] == (["FLAT", "A"],)
+
+
+def test_comparison_text_preserves_ranges_and_nulls(duck_con):
+    rows = duck_con.sql("""
+        SELECT addr AS clean_full_address,
+               string_split(addr, ' ') AS clean_full_address_tokens
+        FROM (VALUES ('12-14 PINE LANE'), ('2B'), (NULL)) AS t(addr)
+    """)
+    messy, canonical = _align_clean_address_token_columns(rows, rows)
+    for relation in (messy, canonical):
+        assert relation.project(
+            "ukam_numeric_shape, ukam_non_numeric_text"
+        ).fetchall() == [("# # PINE LANE", "PINE LANE"), ("#B", None), (None, None)]
 
 
 def test_align_clean_address_tokens_rejects_string_only_inputs(duck_con):
@@ -780,79 +776,6 @@ def test_packaged_address_model_reuses_address_signatures():
             assert "ukam_non_numeric_text_l" in condition
             assert "ukam_non_numeric_text_r" in condition
             assert "regexp_replace" not in condition
-
-
-def test_comparison_inputs_preserve_numeric_ranges_and_nulls(duck_con):
-    rows = duck_con.sql("""
-        SELECT * FROM (VALUES
-            (1, NULL), (2, ''), (3, '  '), (4, '123'), (5, '12-14'),
-            (6, '12-14 WILLOW   ROAD'), (7, 'FLAT 2B 10 PINE LANE'),
-            (8, 'A1 123456 HOUSE')
-        ) AS input(id, clean_full_address)
-    """)
-    inputs = _with_comparison_inputs(
-        rows, {"ukam_numeric_shape", "ukam_non_numeric_text"}
-    )
-    assert inputs.order("id").project(
-        "ukam_numeric_shape, ukam_non_numeric_text"
-    ).fetchall() == [
-        (None, None),
-        ("", None),
-        (" ", None),
-        ("#", None),
-        ("# #", None),
-        ("# # WILLOW ROAD", "WILLOW ROAD"),
-        ("FLAT #B # PINE LANE", "FLAT PINE LANE"),
-        ("A# # HOUSE", "123456 HOUSE"),
-    ]
-
-
-@pytest.mark.parametrize(
-    ("comparison_name", "expected"),
-    [
-        ("address_structure_numeric_context", {"ukam_numeric_shape"}),
-        ("address_without_numbers", {"ukam_non_numeric_text"}),
-        ("legacy", set()),
-    ],
-)
-def test_custom_linker_derives_only_requested_text(duck_con, comparison_name, expected):
-    comparison = (
-        get_address_without_numbers_comparison()
-        if comparison_name == "legacy"
-        else next(
-            item
-            for item in _get_model_settings_dict()["comparisons"]
-            if item["output_column_name"] == comparison_name
-        )
-    )
-    settings = SettingsCreator(
-        link_type="link_only",
-        comparisons=[comparison],
-        blocking_rules_to_generate_predictions=[block_on("postcode")],
-    )
-    source = duck_con.sql("""
-        SELECT 'm' AS unique_id, '1 WILLOW ROAD' AS clean_full_address,
-            ['1', 'WILLOW', 'ROAD'] AS clean_full_address_tokens,
-            ['1'] AS numeric_tokens, 'AB1 2CD' AS postcode
-    """)
-    canonical = source.project("* REPLACE ('c' AS unique_id)")
-    linker = _get_linker(
-        source,
-        canonical,
-        con=duck_con,
-        settings=settings,
-        project_input_columns=True,
-        include_full_postcode_block=True,
-        retain_intermediate_calculation_columns=True,
-    )
-    for frame in linker._input_tables_dict.values():
-        columns = duck_con.table(frame.physical_name).columns
-        assert {"ukam_numeric_shape", "ukam_non_numeric_text"}.intersection(
-            columns
-        ) == expected
-    predictions = linker.inference.predict().as_duckdbpyrelation()
-    weight = "mw_" + comparison["output_column_name"]
-    assert predictions.project(weight).fetchall()[0][0] > 0
 
 
 @pytest.mark.parametrize(

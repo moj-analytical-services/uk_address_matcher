@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from contextlib import ExitStack
 from dataclasses import dataclass, field
-from functools import partial
 from typing import TYPE_CHECKING, ClassVar, Literal
 
 from uk_address_matcher.cleaning.local_keys import (
@@ -88,42 +87,36 @@ def _materialise_splink_table(
     return name
 
 
-def _prediction_addresses(
-    con: duckdb.DuckDBPyConnection,
-    predictions: duckdb.DuckDBPyRelation,
-    addresses: duckdb.DuckDBPyRelation,
-    columns: list[str],
-    side: Literal["l", "r"],
-) -> str:
-    """Keep one copy of the address evidence per scored row ID."""
-    rows = con.sql(f"""
-        SELECT a.ukam_address_id, {", ".join("a." + c for c in columns)}
-        FROM ({addresses.sql_query()}) a
-        SEMI JOIN (
-            SELECT DISTINCT ukam_address_id_{side} FROM ({predictions.sql_query()})
-        ) p ON p.ukam_address_id_{side} = a.ukam_address_id
-    """)
-    return _materialise_splink_table(con, rows, f"addresses_{side}")
-
-
 def _with_prediction_addresses(
     con: duckdb.DuckDBPyConnection,
     predictions: duckdb.DuckDBPyRelation,
+    canonical: duckdb.DuckDBPyRelation,
+    messy: duckdb.DuckDBPyRelation,
     columns: list[str],
-    canonical: str,
-    messy: str,
 ) -> duckdb.DuckDBPyRelation:
-    # Preserve Splink's left/right order before the retained entity IDs.
+    """Store address evidence once per scored row, preserving Splink's column order."""
+    joins = []
+    for side, addresses in (("l", canonical), ("r", messy)):
+        rows = con.sql(f"""
+            SELECT ukam_address_id, {", ".join(columns)}
+            FROM ({addresses.sql_query()}) AS addresses
+            SEMI JOIN ({predictions.sql_query()}) AS p
+              ON addresses.ukam_address_id = p.ukam_address_id_{side}
+        """)
+        table = _materialise_splink_table(con, rows, f"addresses_{side}")
+        joins.append(
+            f"JOIN {table} {side} ON p.ukam_address_id_{side} = {side}.ukam_address_id"
+        )
+
     fields = [f"p.{_quote_identifier(column)}" for column in predictions.columns]
-    insert_at = predictions.columns.index("unique_id_l")
-    fields[insert_at:insert_at] = [
+    position = predictions.columns.index("unique_id_l")
+    fields[position:position] = [
         f"{side}.{column} AS {column}_{side}" for column in columns for side in ("l", "r")
     ]
     return con.sql(f"""
         SELECT {", ".join(fields)}
-        FROM ({predictions.sql_query()}) p
-        JOIN {canonical} l ON p.ukam_address_id_l = l.ukam_address_id
-        JOIN {messy} r ON p.ukam_address_id_r = r.ukam_address_id
+        FROM ({predictions.sql_query()}) AS p
+        {" ".join(joins)}
     """)
 
 
@@ -343,6 +336,10 @@ class SplinkStage(MatchingStage):
             owned_frames.append(df_predict)
             blocking.close()
             raw_prediction_ddb = df_predict.as_duckdbpyrelation()
+            if defer_addresses:
+                raw_prediction_ddb = _with_prediction_addresses(
+                    con, raw_prediction_ddb, df_canonical, df_unmatched, linker_columns
+                )
             # The fitted model needs both bundled comparisons and reranker evidence.
             use_learned_acceptance = self._uses_confidence
 
@@ -353,22 +350,6 @@ class SplinkStage(MatchingStage):
                     self.retain_intermediate_calculation_columns
                 ),
             )
-            attach_addresses = None
-            if defer_addresses:
-                left = _prediction_addresses(
-                    con, raw_prediction_ddb, df_canonical, linker_columns, "l"
-                )
-                right = _prediction_addresses(
-                    con, raw_prediction_ddb, df_unmatched, linker_columns, "r"
-                )
-                attach_addresses = partial(
-                    _with_prediction_addresses,
-                    con,
-                    columns=linker_columns,
-                    canonical=left,
-                    messy=right,
-                )
-                prediction_output = attach_addresses(prediction_output)
             # The result owns df_predict for the lifetime of this inspection view.
             self.predictions_table = _materialise_splink_table(
                 con, prediction_output, "predictions", storage="VIEW"
@@ -378,18 +359,16 @@ class SplinkStage(MatchingStage):
                 df_predict_for_improvement = _preserve_anchored_name_aliases(
                     con, raw_prediction_ddb, df_unmatched
                 )
-                if defer_addresses or numeric_range_reranker is None:
+                if numeric_range_reranker is None:
                     df_predict_for_improvement = project_splink_predictions(
                         con,
                         df_predict_for_improvement,
-                        retain_numeric_factors=numeric_range_reranker is not None,
                         retain_intermediate_calculation_columns=(
                             self.retain_intermediate_calculation_columns
                         ),
                     )
                 df_improved = _improve_predictions_using_distinguishing_tokens(
                     df_predict=df_predict_for_improvement,
-                    attach_addresses=attach_addresses,
                     con=con,
                     match_weight_threshold=self._improve_threshold_match_weight,
                     top_n_matches=self._improve_top_n_matches,

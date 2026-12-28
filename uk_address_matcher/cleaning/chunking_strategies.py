@@ -1875,11 +1875,6 @@ def prepare_data_for_matching(
                 )
             )
 
-        include_numeric_tf = not {
-            "tf_numeric_token_1",
-            "tf_numeric_token_2",
-            "tf_numeric_token_3",
-        }.issubset(_drop_columns)
         chunk_size = _calculate_chunk_size(total_rows, num_of_chunks)
         total_chunks = (total_rows + chunk_size - 1) // chunk_size
         stage_label = "Applying term frequencies"
@@ -1948,7 +1943,6 @@ def prepare_data_for_matching(
                 additional_stages=additional_stages,
                 debug_options=debug_options if chunk_index == 0 else None,
                 narrow_post_tf=True,
-                include_numeric_tf=include_numeric_tf,
             )
             if _drop_columns:
                 processed_chunk = processed_chunk.project(

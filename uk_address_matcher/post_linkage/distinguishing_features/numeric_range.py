@@ -3,8 +3,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from uk_address_matcher.sql_pipeline.helpers import _uid
-
 if TYPE_CHECKING:
     import duckdb
 
@@ -86,12 +84,7 @@ def add_legacy_numeric_bits(
     con: duckdb.DuckDBPyConnection,
     relation: duckdb.DuckDBPyRelation,
 ) -> duckdb.DuckDBPyRelation:
-    """Build a stable relation with bits for already-filtered range rows.
-
-    Callers must first restrict the relation to numeric range/scalar candidates;
-    this function deliberately does not calculate a value for the wider
-    prediction relation.
-    """
+    """Expose legacy numeric bits for shortlisted candidates."""
     _validate_numeric_factors(relation)
     prediction_columns = list(_stable_prediction_columns(relation))
     prediction_columns.extend(
@@ -124,17 +117,12 @@ def project_splink_predictions(
     relation: duckdb.DuckDBPyRelation,
     *,
     retain_intermediate_calculation_columns: bool,
-    retain_numeric_factors: bool = False,
 ) -> duckdb.DuckDBPyRelation:
     """Project prediction output without calculating range bits for all rows."""
     if retain_intermediate_calculation_columns:
         return relation
-    columns = _stable_prediction_columns(relation)
-    if retain_numeric_factors:
-        _validate_numeric_factors(relation)
-        columns.extend(_NUMERIC_FACTOR_COLUMNS)
     return con.sql(f"""
-        SELECT {", ".join(columns)}
+        SELECT {", ".join(_stable_prediction_columns(relation))}
         FROM ({relation.sql_query()}) AS predictions
     """)
 
@@ -151,7 +139,9 @@ def rerank_shortlisted_predictions(
     neutral diagnostics and a zero adjustment, so callers do not need a second
     numeric-specific branch in their scoring SQL.
     """
-    adjustment_name = _materialise_numeric_range_adjustments(con, relation, config)
+    adjustments = build_numeric_range_adjustments(
+        con, add_legacy_numeric_bits(con, relation), config
+    )
     stable_columns = _stable_prediction_columns(relation)
     return con.sql(f"""
         SELECT
@@ -170,7 +160,7 @@ def rerank_shortlisted_predictions(
             COALESCE(adjustments.numeric_range_adjustment, 0.0)
                 AS numeric_range_adjustment
         FROM ({relation.sql_query()}) AS top_matches
-        LEFT JOIN {adjustment_name} AS adjustments
+        LEFT JOIN ({adjustments.sql_query()}) AS adjustments
           ON adjustments.unique_id_l = top_matches.unique_id_l
          AND adjustments.unique_id_r = top_matches.unique_id_r
          AND adjustments.ukam_address_id_l = top_matches.ukam_address_id_l
@@ -193,133 +183,40 @@ def build_numeric_range_candidate_pool(
     if numeric_candidate_slots < 0:
         raise ValueError("numeric_candidate_slots cannot be negative")
 
-    stable_columns = _stable_prediction_columns(relation)
-    pair_keys = sorted(_PAIR_KEY_COLUMNS - {"match_weight"})
-    pair_key_projection = ", ".join(pair_keys)
-    pair_join = " AND ".join(
-        f"pool.{column} = candidate.{column}" for column in pair_keys
-    )
-    adjustment_join = " AND ".join(
-        f"adjustments.{column} = candidate.{column}" for column in pair_keys
-    )
     search_depth = max(top_n_matches, numeric_search_depth or top_n_matches)
-    search_top_name = f"__ukam_numeric_search_top_{_uid()}"
-    con.sql(f"""
-        SELECT {pair_key_projection}, ROW_NUMBER() OVER (
+    ranked = con.sql(f"""
+        SELECT *, ROW_NUMBER() OVER (
             PARTITION BY ukam_address_id_r
             ORDER BY match_weight DESC, unique_id_l DESC
         ) AS raw_rank
         FROM ({relation.sql_query()}) AS candidate
         QUALIFY raw_rank <= {search_depth}
-    """).create(search_top_name)
-    raw_top = con.sql(f"""
-        SELECT {pair_key_projection}
-        FROM {search_top_name}
-        WHERE raw_rank <= {top_n_matches}
     """)
-
-    adjustment_input_columns = sorted(
-        (_RANGE_STRUCT_COLUMNS - {"legacy_numeric_bits"})
-        | _PAIR_KEY_COLUMNS
-        | set(_NUMERIC_FACTOR_COLUMNS)
-    )
-    search_join = " AND ".join(
-        f"search.{column} = candidate.{column}" for column in pair_keys
-    )
-    adjustment_input = con.sql(f"""
-        SELECT {", ".join(f"candidate.{column}" for column in adjustment_input_columns)}
-        FROM ({relation.sql_query()}) AS candidate
-        INNER JOIN {search_top_name} AS search ON {search_join}
-    """)
-    adjustment_name = _materialise_numeric_range_adjustments(
-        con,
-        adjustment_input,
-        config,
-    )
-
-    pool = raw_top
-    if numeric_candidate_slots:
-        pool = con.sql(f"""
-            SELECT {pair_key_projection} FROM ({raw_top.sql_query()}) AS ranked
-            UNION
-            SELECT {pair_key_projection}
-            FROM {adjustment_name}
-            WHERE numeric_range_guard_passed AND numeric_range_adjustment > 0.0
-            QUALIFY ROW_NUMBER() OVER (
-                PARTITION BY ukam_address_id_r
-                ORDER BY match_weight + numeric_range_adjustment DESC, unique_id_l DESC
-            ) <= {numeric_candidate_slots}
-        """)
-    pool_name = f"__ukam_numeric_candidate_pool_{_uid()}"
-    pool.create(pool_name)
-    con.execute(f"DROP TABLE {search_top_name}")
-
+    adjusted = rerank_shortlisted_predictions(con, ranked, config)
+    adjusted_order = "match_weight + numeric_range_adjustment DESC, unique_id_l DESC"
+    # A rescued candidate competes with the raw top N on adjusted weight.
     return con.sql(f"""
-        WITH candidate_pool AS (
-            SELECT
-                {", ".join(f"candidate.{column}" for column in stable_columns)},
-                adjustments.legacy_numeric_bits,
-                COALESCE(adjustments.numeric_range_relationship, 'neutral')
-                    AS numeric_range_relationship,
-                COALESCE(adjustments.numeric_range_guard_passed, FALSE)
-                    AS numeric_range_guard_passed,
-                COALESCE(
-                    adjustments.numeric_range_guard_reason,
-                    'neutral_or_ineligible'
-                ) AS numeric_range_guard_reason,
-                COALESCE(adjustments.numeric_range_base_bits, 0.0)
-                    AS numeric_range_base_bits,
-                COALESCE(adjustments.numeric_range_tf_bits, 0.0)
-                    AS numeric_range_tf_bits,
-                COALESCE(adjustments.numeric_range_adjustment, 0.0)
-                    AS numeric_range_adjustment
-                    FROM ({relation.sql_query()}) AS candidate
-                    INNER JOIN {pool_name} AS pool ON {pair_join}
-            LEFT JOIN {adjustment_name} AS adjustments
-              ON {adjustment_join}
+        WITH scored AS (
+            SELECT *, numeric_range_guard_passed AND numeric_range_adjustment > 0
+                AS eligible
+            FROM ({adjusted.sql_query()}) AS adjusted
+        ), pool AS (
+            SELECT * EXCLUDE (raw_rank, eligible)
+            FROM scored
+            QUALIFY raw_rank <= {top_n_matches} OR (
+                eligible AND ROW_NUMBER() OVER (
+                    PARTITION BY ukam_address_id_r, eligible
+                    ORDER BY {adjusted_order}
+                ) <= {numeric_candidate_slots}
+            )
         )
         SELECT *
-        FROM candidate_pool
+        FROM pool
         QUALIFY ROW_NUMBER() OVER (
             PARTITION BY ukam_address_id_r
-            ORDER BY
-                match_weight + numeric_range_adjustment DESC,
-                unique_id_l DESC
+            ORDER BY {adjusted_order}
         ) <= {top_n_matches}
     """)
-
-
-def _materialise_numeric_range_adjustments(
-    con: duckdb.DuckDBPyConnection,
-    relation: duckdb.DuckDBPyRelation,
-    config: NumericRangeRerankerConfig,
-) -> str:
-    range_candidate_columns = sorted(
-        (_RANGE_STRUCT_COLUMNS - {"legacy_numeric_bits"})
-        | _PAIR_KEY_COLUMNS
-        | set(_NUMERIC_FACTOR_COLUMNS)
-    )
-    range_candidates = con.sql(f"""
-        SELECT {", ".join(range_candidate_columns)}
-        FROM ({relation.sql_query()}) AS candidates
-        WHERE (
-            numeric_range_l IS NOT NULL
-            AND numeric_range_r IS NULL
-        )
-        OR (
-            numeric_range_l IS NULL
-            AND numeric_range_r IS NOT NULL
-        )
-    """)
-    range_candidates_with_bits = add_legacy_numeric_bits(con, range_candidates)
-    adjustments = build_numeric_range_adjustments(
-        con,
-        range_candidates_with_bits,
-        config,
-    )
-    adjustment_name = f"__ukam_numeric_range_adjustments_{_uid()}"
-    adjustments.create(adjustment_name)
-    return adjustment_name
 
 
 def build_numeric_range_adjustments(
@@ -344,22 +241,6 @@ def build_numeric_range_adjustments(
             f"{', '.join(missing_columns)}"
         )
 
-    source_name = f"__ukam_numeric_range_source_{_uid()}"
-    relation.create(source_name)
-    range_candidate_name = f"__ukam_numeric_range_candidates_{_uid()}"
-    con.sql(f"""
-        SELECT *
-        FROM {source_name} AS candidate
-        WHERE (
-            numeric_range_l IS NOT NULL
-            AND numeric_range_r IS NULL
-        )
-        OR (
-            numeric_range_l IS NULL
-            AND numeric_range_r IS NOT NULL
-        )
-    """).create(range_candidate_name)
-
     return con.sql(
         f"""
         WITH attributes AS (
@@ -368,7 +249,8 @@ def build_numeric_range_adjustments(
                 numeric_range_l AS range_l,
                 numeric_range_r AS range_r,
                 match_weight - legacy_numeric_bits AS non_numeric_bits
-            FROM {range_candidate_name} AS candidate
+            FROM ({relation.sql_query()}) AS candidate
+            WHERE (numeric_range_l IS NULL) <> (numeric_range_r IS NULL)
         ),
         scalar_values AS (
             SELECT

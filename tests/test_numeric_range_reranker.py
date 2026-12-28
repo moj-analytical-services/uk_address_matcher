@@ -1,4 +1,5 @@
 import duckdb
+import pytest
 
 from uk_address_matcher import AddressMatcher, SplinkStage
 from uk_address_matcher.post_linkage.distinguishing_features.numeric_range import (
@@ -387,7 +388,8 @@ def test_numeric_range_adjustment_respects_configured_cap():
     con.close()
 
 
-def test_numeric_range_candidate_pool_can_rescue_raw_rank_six():
+@pytest.mark.parametrize("slots, last_id", [(0, "L5"), (1, "L6")])
+def test_numeric_range_candidate_pool_can_rescue_raw_rank_six(slots, last_id):
     con = duckdb.connect()
     empty = f"NULL::{_RANGE_TYPE}"
     candidate_rows = []
@@ -419,7 +421,7 @@ def test_numeric_range_candidate_pool_can_rescue_raw_rank_six():
         relation,
         NumericRangeRerankerConfig(lower_endpoint_tf_weight=0.0),
         top_n_matches=5,
-        numeric_candidate_slots=1,
+        numeric_candidate_slots=slots,
         numeric_search_depth=6,
     )
     rows = (
@@ -432,8 +434,8 @@ def test_numeric_range_candidate_pool_can_rescue_raw_rank_six():
     con.close()
 
     assert len(rows) == 5
-    assert rows[0][0] == "L6"
-    assert {row[0] for row in rows} == {"L1", "L2", "L3", "L4", "L6"}
+    assert rows[0][0] == ("L6" if slots else "L1")
+    assert {row[0] for row in rows} == {"L1", "L2", "L3", "L4", last_id}
 
 
 def test_numeric_window_metadata_is_derived_only_from_supported_tokens():

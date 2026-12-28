@@ -17,12 +17,7 @@ ADDRESS_WITHOUT_NUMERIC_REGEX_PATTERN = (
 
 
 def create_address_without_numeric(expr: str) -> str:
-    """Strip numeric tokens and normalise empty strings to NULL.
-
-    DuckDB's jaccard raises when an input is a zero-length string, so this
-    helper emits NULL for empty post-strip values to keep downstream
-    comparisons safe and consistent with other null-level handling.
-    """
+    """Strip numbers and use NULL for empty strings that jaccard rejects."""
     return (
         "nullif(trim(regexp_replace(regexp_replace("  # remove numbers and tidy spaces
         f"{expr}, '{ADDRESS_WITHOUT_NUMERIC_REGEX_PATTERN}', '', 'g'), "
@@ -30,25 +25,23 @@ def create_address_without_numeric(expr: str) -> str:
     )
 
 
-def _with_comparison_inputs(
-    relation: DuckDBPyRelation, required_columns: set[str]
-) -> DuckDBPyRelation:
-    """Compute text used by comparisons once per address before pairing."""
-    missing = required_columns.difference(relation.columns)
-    expressions = []
-    if "ukam_numeric_shape" in missing:
-        expressions.append(
+def _with_comparison_text(relation: DuckDBPyRelation) -> DuckDBPyRelation:
+    """Derive text comparisons once per address before Splink pairs rows."""
+    fields = [
+        vocab.semantic_types_sql("clean_full_address_tokens")
+        + " AS address_semantic_types"
+    ]
+    if "ukam_numeric_shape" not in relation.columns:
+        fields.append(
             "regexp_replace(regexp_replace(clean_full_address, '[0-9]+', '#', 'g'), "
             "'[^A-Z#]+', ' ', 'g') AS ukam_numeric_shape"
         )
-    if "ukam_non_numeric_text" in missing:
-        expressions.append(
-            f"{create_address_without_numeric('clean_full_address')}"
-            " AS ukam_non_numeric_text"
+    if "ukam_non_numeric_text" not in relation.columns:
+        fields.append(
+            create_address_without_numeric("clean_full_address")
+            + " AS ukam_non_numeric_text"
         )
-    if not expressions:
-        return relation
-    return relation.project("*, " + ", ".join(expressions))
+    return relation.project("*, " + ", ".join(fields))
 
 
 # TODO(ThomasHepworth): remove these views when we release v2.0.0 with a warning to users

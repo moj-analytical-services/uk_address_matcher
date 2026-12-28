@@ -127,7 +127,7 @@ _INVERTED_INDEX_PARQUET_SETTINGS = _ParquetArtefactSettings(
 )
 # Columns that are not needed after preparation and therefore not persisted.
 # For canonical data ``exploding_unique_ids`` is always ``[unique_id]``.
-_PRECLEAN_ONLY_COLUMNS = (
+RECOMPUTABLE_DROP_COLUMNS = (
     "address_tokens",
     "business_unit_type",
     "business_unit_id",
@@ -135,9 +135,6 @@ _PRECLEAN_ONLY_COLUMNS = (
     "has_flat_indicator",
     "flat_identity",
     "flat_floor_prefixes",
-)
-RECOMPUTABLE_DROP_COLUMNS = (
-    *_PRECLEAN_ONLY_COLUMNS,
     "exploding_unique_ids",
     "numeric_token_2",
     "numeric_token_3",
@@ -426,25 +423,17 @@ def _canonical_storage_relation(
             "len(distinguishing_token_parts)::UINTEGER "
             "AS ukam_distinguishing_prefix_length"
         )
-    if not excluded:
-        return addresses
-    return addresses.project(", ".join([f"* EXCLUDE ({', '.join(excluded)})", *compact]))
-
-
-def _compact_local_keys(addresses: duckdb.DuckDBPyRelation) -> duckdb.DuckDBPyRelation:
-    if "local_key_index" not in addresses.columns:
-        return addresses
-    # Preserve the existing file order when the prefix was compacted before
-    # attaching the road and local features.
-    prefix = "ukam_distinguishing_prefix_length"
-    move_prefix = f", {prefix}" if prefix in addresses.columns else ""
-    return addresses.project(f"""
-            * EXCLUDE (local_key_index{move_prefix}){move_prefix},
+    if "local_key_index" in columns:
+        excluded.append("local_key_index")
+        compact.append("""
             list_transform(local_key_index, lambda part: struct_pack(
                 pos := part.pos, kind := part.kind,
                 df_uprns := part.df_uprns, n_uprns := part.n_uprns
             )) AS ukam_local_key_parts
         """)
+    if not excluded:
+        return addresses
+    return addresses.project(", ".join([f"* EXCLUDE ({', '.join(excluded)})", *compact]))
 
 
 def _load_prepared_canonical_data_remote(
@@ -903,7 +892,7 @@ def _prepare_canonical_folder(
             "original_address_concat",
             "numeric_role_keys",
             "numeric_broad_roles",
-            *_PRECLEAN_ONLY_COLUMNS,
+            "address_tokens",
         )
         if not add_debug_features
         else ()
@@ -979,16 +968,15 @@ def _prepare_canonical_folder(
             _storage=_storage,
         )
         df_clean = _attach_canonical_features(
-            _canonical_storage_relation(df_clean),
+            df_clean,
             con,
             local_features.alias,
             road_features=road_features,
             batch_rows=memory_profile_settings.attach_batch_rows,
             _storage=_storage,
         )
-        canonical_storage_relation = _compact_local_keys(df_clean)
-    else:
-        canonical_storage_relation = _canonical_storage_relation(df_clean)
+    canonical_output_relation = df_clean
+    canonical_storage_relation = _canonical_storage_relation(canonical_output_relation)
     canonical_storage_columns = [
         column
         for column in canonical_storage_relation.columns

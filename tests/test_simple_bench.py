@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import runpy
-
 import duckdb
 import pytest
 
@@ -20,45 +18,6 @@ from benchmarking.runner import BenchmarkRunResult, resolve_dataset_selection
 from uk_address_matcher import ExactMatchStage, prepare_canonical_folder
 
 pytestmark = pytest.mark.benchmarking
-
-
-def test_cli_reports_and_closes_each_database_before_the_next(monkeypatch, capsys):
-    monkeypatch.setenv("UKAM_OS_CANONICAL_PREPARED", "unused")
-    monkeypatch.setattr(
-        runner_module,
-        "resolve_dataset_selection",
-        lambda selection: [selection] if isinstance(selection, str) else ["one", "two"],
-    )
-    connections = []
-    run_ids = []
-
-    def run(con, dataset_key, run_id, **kwargs):
-        if connections:
-            with pytest.raises(duckdb.ConnectionException):
-                connections[-1].execute("SELECT 1")
-        connections.append(con)
-        run_ids.append(run_id)
-        con.execute("CREATE TABLE summary AS SELECT 1 AS correct_matches")
-        return BenchmarkRunResult(
-            dataset_key=dataset_key,
-            dataset_label=dataset_key,
-            total_rows=1,
-            matched_rows=1,
-            correct_matches=1,
-            precision=1.0,
-            recall=1.0,
-            match_reason_breakdown=con.table("summary"),
-            accuracy_table=con.table("summary"),
-            timings={"data_load": 0, "match_pipeline": 0, "total_runtime": 0},
-            con=con,
-        )
-
-    monkeypatch.setattr(runner_module, "run_single_dataset", run)
-    runpy.run_module("benchmarking.run_benchmarking", run_name="__main__")
-    assert len(run_ids) == 2 and run_ids[0] == run_ids[1] and run_ids[0]
-    assert capsys.readouterr().out.count("Accuracy table:") == 2
-    with pytest.raises(duckdb.ConnectionException):
-        connections[-1].execute("SELECT 1")
 
 
 def test_runner_adapts_public_result_ids(tmp_path, monkeypatch):

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from collections.abc import Callable
 from typing import Literal
 
 from duckdb import DuckDBPyConnection, DuckDBPyRelation
@@ -149,7 +148,6 @@ def _improve_predictions_using_distinguishing_tokens(
     df_addresses_to_search_within: DuckDBPyRelation | None = None,
     _projection: _RerankerProjection,
     _retain_acceptance_features: bool = False,
-    attach_addresses: Callable[[DuckDBPyRelation], DuckDBPyRelation] | None = None,
 ) -> DuckDBPyRelation:
     run_id = _uid()
     matches_table = f"__ukam__tmp_distinguishability_matches_{run_id}"
@@ -162,10 +160,6 @@ def _improve_predictions_using_distinguishing_tokens(
     alias_table = f"__rerank_uprn_evidence_{run_id}"
     canonical_token_lookup_table = f"__ukam__tmp_canonical_token_lookup_{run_id}"
     messy_token_lookup_table = f"__ukam__tmp_messy_token_lookup_{run_id}"
-
-    scoring_pairs = df_predict
-    if attach_addresses is not None:
-        df_predict = attach_addresses(scoring_pairs)
 
     if numeric_range_reranker is not None:
         required_range_columns = {
@@ -331,7 +325,7 @@ def _improve_predictions_using_distinguishing_tokens(
                             ukam_address_id_l := ukam_address_id_l
                         )
                     ) AS best
-                FROM scoring_pairs
+                FROM df_predict
                 WHERE match_weight > {match_weight_threshold}
                 GROUP BY unique_id_l, unique_id_r, ukam_address_id_r
             )
@@ -376,9 +370,9 @@ def _improve_predictions_using_distinguishing_tokens(
         """).create(candidate_search_keys_table)
         _drop_table_and_registered_aliases(con, good_match_keys_table)
 
-        selected = con.sql(f"""
+        con.sql(f"""
             SELECT prediction.*
-            FROM ({scoring_pairs.sql_query()}) AS prediction
+            FROM df_predict AS prediction
             INNER JOIN {candidate_search_keys_table} AS candidate
               ON candidate.unique_id_l = prediction.unique_id_l
              AND candidate.unique_id_r = prediction.unique_id_r
@@ -392,10 +386,7 @@ def _improve_predictions_using_distinguishing_tokens(
                     prediction.ukam_address_id_r DESC,
                     prediction.ukam_address_id_l DESC
             ) = 1
-        """)
-        if attach_addresses is not None:
-            selected = attach_addresses(selected)
-        selected.create(good_matches_table)
+        """).create(good_matches_table)
         _drop_table_and_registered_aliases(con, candidate_search_keys_table)
 
         reranker_source = ""
