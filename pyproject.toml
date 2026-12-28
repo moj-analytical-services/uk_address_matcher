@@ -161,6 +161,13 @@ lint.select = [
     "I001",
     # flake8-print
     "T20",
+    "T100",  # Debugger calls
+    "PGH003", "PGH004",  # Blanket type ignores and noqa directives
+    "B012",  # Control flow that hides exceptions in finally
+    "B018",  # Expressions with no effect
+    "B904",  # Explicit exception chaining
+    "S112",  # Silently continuing after an exception
+    "PT017",  # Assertions inside except can pass when nothing was raised
     # Quoted annotations are unnecessary with postponed evaluation
     "UP037",
 ]
