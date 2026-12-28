@@ -71,6 +71,20 @@ def _quote_sql_string(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
+def _review_data_paths(root: Path, manifest: dict[str, Any]) -> DataFiles:
+    """Resolve the single-file and multi-file manifest formats."""
+    data_files = manifest.get("data_files")
+    if data_files is None:
+        data_files = [manifest.get("data_file", "review_data.parquet")]
+    if (
+        not isinstance(data_files, list)
+        or not data_files
+        or any(not isinstance(data_file, str) for data_file in data_files)
+    ):
+        raise ValueError("Bundle manifest must list review data files")
+    return tuple((root / data_file).resolve() for data_file in data_files)
+
+
 def _load_bundle(bundle_path: str | Path) -> tuple[DataFiles, str]:
     root = Path(bundle_path).expanduser().resolve()
     if not root.is_dir():
@@ -82,16 +96,7 @@ def _load_bundle(bundle_path: str | Path) -> tuple[DataFiles, str]:
     bundle_id = str(manifest.get("bundle_id", "")).strip()
     if not bundle_id:
         raise ValueError("Bundle manifest is missing bundle_id")
-    data_files = manifest.get("data_files")
-    if data_files is None:
-        data_files = [manifest.get("data_file", "review_data.parquet")]
-    if (
-        not isinstance(data_files, list)
-        or not data_files
-        or any(not isinstance(data_file, str) for data_file in data_files)
-    ):
-        raise ValueError("Bundle manifest must list review data files")
-    resolved_data_files = tuple((root / data_file).resolve() for data_file in data_files)
+    resolved_data_files = _review_data_paths(root, manifest)
     if any(
         not data_file.is_relative_to(root) or not data_file.is_file()
         for data_file in resolved_data_files
