@@ -37,8 +37,8 @@ pip install uk_address_matcher
 - **\[OPTIONAL\]**: Construct Ordnance Survey canonical data using [ukam_os_builder](https://github.com/moj-analytical-services/ukam_os_builder). Skip this step if you already have a canonical dataset or are using another source.
 - **Input:** provide a messy dataset, such as addresses typed by users, and a canonical dataset of known addresses. See the [input data requirements](get_started.md#input-data-requirements).
 - **Preparation:** addresses are cleaned, standardised, and enriched with useful features such as postcodes. See the [canonical dataset preprocessing guidance](get_started.md#choose-whether-to-pre-process-your-canonical-dataset).
-- **Matching:** configurable matching stages compare each messy address with candidate canonical addresses, from exact matches through to probabilistic matching with Splink. See [choosing a matching threshold](choosing_a_matching_threshold.md#choosing-a-matching-threshold).
-- **Output:** the best match, together with the match reason, match weight, and distinguishability score. The threshold guide explains [how to interpret these scores](choosing_a_matching_threshold.md#what-do-these-scores-mean).
+- [How matching works](how_matching_works.md) shows how the matcher rules out alternatives and chooses a property.
+- The result gives the property ID, the match reason and, for scored matches from the bundled model, [how confident the matcher is](choosing_a_matching_threshold.md#what-does-the-score-mean).
 
 
 ## Example:
@@ -111,7 +111,7 @@ Here is a list of some of our known users and their use cases:
 
 #### Academic (UK)
 
-- Sheffield Solar runs [PV_Live](https://api.pvlive.uk/), a near real-time estimate of solar PV generation across Great Britain, used by the National Energy System Operator (NESO), network operators, researchers and the public. A key input to PV_Live is a sitelist of GB PV installations, compiled from several source datasets. To link and de-duplicate these records, they match on address, install date, capacity (MWp) and other attributes using [Splink](github.com/moj-analytical-services/splink) and uk_address_matcher.
+- Sheffield Solar runs [PV_Live](https://api.pvlive.uk/), a near real-time estimate of solar PV generation across Great Britain, used by the National Energy System Operator (NESO), network operators, researchers and the public. A key input to PV_Live is a sitelist of GB PV installations, compiled from several source datasets. To link and de-duplicate these records, they match on address, install date, capacity (MWp) and other attributes using [Splink](https://github.com/moj-analytical-services/splink) and uk_address_matcher.
 
 ## Licence
 

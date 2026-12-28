@@ -4,9 +4,11 @@ Start with **balanced** to find more correct matches. Choose **precision** if li
 
 ## What does the score mean?
 
-`match_confidence` runs from 0 to 1. A score near 0.95 means we expect about 95 in every 100 similar matches to be correct.
+`match_confidence` runs from 0 to 1. It estimates how likely the chosen property
+is to be correct for one input. A minimum sets the lowest score you will accept.
+To measure **precision**, check how many of the matches you kept were correct.
 
-Suppose you enter ‘12 Rose Lane’. If the register lists both ‘Flat 1, 12 Rose Lane’ and ‘Flat 2, 12 Rose Lane’, either could fit. The second plausible address lowers confidence in the first. Adding ‘Flat 1’ helps the matcher tell them apart.
+Suppose you enter ‘12 Rose Lane’. If the canonical data includes both ‘Flat 1, 12 Rose Lane’ and ‘Flat 2, 12 Rose Lane’, either could fit. The second plausible address lowers confidence in the first. Adding ‘Flat 1’ helps the matcher tell them apart.
 
 The matcher also considers other inputs that point to the same property. With `matching_num_chunks` above 1, it can only compare inputs in the same chunk. This can change scores and matches. We used the default of 1 below.
 
@@ -29,7 +31,7 @@ flowchart TD
     K -->|No| X
 ```
 
-Blocking finds plausible properties. Splink scores each pair, then the reranker compares the shortlist. The first classifier gives the leading property a provisional score from 0 to 1.
+The [matching walkthrough](how_matching_works.md#probabilistic-matching-with-splink) shows what each step checks. The first classifier gives the leading property a provisional score from 0 to 1.
 
 If the choice is uncertain or another input points to the same property, the matcher looks again. It can keep the leader, promote the runner-up or leave the address unmatched.
 
@@ -67,9 +69,22 @@ We replayed saved `SplinkStage` shortlists for 133,971 residential addresses fro
 | 0.98 | 99.67% | 88.71% | 99.67% | 88.71% |
 | 0.99 | 99.78% | 80.15% | 99.78% | 80.15% |
 
-Why is precision so high at 0.95? Of the 1,122 matches scoring from 0.95 to just below 0.96, 95.45% were correct. The minimum also keeps every higher score, bringing precision to 99.55% overall.
+### Why did a 0.95 minimum give 99.55% precision?
 
-Both profiles kept the same matches from 0.94 upwards in this trial. Check a labelled sample of your own addresses before choosing a minimum.
+The answer depends on which matches you count.
+
+| Matches in the replay | Returned | Correct | Precision |
+|---|---:|---:|---:|
+| Scores from 0.95 up to, but excluding, 0.96 | 1,122 | 1,071 | 95.45% |
+| All scores of 0.95 or higher | 125,615 | 125,046 | 99.55% |
+
+The first row covers a narrow band of scores. The second includes that band
+**and** all higher scores. Only 569 of the 125,615 matches kept were wrong.
+
+Precision mode already withholds some matches that balanced accepts, so a
+low minimum can make little difference. At 0.94 and above both profiles kept
+the same matches in this trial. Check a labelled sample of your own addresses
+before choosing a minimum.
 
 ## Existing settings
 
