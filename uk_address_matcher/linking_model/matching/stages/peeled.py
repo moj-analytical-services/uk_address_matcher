@@ -1,12 +1,11 @@
 from __future__ import annotations
 
-import json
-import re
 from dataclasses import dataclass
-from functools import lru_cache
-from importlib.resources import files
 from typing import TYPE_CHECKING, Optional
 
+from uk_address_matcher.cleaning.steps.road_resources import (
+    suffix_peel_regex_sql_literal as _build_suffix_peel_regex_sql_literal,
+)
 from uk_address_matcher.linking_model.matching.input_filters import (
     _restrict_canonical_to_messy_postcodes,
     _validate_inward_postcode_levenshtein,
@@ -459,46 +458,6 @@ def _peeled_address_matches(
 
     steps.append(CTEStep("peeled_address_matches", final_matches_sql))
     return steps
-
-
-def _normalise_end_token(token: str) -> str:
-    return " ".join(token.strip().upper().split())
-
-
-@lru_cache(maxsize=1)
-def _load_end_tokens_for_regex() -> tuple[str, ...]:
-    data_path = files("uk_address_matcher.data").joinpath("common_uk_end_tokens.json")
-    data = json.loads(data_path.read_text(encoding="utf-8"))
-
-    aliases = data.get("aliases", {}) or {}
-    candidates = (
-        list(data.get("single_tokens", []) or [])
-        + list(data.get("multi_tokens", []) or [])
-        + list(aliases.keys())
-        + list(aliases.values())
-    )
-
-    seen: set[str] = set()
-    ordered: list[str] = []
-    for value in candidates:
-        if not isinstance(value, str):
-            continue
-        token = _normalise_end_token(value)
-        if not token or token in seen:
-            continue
-        seen.add(token)
-        ordered.append(token)
-
-    ordered.sort(key=lambda token: (-len(token.split()), -len(token), token))
-    return tuple(ordered)
-
-
-@lru_cache(maxsize=1)
-def _build_suffix_peel_regex_sql_literal() -> str:
-    tokens = _load_end_tokens_for_regex()
-    escaped = "|".join(re.escape(token).replace(r"\ ", " ") for token in tokens)
-    pattern = rf"(?:^|\s+)(?:{escaped})(?:\s+(?:{escaped}))*\s*$"
-    return pattern.replace("'", "''")
 
 
 def _compacted_address_sql(expression: str) -> str:

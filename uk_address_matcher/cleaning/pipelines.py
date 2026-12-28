@@ -65,26 +65,10 @@ def _ensure_postcode_column(rel: DuckDBPyRelation) -> DuckDBPyRelation:
 
     Handles case-insensitive matching (e.g., 'PostCode', 'POSTCODE', 'postcode').
     """
-    # Check for postcode column case-insensitively
-    columns_lower = [col.lower() for col in rel.columns]
-
-    if "postcode" in columns_lower:
-        # Find the actual column name (might be PostCode, POSTCODE, etc.)
-        postcode_col = [col for col in rel.columns if col.lower() == "postcode"][0]
-
-        if postcode_col != "postcode":
-            # Rename to lowercase and ensure VARCHAR type
-            return rel.select(
-                f"* EXCLUDE ({postcode_col}), CAST({postcode_col} AS VARCHAR) AS postcode"
-            )
-        else:
-            # Already lowercase, just ensure VARCHAR type
-            return rel.select(
-                "* EXCLUDE (postcode), CAST(postcode AS VARCHAR) AS postcode"
-            )
-    else:
-        # No postcode column exists, add NULL
+    postcode = next((col for col in rel.columns if col.lower() == "postcode"), None)
+    if postcode is None:
         return rel.select("*, CAST(NULL AS VARCHAR) AS postcode")
+    return rel.select(f"* EXCLUDE ({postcode}), CAST({postcode} AS VARCHAR) AS postcode")
 
 
 QUEUE_CLEAN_FULL_ADDRESS = [

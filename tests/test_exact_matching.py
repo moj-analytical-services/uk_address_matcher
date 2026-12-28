@@ -4,6 +4,7 @@ from uk_address_matcher import (
     ExactMatchStage,
     PeeledAddressStage,
 )
+from uk_address_matcher.cleaning.steps import road_resources
 from uk_address_matcher.linking_model.matching import runner as matching_runner
 from uk_address_matcher.linking_model.matching.runner import _run_matching
 from uk_address_matcher.linking_model.matching.stages import peeled as peeled_stage
@@ -19,7 +20,7 @@ from uk_address_matcher.sql_pipeline.match_reasons import MatchReason
 @pytest.fixture
 def fictional_localities(monkeypatch):
     monkeypatch.setattr(
-        peeled_stage,
+        road_resources,
         "_load_end_tokens_for_regex",
         lambda: ("TESTVILLE", "DEMOFORD", "WALES"),
     )
