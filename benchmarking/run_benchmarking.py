@@ -36,7 +36,7 @@ SELECTED_DATASETS: str | list[str] = ["conwy"]
 STAGES = [
     ExactMatchStage(True),
     PeeledAddressStage(),
-    SplinkStage(minimum_match_weight=SPLINK_BASELINE_WEIGHT),
+    SplinkStage(),
 ]
 # Set to a persisted run hash to force a specific baseline, or use "latest"
 # to compare against the latest other persisted run for the same dataset.

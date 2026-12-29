@@ -1,110 +1,43 @@
 # Choosing a matching threshold
 
-Fuzzy matches found by `uk_address_matcher` in the `matcher.match().matches()` table have two scores associated with them: `match_weight` and `distinguishability`.[^splink-only]
+## What does match confidence mean?
 
-By default, `SplinkStage` uses a permissive MW minimum of `-20.0`, a
-distinguishability minimum of `0.1`, and the `balanced` profile. The user
-should tune the acceptance policy to the quality of their input data and the
-cost of a false match.
+`match_confidence` is a score from 0 to 1 for the property Splink has chosen. A higher score means the evidence points more strongly to that property. A close alternative can lower the score even when the address looks like a good match.
 
-Once you have decided on a threshold, you can set it in the `SplinkStage` parameters:
+With the default Splink model and reranking enabled, you can set the lowest score you will accept.
 
 ```python
-matcher = AddressMatcher(
-    canonical_addresses=df_canonical,
-    addresses_to_match=df_messy,
-    con=con,
-    stages=[
-        ExactMatchStage(),
-        PeeledAddressStage(),
-        UniqueTrigramStage(),
-        SplinkStage(
-            acceptance_profile="balanced",
-            minimum_match_weight=10.0,
-            minimum_distinguishability=1.0,
-        ),
-    ],
-)
+from uk_address_matcher import SplinkStage
+
+stage = SplinkStage(minimum_match_confidence=0.95)
 ```
 
-## What do these scores mean?
+This keeps Splink matches scoring **0.95 or above**. A lower score leaves the address unmatched. The threshold never changes the chosen property or affects matches made by earlier stages.
 
-### Match weight
+## Balanced and precision modes
 
-`match_weight` is Splink's score for the selected candidate.
+Splink offers two ways to decide which matches to keep. You can use either without setting a minimum confidence.
 
-Higher values mean stronger evidence that the messy address and canonical address are the same place. Lower values are weaker matches. Negative values are often a sign that the candidate was retained only because the stage is in a very permissive mode. Raising `minimum_match_weight` filters out weak matches.
+- **Balanced** is the default. Use `SplinkStage()` when you want to match more addresses and can review uncertain results.
+- **Precision** keeps a stricter subset of the same matches. Use `SplinkStage(acceptance_profile="precision")` when a wrong match costs more than leaving an address unmatched.
 
-### Distinguishability
+In either mode, `minimum_match_confidence` filters the matches that the mode accepts.
 
-`distinguishability` is the gap in `match_weight` between the best candidate and the next best candidate for the same messy address. Higher values mean the winner is clearly ahead. Low values mean the top two candidates look similar, which is often where false positives come from. Raising `minimum_distinguishability` filters out ambiguous matches.
+## Precision and recall
 
-[^splink-only]: These scores are only calculated for `SplinkStage` matches and do not apply, for example, to `ExactMatchStage` matches.
+**Precision** is the proportion of returned matches that were correct. **Recall** is the proportion of labelled addresses matched correctly.
 
+We replayed Splink shortlists for 133,971 labelled residential addresses in Aberdeenshire, Cornwall and Rhondda. For each council, we fitted and calibrated the contextual model on the other two.
 
-To illustrate why we need both scores, consider the following examples.
+| Minimum confidence | Balanced<br>Precision | Balanced<br>Recall | Precision mode<br>Precision | Precision mode<br>Recall |
+|---|---:|---:|---:|---:|
+| None | 98.68% | 97.24% | 99.50% | 94.15% |
+| 0.80 | 99.16% | 96.26% | 99.50% | 94.14% |
+| 0.90 | 99.36% | 95.18% | 99.50% | 94.08% |
+| 0.94 | 99.51% | 93.90% | 99.51% | 93.90% |
+| 0.95 | 99.55% | 93.34% | 99.55% | 93.34% |
+| 0.96 | 99.58% | 92.54% | 99.58% | 92.54% |
+| 0.98 | 99.67% | 88.71% | 99.67% | 88.71% |
+| 0.99 | 99.78% | 80.15% | 99.78% | 80.15% |
 
-
-#### Example 1:
-
-##### Messy address:
-```
-Flat 165 Block 3 Rose Square, Hammersmith And Fulham, EG1 2EG
-```
-
-##### Candidates
-```
-Flat 165 A Block 3 Rose Square, Hammersmith And Fulham, EG1 2EG
-Flat 165 B Block 3 Rose Square, Hammersmith And Fulham, EG1 2EG
-```
-
-These two candidates will both get a high match score due to the large amount of matching information, but will have zero distinguishability.
-
-#### Example 2:
-
-##### Messy address:
-```
-1 High St, AB1 2CD
-```
-
-##### Candidates
-```
-1 High Street, AB1 2CD
-1 High Street, WX1 2YZ
-```
-
-Neither of these candidate will have a high match score because they are very short, but they will have high distinguishability due to the different postcodes.
-
-## Choosing thresholds
-
-Unfortunately, the best thresholds to use depend on various factors such as the quality and type of your input data (e.g. businesses vs residential), and whether you are matching to a small geographical area or the whole country.  There's therefore no one-size-fits-all answer to what thresholds to use.
-
-As a starting point we recommend trying the following settings:
-
-```python
-SplinkStage(
-    minimum_match_weight=10.0,
-    minimum_distinguishability=1.0,
-    acceptance_profile="balanced",
-)
-```
-
-`acceptance_profile` determines how sensitive matching is to false positives:
-
-- `balanced` requires `MW + 2.5 * distinguishability >= 11.35`. This is the
-  F1-oriented decision boundary on the current release benchmark.
-- `precision` also requires
-  `distinguishability >= max(0, 12.85 - 0.12 * MW)`. This boundary achieved
-  99.70% precision on the current pooled release benchmark.
-
-The profile does not replace the minimum values. They still need tuning for the
-input data and use case. A sole candidate with `NULL` distinguishability passes
-the profile formula because there is no competing top-two gap.
-
-To pick optimal minimums for your use case, use labelled data and a
-precision-recall curve. See [performance and benchmarking](./performance.md)
-for more details.
-
-The previous `final_match_weight_threshold` and
-`final_distinguishability_threshold` arguments remain as compatibility aliases,
-but new code should use the minimum names.
+In balanced mode, raising the minimum confidence from 0.95 to 0.99 gained 0.23 percentage points of precision but lost 13.19 points of recall. Check the trade-off on [a labelled sample of your own data](get_started.md#using-labelled-data).

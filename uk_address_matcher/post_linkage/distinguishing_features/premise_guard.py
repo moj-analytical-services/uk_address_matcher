@@ -31,7 +31,7 @@ def _premise_conflicts_sql() -> str:
     )
     return f"""
         premise_inputs AS (
-            SELECT winner.ukam_address_id_r,
+            SELECT winner.ukam_address_id_r, winner.candidate_rank,
                 REGEXP_EXTRACT_ALL(UPPER(SPLIT_PART(winner.address_concat_r, ',', 1)),
                                    '[A-Z]+') AS source_prefix,
                 IF(LEN(source_prefix) >= 2, source_prefix, REGEXP_EXTRACT_ALL(
@@ -50,7 +50,7 @@ def _premise_conflicts_sql() -> str:
               AND winner.candidate_key = rival.candidate_key
         ),
         premise_features AS (
-            SELECT ukam_address_id_r, {features},
+            SELECT ukam_address_id_r, candidate_rank, {features},
                 LIST_INTERSECT(LIST_INTERSECT(source_site, winner_site), rival_site)
                     AS shared_site,
                 LIST_INTERSECT(source_directions, rival_directions)
@@ -58,7 +58,7 @@ def _premise_conflicts_sql() -> str:
             FROM premise_inputs
         ),
         premise_conflicts AS (
-            SELECT DISTINCT ukam_address_id_r
+            SELECT DISTINCT ukam_address_id_r, candidate_rank
             FROM premise_features
             WHERE LEN(shared_site) > 0 AND (
                 (LEN(source_types) = 1 AND NOT LIST_HAS_ANY(winner_types, source_types)

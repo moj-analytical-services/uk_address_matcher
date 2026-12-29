@@ -172,10 +172,8 @@ class _MatchResultDebugTools:
             address = " ".join(
                 str(part)
                 for part in [
-                    row.get("original_address_concat_l")
-                    or row.get("clean_full_address_l")
-                    or row.get("original_address"),
-                    row.get("postcode_l") or row.get("postcode"),
+                    row["original_address"],
+                    row["postcode"],
                 ]
                 if part not in {None, ""}
             )
@@ -183,9 +181,9 @@ class _MatchResultDebugTools:
                 (
                     f"{rank}{suffix}:",
                     f"{address} "
-                    f"(unique_id={self._format_scalar(row.get('unique_id_l'))}, "
+                    f"(unique_id={self._format_scalar(row['unique_id'])}, "
                     "ukam_address_id="
-                    f"{self._format_scalar(row.get('ukam_address_id_l'))}, "
+                    f"{self._format_scalar(row['ukam_address_id'])}, "
                     f"match_weight={self._format_scalar(row.get('match_weight'))}, "
                     "distinguishability="
                     f"{self._format_scalar(row.get('distinguishability'))})",
@@ -752,16 +750,15 @@ class _MatchResultDebugTools:
                 match_weight,
                 distinguishability,
                 unique_id_l AS unique_id,
-                ukam_address_id_l AS ukam_address_id
+                ukam_address_id_l AS ukam_address_id,
+                unique_id_l = {_sql_literal(best_id)} AS selected
             FROM {self._splink_best_matches_table()}
             WHERE unique_id_r = {_sql_literal(messy_id)}
             ORDER BY candidate_rank, unique_id_l, ukam_address_id_l
         """)
 
         ranked_rows = self._rows_from_relation(match_scores)
-        nth_place_rows = [
-            row for row in ranked_rows if (row.get("candidate_rank") or 0) >= 2
-        ]
+        alternatives = [row for row in ranked_rows if not row["selected"]]
 
         clean_features = self._clean_features_relation(
             messy_id=messy_id,
@@ -806,10 +803,10 @@ class _MatchResultDebugTools:
                 ]
             )
 
-        ranked_entries = self._format_ranked_match_entries(nth_place_rows)
+        ranked_entries = self._format_ranked_match_entries(alternatives)
         summary_groups.append(
             (
-                "nth place matches - ",
+                "Other candidates - ",
                 [content for _, content in ranked_entries],
             )
         )
@@ -824,7 +821,7 @@ class _MatchResultDebugTools:
             group_lines = aligned_summary_lines[line_offset : line_offset + len(lines)]
             line_offset += len(lines)
 
-            if label == "nth place matches - ":
+            if label == "Other candidates - ":
                 summary_sections.extend(
                     self._format_labelled_ranked_lines(
                         label,
@@ -840,6 +837,7 @@ class _MatchResultDebugTools:
 
             summary_sections.extend(self._format_labelled_lines(label, group_lines))
 
+        confidence = self._format_scalar(emitted_row.get("match_confidence"))
         sections = [
             (
                 "True positive: the model found the correct match"
@@ -850,6 +848,9 @@ class _MatchResultDebugTools:
             *summary_sections,
             "",
             "## Match scores:",
+            "Ranks and gaps refer to the original shortlist. "
+            "Each gap is to the next property in that order.",
+            f"Final confidence: {confidence}",
             self._relation_to_ascii(match_scores),
             "",
             "## Features from clean table:",

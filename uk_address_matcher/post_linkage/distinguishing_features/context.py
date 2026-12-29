@@ -138,9 +138,13 @@ def contextual_evidence(
             LEFT JOIN competition USING (input_id, original_rank)
             LEFT JOIN alternatives USING (input_id)
         )
-        SELECT a.*, (a.postcode_agrees IS NOT NULL AND (b.original_rank IS NULL
-                   OR b.postcode_agrees IS NOT NULL)) AS use_postcode_model,
-            coalesce(a.postcode_agrees - b.postcode_agrees, 0) AS postcode_advantage,
+        SELECT a.* EXCLUDE (postcode_agrees),
+            -- Withhold both comparisons if either postcode is unknown.
+            CASE WHEN b.original_rank IS NULL OR b.postcode_agrees IS NOT NULL
+                 THEN a.postcode_agrees END AS postcode_agrees,
+            CASE WHEN b.original_rank IS NULL AND a.postcode_agrees IS NOT NULL
+                 THEN 0 ELSE a.postcode_agrees - b.postcode_agrees END
+                AS postcode_advantage,
             b.weight AS other_weight, a.weight - b.weight AS margin,
             b.rival_support AS other_rival_support,
             b.weight_advantage AS other_advantage, b.rival_count AS other_rival_count,

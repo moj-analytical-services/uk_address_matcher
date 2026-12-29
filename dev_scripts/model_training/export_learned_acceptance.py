@@ -15,7 +15,6 @@ from uk_address_matcher import (
 )
 from uk_address_matcher.post_linkage.distinguishing_features.runner_up_acceptance import (
     _accept_shortlist,
-    _acceptance_conditions,
     _acceptance_sql,
     _source_context,
 )
@@ -83,12 +82,8 @@ def export_features(
                 con,
                 best,
                 source,
-                _acceptance_conditions(
-                    "balanced",
-                    stage.minimum_match_weight,
-                    stage.minimum_distinguishability,
-                ),
-                third_contender_floor=stage.minimum_match_weight,
+                stage._improve_threshold_match_weight,
+                profile="balanced",
             )
             cases = con.sql(f"""
                 SELECT best.unique_id_r AS id, best.ukam_address_id_r AS i,

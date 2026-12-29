@@ -12,7 +12,6 @@ from uk_address_matcher.post_linkage.analyse_results import (
 )
 from uk_address_matcher.post_linkage.distinguishing_features.runner_up_acceptance import (
     _accept_shortlist,
-    _acceptance_conditions,
     _contextual_eligibility,
 )
 from uk_address_matcher.post_linkage.identify_distinguishing_tokens import (
@@ -20,6 +19,8 @@ from uk_address_matcher.post_linkage.identify_distinguishing_tokens import (
     _contextual_reports,
     _contextual_reranking_features,
 )
+from uk_address_matcher.post_linkage.match_result.result import MatchResult
+from uk_address_matcher.sql_pipeline.match_reasons import MatchReason
 
 
 def _features(rows: str) -> list[dict[str, object]]:
@@ -94,19 +95,20 @@ def test_postcode_requires_other_anchors_and_two_known_comparisons() -> None:
           (52, 104, 1, 14, 'Orbit End', 'ORBIT 4', 'ZZ1 1AA', 'ZZ1 1AA', NULL),
           (52, 5, 2, 12, 'Orbit End', 'ORBIT 5', 'ZZ1 1AA', '', NULL),
           (53, 106, 1, 10, 'Orbit Yard', 'ORBIT 6', 'ZZ2 1AA', 'ZZ2 1BB', NULL),
-          (54, 2, 1, 20, 'Orbit Two', 'ORBIT 2', 'ZZ1 1AA', 'ZZ1 1AA', NULL)
+          (54, 2, 1, 20, 'Orbit Two', 'ORBIT 2', 'ZZ1 1AA', 'ZZ1 1AA', NULL),
+          (55, 107, 1, 20, 'Orbit Barn', 'ORBIT BARN', 'ZZ1 1AA', 'ZZ1 1AA', NULL)
     """)
-    assert [r["input_id"] for r in rows] == [2, 51, 51, 52, 52, 53, 54]
-    assert [r["use_postcode_model"] for r in rows] == [
-        False,
-        True,
-        True,
-        False,
-        False,
-        False,
-        False,
+    assert [r["input_id"] for r in rows] == [2, 51, 51, 52, 52, 53, 54, 55]
+    assert [(r["postcode_agrees"], r["postcode_advantage"]) for r in rows] == [
+        (None, None),
+        (1, 1),
+        (0, -1),
+        (None, None),
+        (None, None),
+        (None, None),
+        (None, None),
+        (1, 0),
     ]
-    assert [r["postcode_advantage"] for r in rows] == [0, 1, -1, 0, 0, 0, 0]
 
 
 def test_conflicting_district_does_not_confer_an_advantage() -> None:
@@ -121,8 +123,7 @@ def test_conflicting_district_does_not_confer_an_advantage() -> None:
     assert len(rows) == 2
     for row in rows:
         assert row["postcode_agrees"] is None
-        assert row["postcode_advantage"] == 0
-        assert not row["use_postcode_model"]
+        assert row["postcode_advantage"] is None
 
 
 def test_repeated_and_contradictory_votes_do_not_supply_a_fiftieth_property() -> None:
@@ -137,7 +138,7 @@ def test_repeated_and_contradictory_votes_do_not_supply_a_fiftieth_property() ->
     """)
     assert rows[-1]["input_id"] == 53
     assert rows[-1]["postcode_agrees"] is None
-    assert not rows[-1]["use_postcode_model"]
+    assert rows[-1]["postcode_advantage"] is None
 
 
 def test_reporting_chooses_once_then_applies_each_policy() -> None:
@@ -162,11 +163,11 @@ def test_reporting_chooses_once_then_applies_each_policy() -> None:
             "input_id, winning_rank, report_balanced, report_precision"
         ).fetchall() == [
             (1, 2, True, False),
-            (2, 1, True, True),
-            (3, 1, True, False),
+            (2, None, False, False),
+            (3, 1, True, True),
             (4, 1, True, True),
             (5, None, False, False),
-            (6, 1, False, False),
+            (6, 1, True, False),
         ]
 
 
@@ -211,7 +212,7 @@ def test_context_reports_keep_the_selected_alias_and_respect_abstentions() -> No
         )
         shortlist = con.table(_materialise_splink_table(con, best, "frozen"))
         reports = _accept_shortlist(
-            con, shortlist, source, _acceptance_conditions("balanced", -20, 0.1)
+            con, shortlist, source, -20, profile="balanced"
         ).project("*, IF(ukam_address_id_r = 4, 0.60, 0.99) AS first_pass_support")
         reports = con.table(_materialise_splink_table(con, reports, "reports"))
         assert reports.order("ukam_address_id_r").project(
@@ -227,15 +228,9 @@ def test_context_reports_keep_the_selected_alias_and_respect_abstentions() -> No
             first_pass,
             prediction_floor=stage._predict_threshold_match_weight,
         )
-        strict = _contextual_eligibility(
-            con,
-            shortlist,
-            source,
-            stage.minimum_match_weight,
-            stage.minimum_distinguishability,
+        eligibility = _contextual_eligibility(
+            con, shortlist, source, stage._improve_threshold_match_weight
         )
-        assert strict.filter("original_rank = 2 AND allowed").fetchall() == []
-        eligibility = _contextual_eligibility(con, shortlist, source, -20, None)
         scored = con.sql(f"""
             SELECT f.*, g.allowed, CASE
                 WHEN input_id = 4 THEN 0.30
@@ -264,7 +259,7 @@ def test_context_reports_keep_the_selected_alias_and_respect_abstentions() -> No
             ("precision", common),
         ):
             result = _contextual_reports(con, shortlist, reports, decisions, profile)
-            assert result.columns == shortlist.columns
+            assert result.columns == [*shortlist.columns, "match_confidence"]
             assert (
                 result.order("ukam_address_id_r")
                 .project(
@@ -273,3 +268,27 @@ def test_context_reports_keep_the_selected_alias_and_respect_abstentions() -> No
                 .fetchall()
                 == expected
             )
+
+
+def test_report_lists_the_displaced_leader_as_an_alternative() -> None:
+    with duckdb.connect() as con:
+        con.execute("""
+            CREATE TEMP TABLE candidates AS SELECT * FROM (VALUES
+                (1, 10, 101, 1, 'FLAT A', 'ZZ1 1AA', 12, 2),
+                (1, 20, 201, 2, 'FLAT B', 'ZZ1 1AA', 10, NULL)
+            ) t(unique_id_r, unique_id_l, ukam_address_id_l, candidate_rank,
+                clean_full_address_l, postcode_l, match_weight, distinguishability)
+        """)
+        stage = SplinkStage()
+        stage.best_matches_table = stage.improved_predictions_table = "candidates"
+        emitted = con.sql(f"""
+            SELECT 1 AS unique_id, 20 AS resolved_canonical_id, 20 AS ukam_label,
+                '{MatchReason.SPLINK.value}' AS match_reason, 0.98 AS match_confidence
+        """)
+        result = MatchResult(emitted, con, _splink_stage=stage)
+        report = result._messy_id_report(1, display_output=False)["report"]
+        summary = report.split("## Match scores:")[0]
+        assert "1st:" in summary and "FLAT A" in summary
+        assert "unique_id=10, ukam_address_id=101" in summary
+        assert "FLAT B" not in summary
+        assert "Final confidence: 0.98" in report

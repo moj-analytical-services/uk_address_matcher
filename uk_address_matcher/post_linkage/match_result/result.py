@@ -167,6 +167,7 @@ class MatchResult:
             "match_reason",
             "match_weight",
             "distinguishability",
+            "match_confidence",
         ]
         available = {identifiers.get(column, column) for column in self._relation.columns}
         cols = [c for c in preferred if c in available]
