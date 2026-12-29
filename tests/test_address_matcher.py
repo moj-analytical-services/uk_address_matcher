@@ -909,10 +909,7 @@ def test_v1_2_0_prepared_canonical_matches(con):
             stages=[
                 ExactMatchStage(),
                 PeeledAddressStage(),
-                SplinkStage(
-                    minimum_match_weight=12,
-                    retain_intermediate_calculation_columns=True,
-                ),
+                SplinkStage(retain_intermediate_calculation_columns=True),
             ],
             run_mode=run_mode,
         )
@@ -1164,10 +1161,7 @@ def test_match_with_custom_splink_stage(con, canonical_data, messy_data):
         con=con,
         stages=[
             ExactMatchStage(),
-            SplinkStage(
-                minimum_match_weight=5.0,
-                retain_intermediate_calculation_columns=True,
-            ),
+            SplinkStage(retain_intermediate_calculation_columns=True),
         ],
     )
     result = matcher.match()
@@ -1291,7 +1285,7 @@ def test_splink_matching_preserves_user_tables_with_legacy_internal_names(
         canonical_addresses=canonical_data,
         addresses_to_match=messy_data,
         con=con,
-        stages=[SplinkStage(minimum_match_weight=-20.0)],
+        stages=[SplinkStage()],
     ).match()
 
     assert result.matches().count("*").fetchall()[0][0] == 2
@@ -1319,7 +1313,7 @@ def test_splink_stage_failure_restores_user_tables_and_leaves_no_leftovers(
         canonical_addresses=canonical_data,
         addresses_to_match=messy_data,
         con=con,
-        stages=[SplinkStage(minimum_match_weight=-20.0)],
+        stages=[SplinkStage()],
         matching_num_chunks=matching_num_chunks,
     )
     # Matcher input bindings remain available for retrying a failed run.
@@ -1343,7 +1337,7 @@ def test_splink_stage_failure_restores_user_tables_and_leaves_no_leftovers(
 
 def test_match_result_close_is_scoped_and_idempotent(con, canonical_data, messy_data):
     baseline = _catalogue_snapshot(con)
-    stages = [SplinkStage(minimum_match_weight=-20.0)]
+    stages = [SplinkStage()]
 
     first_result = AddressMatcher(
         canonical_addresses=canonical_data,
@@ -1427,7 +1421,7 @@ def test_file_backed_database_is_clean_after_close(canonical_data, con, tmp_path
             canonical_addresses=canonical,
             addresses_to_match=messy,
             con=file_con,
-            stages=[ExactMatchStage(), SplinkStage(minimum_match_weight=-20.0)],
+            stages=[ExactMatchStage(), SplinkStage()],
         )
         # Input registrations belong to the reusable matcher, not one result.
         baseline = _catalogue_snapshot(file_con)
@@ -1681,7 +1675,7 @@ def test_canonical_address_filter_applies_to_relation(con):
 def test_stage_repr_is_concise_and_informative():
     exact_repr = repr(ExactMatchStage())
     peeled_repr = repr(PeeledAddressStage())
-    splink_repr = repr(SplinkStage(minimum_match_weight=7.0))
+    splink_repr = repr(SplinkStage(minimum_match_confidence=0.95))
     trigram_repr = repr(UniqueTrigramStage(min_unique_hits=2))
 
     assert exact_repr.startswith("ExactMatchStage()")
@@ -1699,7 +1693,7 @@ def test_stage_repr_is_concise_and_informative():
     )  # noqa: E501
     assert "\n  Import:  from uk_address_matcher import PeeledAddressStage" in peeled_repr
 
-    assert splink_repr.startswith("SplinkStage(minimum_match_weight=7.0)")
+    assert splink_repr.startswith("SplinkStage(minimum_match_confidence=0.95)")
     assert "\n  Purpose:" in splink_repr
     assert "Probabilistic matching stage built on Splink." in splink_repr
     assert "\n  Import:  from uk_address_matcher import SplinkStage" in splink_repr
