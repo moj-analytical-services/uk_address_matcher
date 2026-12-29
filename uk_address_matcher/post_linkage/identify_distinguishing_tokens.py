@@ -1807,3 +1807,30 @@ def _contextual_decisions(
             )) IS TRUE AS report_precision
         FROM winners
     """)
+
+
+def _contextual_reports(
+    con: DuckDBPyConnection,
+    shortlist: DuckDBPyRelation,
+    reports: DuckDBPyRelation,
+    decisions: DuckDBPyRelation,
+    profile: Literal["balanced", "precision"],
+) -> DuckDBPyRelation:
+    """Keep bypassed reports and return the winning alias for reviewed inputs."""
+    report_column = {"balanced": "report_balanced", "precision": "report_precision"}[
+        profile
+    ]
+    return con.sql(f"""
+        WITH reviewed AS MATERIALIZED ({decisions.sql_query()}),
+        retained AS (
+            SELECT r.* EXCLUDE (first_pass_support)
+            FROM ({reports.sql_query()}) r
+            ANTI JOIN reviewed d ON r.ukam_address_id_r = d.input_id
+        )
+        SELECT * FROM retained
+        UNION ALL BY NAME
+        SELECT b.* FROM ({shortlist.sql_query()}) b
+        JOIN reviewed d ON b.ukam_address_id_r = d.input_id
+            AND b.candidate_rank = d.winning_rank
+        WHERE d.{report_column}
+    """)

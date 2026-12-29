@@ -3,8 +3,21 @@ from __future__ import annotations
 import duckdb
 import pytest
 
+from uk_address_matcher.linking_model.matching.stages.splink import (
+    SplinkStage,
+    _materialise_splink_table,
+)
+from uk_address_matcher.post_linkage.analyse_results import (
+    best_matches_with_distinguishability,
+)
+from uk_address_matcher.post_linkage.distinguishing_features.runner_up_acceptance import (
+    _accept_shortlist,
+    _acceptance_conditions,
+    _contextual_eligibility,
+)
 from uk_address_matcher.post_linkage.identify_distinguishing_tokens import (
     _contextual_decisions,
+    _contextual_reports,
     _contextual_reranking_features,
 )
 
@@ -167,3 +180,96 @@ def test_invalid_context_score_cannot_trigger_fallback(score: str) -> None:
         """)
         with pytest.raises(duckdb.Error, match="invalid contextual score"):
             _contextual_decisions(con, scored).fetchall()
+
+
+def test_context_reports_keep_the_selected_alias_and_respect_abstentions() -> None:
+    with duckdb.connect() as con:
+        source = con.sql("""
+            SELECT *, 'repeat' AS unique_id, 'ZZ1 1AA' AS postcode,
+                original_address_concat AS clean_full_address
+            FROM (VALUES (1, '7 LUNAR RISE', false), (2, 'LODGE 7 LUNAR RISE', false),
+                (3, '8 COMET WAY', false), (4, 'NORTH ORBIT', true),
+                (5, 'NORTH WILLOW COTTAGE', true), (6, 'NO MATCH', true))
+                t(ukam_address_id, original_address_concat, is_numericless)
+        """)
+        adjusted = con.sql("""
+            SELECT *, 0 AS mw_adjustment, 'ZZ1 1AA' AS postcode_l FROM (VALUES
+                (1, 21, 211, 18, 'LODGE 7 LUNAR RISE'),
+                (1, 22, 222, 16, '7 LUNAR RISE ANNEX'),
+                (1, 22, 221, 17, '7 LUNAR RISE'),
+                (2, 21, 212, 30, 'LODGE 7 LUNAR RISE'),
+                (3, 33, 331, 25, '8 COMET WAY'),
+                (4, 44, 441, 10, 'ORBIT'),
+                (5, 55, 551, 20, 'SOUTH WILLOW COTTAGE'),
+                (5, 56, 561, 18, 'NORTH WILLOW COTTAGE')
+            ) t(ukam_address_id_r, unique_id_l, ukam_address_id_l, match_weight,
+                clean_full_address_l)
+        """)
+        stage = SplinkStage()
+        best = best_matches_with_distinguishability(
+            adjusted, source, con, best_match_only=False
+        )
+        shortlist = con.table(_materialise_splink_table(con, best, "frozen"))
+        reports = _accept_shortlist(
+            con, shortlist, source, _acceptance_conditions("balanced", -20, 0.1)
+        ).project("*, IF(ukam_address_id_r = 4, 0.60, 0.99) AS first_pass_support")
+        reports = con.table(_materialise_splink_table(con, reports, "reports"))
+        assert reports.order("ukam_address_id_r").project(
+            "ukam_address_id_r"
+        ).fetchall() == [(1,), (2,), (3,), (4,)]
+        first_pass = reports.project(
+            "ukam_address_id_r AS id, unique_id_l AS emitted, "
+            "first_pass_support AS support"
+        )
+        features = _contextual_reranking_features(
+            con,
+            shortlist,
+            first_pass,
+            prediction_floor=stage._predict_threshold_match_weight,
+        )
+        strict = _contextual_eligibility(
+            con,
+            shortlist,
+            source,
+            stage.minimum_match_weight,
+            stage.minimum_distinguishability,
+        )
+        assert strict.filter("original_rank = 2 AND allowed").fetchall() == []
+        eligibility = _contextual_eligibility(con, shortlist, source, -20, None)
+        scored = con.sql(f"""
+            SELECT f.*, g.allowed, CASE
+                WHEN input_id = 4 THEN 0.30
+                WHEN input_id = 5 AND original_rank = 1 THEN 0.99
+                WHEN original_rank = 2 THEN 0.82
+                WHEN same_text = 1 THEN 0.96
+                ELSE 0.20 END AS selection_score
+            FROM ({features.sql_query()}) f
+            LEFT JOIN ({eligibility.sql_query()}) g USING (input_id, original_rank)
+            QUALIFY IF(count(g.input_id) OVER (PARTITION BY input_id, original_rank) = 1,
+                       true, error('Missing or duplicate eligibility'))
+        """)
+        query = _contextual_decisions(con, scored)
+        decisions = con.table(_materialise_splink_table(con, query, "choices"))
+        assert decisions.order("input_id").project(
+            "input_id, winning_rank, report_balanced, report_precision"
+        ).fetchall() == [
+            (1, 2, True, False),
+            (2, 1, True, True),
+            (4, 1, False, False),
+            (5, 2, True, False),
+        ]
+        common = [(2, 21, 212, 30), (3, 33, 331, 25)]
+        for profile, expected in (
+            ("balanced", [(1, 22, 221, 17), *common, (5, 56, 561, 18)]),
+            ("precision", common),
+        ):
+            result = _contextual_reports(con, shortlist, reports, decisions, profile)
+            assert result.columns == shortlist.columns
+            assert (
+                result.order("ukam_address_id_r")
+                .project(
+                    "ukam_address_id_r, unique_id_l, ukam_address_id_l, match_weight"
+                )
+                .fetchall()
+                == expected
+            )
