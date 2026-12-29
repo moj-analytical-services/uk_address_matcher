@@ -88,12 +88,16 @@ def messy_data(con):
 
 
 def test_match_with_default_stages(con, canonical_data, messy_data):
-    """Default stages (ExactMatchStage + SplinkStage) should produce results."""
     matcher = AddressMatcher(
         canonical_addresses=canonical_data,
         addresses_to_match=messy_data,
         con=con,
     )
+    assert [type(stage) for stage in matcher.stages] == [
+        ExactMatchStage,
+        PeeledAddressStage,
+        SplinkStage,
+    ]
     result = matcher.match()
 
     assert isinstance(result, MatchResult)
@@ -1678,16 +1682,13 @@ def test_stage_repr_is_concise_and_informative():
     assert exact_repr.startswith("ExactMatchStage()")
     assert "\n  Purpose:" in exact_repr
     assert (
-        "Deterministic exact matching on `clean_full_address` and `postcode`."
-        in exact_repr
-    )  # noqa: E501
+        "Match one property by address and postcode, ignoring whitespace." in exact_repr
+    )
     assert "\n  Import:  from uk_address_matcher import ExactMatchStage" in exact_repr
 
     assert peeled_repr.startswith("PeeledAddressStage()")
     assert "\n  Purpose:" in peeled_repr
-    assert (
-        "Deterministic matching after peeling common UK locality suffixes." in peeled_repr
-    )  # noqa: E501
+    assert "Match a unique property after peeling locality names." in peeled_repr
     assert "\n  Import:  from uk_address_matcher import PeeledAddressStage" in peeled_repr
 
     assert splink_repr.startswith("SplinkStage(minimum_match_weight=7.0)")

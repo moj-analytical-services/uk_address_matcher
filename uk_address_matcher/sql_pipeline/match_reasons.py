@@ -8,7 +8,6 @@ class MatchReason(Enum):
 
     EXACT = "exact: full match"
     EXACT_NO_WHITESPACE = "exact_no_whitespace: full match after removing whitespace"
-    EXACT_FLAT_RETRACTION = "exact_flat_retraction: match after removing FLAT keyword"
     EXACT_PARTIAL_POSTCODE = (
         "exact_partial_postcode: exact address with an inward postcode "
         "Levenshtein distance within the configured cap"
@@ -18,6 +17,7 @@ class MatchReason(Enum):
         "peeled_address_stripped: match after peeling and removing whitespace "
         "and punctuation"
     )
+    PEELED_ADDRESS_SUFFIX = "peeled_address_suffix: unique prefix and guarded suffix"
     PEELED_ADDRESS_PARTIAL_POSTCODE = (
         "peeled_address_partial_postcode: match after peeling with an outward "
         "postcode match and an inward Levenshtein distance within the cap"
@@ -35,8 +35,6 @@ class MatchReason(Enum):
             return "exact_matches"
         if self is MatchReason.EXACT_NO_WHITESPACE:
             return "exact_no_whitespace"
-        if self is MatchReason.EXACT_FLAT_RETRACTION:
-            return "exact_flat_retraction"
         if self is MatchReason.EXACT_PARTIAL_POSTCODE:
             return "exact_partial_postcode"
         if self is MatchReason.PEELED_ADDRESS:
