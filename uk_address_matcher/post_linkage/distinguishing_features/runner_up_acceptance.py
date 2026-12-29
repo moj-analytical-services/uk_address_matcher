@@ -14,51 +14,24 @@ if TYPE_CHECKING:
     import duckdb
 
 
-_BALANCED_NUMERICLESS_LEAD = 0.1
-_BOUNDARIES = {
-    "balanced": (
-        "IF(is_numericless, distinguishability + 0.06 * match_weight >= 0.75, "
-        "match_weight + 2.5 * distinguishability >= 11.35)"
-    ),
-    "precision": "distinguishability >= GREATEST(0.0, 12.85 - 0.12 * match_weight)",
-}
+def _acceptance_filter_sql(profile: str | None, weight: float) -> str:
+    floor = f"match_weight >= {weight}"
+    if profile is None:
+        # Contextual review checks both candidates before comparing their scores.
+        return floor
 
-
-def _caller_limits(weight: float, lead: float | None) -> list[tuple[str, str]]:
-    conditions = [("minimum_match_weight", f"match_weight >= {weight}")]
-    if lead is not None:
-        conditions.append(
-            (
-                "minimum_distinguishability",
-                f"distinguishability IS NULL OR distinguishability >= {lead}",
-            )
+    if profile == "balanced":
+        boundary = (
+            "IF(is_numericless, acceptance_gap + 0.06 * match_weight >= 0.75, "
+            "match_weight + 2.5 * acceptance_gap >= 11.35)"
         )
-    return conditions
+    else:
+        boundary = "acceptance_gap >= GREATEST(0.0, 12.85 - 0.12 * match_weight)"
 
-
-def _acceptance_conditions(
-    profile: str, weight: float, lead: float | None
-) -> list[tuple[str, str]]:
-    conditions = _caller_limits(weight, lead)
-    if profile == "balanced" and (lead is None or lead < _BALANCED_NUMERICLESS_LEAD):
-        conditions.append(
-            (
-                "minimum_numericless_distinguishability",
-                "NOT is_numericless OR distinguishability IS NULL "
-                f"OR distinguishability >= {_BALANCED_NUMERICLESS_LEAD}",
-            )
-        )
-    conditions.append(
-        (
-            f"{profile}_acceptance_boundary",
-            f"distinguishability IS NULL OR {_BOUNDARIES[profile]}",
-        )
+    # The first-pass model was trained with a minimum lead of 0.1.
+    return (
+        f"{floor} AND (acceptance_gap IS NULL OR (acceptance_gap >= 0.1 AND {boundary}))"
     )
-    return conditions
-
-
-def _acceptance_filter_sql(conditions: list[tuple[str, str]]) -> str:
-    return " AND ".join(f"({condition})" for _, condition in conditions)
 
 
 def _source_context(
@@ -84,39 +57,32 @@ def _accept_shortlist(
     con: duckdb.DuckDBPyConnection,
     shortlist: duckdb.DuckDBPyRelation,
     source: duckdb.DuckDBPyRelation,
-    conditions: list[tuple[str, str]],
+    weight_floor: float,
     *,
-    third_contender_floor: float | None = None,
+    profile: str | None,
     max_rank: int = 1,
 ) -> duckdb.DuckDBPyRelation:
-    ordinary_filter = _acceptance_filter_sql(conditions)
-    lead_projection = ""
-    raw_lead_projection = ""
-    if third_contender_floor is not None:
-        # The shortlist already ranks distinct UPRNs. Keep the public gap unadjusted.
-        lead_projection = f""",
-            best.distinguishability AS raw_distinguishability,
+    ordinary_filter = _acceptance_filter_sql(profile, weight_floor)
+    third_weight = "NULL"
+    if profile == "balanced":
+        third_weight = """
             MAX(best.match_weight) FILTER (best.candidate_rank = 3)
-                OVER (PARTITION BY best.ukam_address_id_r) AS third_weight,
-            CASE WHEN source.is_numericless AND best.candidate_rank = 1
-                      AND third_weight >= {third_contender_floor}
-                 THEN best.distinguishability - 0.5 * LOG2(
-                     1 + POW(2, third_weight -
-                         (best.match_weight - best.distinguishability))
-                 )
-                 ELSE best.distinguishability END AS distinguishability"""
-        raw_lead_projection = (
-            ", third_weight, raw_distinguishability) "
-            "REPLACE (winner.raw_distinguishability AS distinguishability"
-        )
-    best_columns = "best.* EXCLUDE (distinguishability)" if lead_projection else "best.*"
+                OVER (PARTITION BY best.ukam_address_id_r)
+        """
     return con.sql(f"""
         WITH shortlist AS (
-            SELECT {best_columns}, source.is_numericless, source.clean_full_address
-                    AS clean_full_address_r,
+            SELECT best.*, source.is_numericless,
+                source.clean_full_address AS clean_full_address_r,
                 UPPER(REPLACE(NULLIF(source.postcode, ''), ' ', '')) AS source_key,
-                UPPER(REPLACE(NULLIF(best.postcode_l, ''), ' ', '')) AS candidate_key
-                {lead_projection}
+                UPPER(REPLACE(NULLIF(best.postcode_l, ''), ' ', '')) AS candidate_key,
+                {third_weight} AS third_weight,
+                CASE WHEN source.is_numericless AND best.candidate_rank = 1
+                          AND third_weight >= {weight_floor}
+                     THEN best.distinguishability - 0.5 * LOG2(
+                         1 + POW(2, third_weight -
+                             (best.match_weight - best.distinguishability))
+                     )
+                     ELSE best.distinguishability END AS acceptance_gap
             FROM ({shortlist.sql_query()}) AS best
             JOIN ({source.sql_query()}) AS source
               ON source.ukam_address_id = best.ukam_address_id_r
@@ -128,7 +94,7 @@ def _accept_shortlist(
         ),
         {_premise_conflicts_sql()}
         SELECT winner.* EXCLUDE (is_numericless, clean_full_address_r,
-                                 source_key, candidate_key{raw_lead_projection})
+                                 source_key, candidate_key, third_weight, acceptance_gap)
         FROM ordinary_winners AS winner
         ANTI JOIN premise_conflicts USING (ukam_address_id_r, candidate_rank)
     """)
@@ -204,11 +170,12 @@ def _contextual_eligibility(
     con: duckdb.DuckDBPyConnection,
     shortlist: duckdb.DuckDBPyRelation,
     source: duckdb.DuckDBPyRelation,
-    minimum_match_weight: float,
+    weight_floor: float,
 ) -> duckdb.DuckDBPyRelation:
     """Apply the weight floor and premise checks to both candidates."""
-    limits = _caller_limits(minimum_match_weight, None)
-    allowed = _accept_shortlist(con, shortlist, source, limits, max_rank=2)
+    allowed = _accept_shortlist(
+        con, shortlist, source, weight_floor, profile=None, max_rank=2
+    )
     return con.sql(f"""
         SELECT b.ukam_address_id_r AS input_id, b.candidate_rank AS original_rank,
             a.unique_id_l IS NOT NULL AS allowed

@@ -3,6 +3,10 @@ from typing import Literal
 
 from duckdb import DuckDBPyConnection, DuckDBPyRelation
 
+from uk_address_matcher.post_linkage.distinguishing_features.numeric_range import (
+    NumericRangeRerankerConfig,
+)
+
 
 def _calculate_match_metrics(
     exact_match_results: DuckDBPyRelation,
@@ -92,17 +96,10 @@ def best_matches_with_distinguishability(
     if "ukam_label_r" in df_predict.columns:
         add_cols_select += "t.ukam_label_r, "
 
-    range_audit_columns = (
-        "legacy_numeric_bits",
-        "numeric_range_relationship",
-        "numeric_range_guard_passed",
-        "numeric_range_guard_reason",
-        "numeric_range_base_bits",
-        "numeric_range_tf_bits",
-        "numeric_range_adjustment",
-    )
     add_cols_select += "".join(
-        f"t.{column}, " for column in range_audit_columns if column in df_predict.columns
+        f"t.{column}, "
+        for column in NumericRangeRerankerConfig.audit_columns
+        if column in df_predict.columns
     )
 
     canonical_address_column = next(

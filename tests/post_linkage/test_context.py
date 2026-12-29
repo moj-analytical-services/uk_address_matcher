@@ -12,7 +12,6 @@ from uk_address_matcher.post_linkage.analyse_results import (
 )
 from uk_address_matcher.post_linkage.distinguishing_features.runner_up_acceptance import (
     _accept_shortlist,
-    _acceptance_conditions,
     _contextual_eligibility,
 )
 from uk_address_matcher.post_linkage.identify_distinguishing_tokens import (
@@ -213,7 +212,7 @@ def test_context_reports_keep_the_selected_alias_and_respect_abstentions() -> No
         )
         shortlist = con.table(_materialise_splink_table(con, best, "frozen"))
         reports = _accept_shortlist(
-            con, shortlist, source, _acceptance_conditions("balanced", -20, 0.1)
+            con, shortlist, source, -20, profile="balanced"
         ).project("*, IF(ukam_address_id_r = 4, 0.60, 0.99) AS first_pass_support")
         reports = con.table(_materialise_splink_table(con, reports, "reports"))
         assert reports.order("ukam_address_id_r").project(
@@ -230,7 +229,7 @@ def test_context_reports_keep_the_selected_alias_and_respect_abstentions() -> No
             prediction_floor=stage._predict_threshold_match_weight,
         )
         eligibility = _contextual_eligibility(
-            con, shortlist, source, stage.minimum_match_weight
+            con, shortlist, source, stage._improve_threshold_match_weight
         )
         scored = con.sql(f"""
             SELECT f.*, g.allowed, CASE
