@@ -212,6 +212,18 @@ class SplinkStage(MatchingStage):
         owned_frames.append(df_predict)
         return df_predict.as_duckdbpyrelation()
 
+    def _local_key_inputs(
+        self,
+        con: duckdb.DuckDBPyConnection,
+        messy: duckdb.DuckDBPyRelation,
+        canonical: duckdb.DuckDBPyRelation,
+        workspace: ExitStack,
+    ) -> tuple[duckdb.DuckDBPyRelation, duckdb.DuckDBPyRelation]:
+        if self._local_keys_enabled and "lk_level_by_alias" not in messy.columns:
+            workspace.enter_context(_local_key_workspace(con))
+            return add_local_key_features(con, messy, canonical)
+        return _ensure_local_key_evidence(messy), _ensure_local_key_evidence(canonical)
+
     def find_matches(
         self,
         con: duckdb.DuckDBPyConnection,
@@ -235,14 +247,9 @@ class SplinkStage(MatchingStage):
         try:
             source_context = _source_context(con, df_unmatched)
             canonical_addresses = df_canonical
-            if self._local_keys_enabled:
-                workspace.enter_context(_local_key_workspace(con))
-                df_unmatched, df_canonical = add_local_key_features(
-                    con, df_unmatched, df_canonical
-                )
-            else:
-                df_unmatched = _ensure_local_key_evidence(df_unmatched)
-                df_canonical = _ensure_local_key_evidence(df_canonical)
+            df_unmatched, df_canonical = self._local_key_inputs(
+                con, df_unmatched, df_canonical, workspace
+            )
 
             linker_columns = list(_RERANKER_COLUMNS)
             numeric_range_reranker = None

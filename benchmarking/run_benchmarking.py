@@ -34,7 +34,7 @@ SELECTED_DATASETS: str | list[str] = ["conwy"]
 # SELECTED_DATASETS: str | list[str] = "aberdeenshire"
 # SELECTED_DATASETS: str | list[str] = "lambeth_llpg"
 STAGES = [
-    ExactMatchStage(True),
+    ExactMatchStage(),
     PeeledAddressStage(),
     SplinkStage(minimum_match_weight=SPLINK_BASELINE_WEIGHT),
 ]

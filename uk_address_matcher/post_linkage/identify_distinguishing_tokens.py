@@ -326,7 +326,7 @@ def _improve_predictions_using_distinguishing_tokens(
                             ukam_address_id_l := ukam_address_id_l
                         )
                     ) AS best
-                FROM df_predict
+                FROM ({df_predict.sql_query()})
                 WHERE match_weight > {match_weight_threshold}
                 GROUP BY unique_id_l, unique_id_r, ukam_address_id_r
             )
@@ -374,7 +374,7 @@ def _improve_predictions_using_distinguishing_tokens(
 
         step = con.sql(f"""
             SELECT prediction.*
-            FROM df_predict AS prediction
+            FROM ({df_predict.sql_query()}) AS prediction
             INNER JOIN {candidate_search_keys_table} AS candidate
               ON candidate.unique_id_l = prediction.unique_id_l
              AND candidate.unique_id_r = prediction.unique_id_r
@@ -677,7 +677,7 @@ def _improve_predictions_using_distinguishing_tokens(
                     any_value(t.common_end_tokens_tok) AS common_end_tokens_tok
                 FROM {token_addresses_table} t
                 JOIN eligible USING (ukam_address_id_r)
-                JOIN df_predict p
+                JOIN ({df_predict.sql_query()}) p
                   ON p.ukam_address_id_r = t.ukam_address_id_r
                  AND p.unique_id_l = t.unique_id_l
                  AND p.ukam_address_id_l <> t.ukam_address_id_l

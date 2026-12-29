@@ -1,4 +1,4 @@
-"""Connection-local, opt-in prepared scoring for a fixed realtime worker."""
+"""Connection-local prepared scoring for a fixed realtime worker."""
 
 from __future__ import annotations
 
@@ -77,6 +77,21 @@ class _PreparedRealTimeSplinkStage(_RealTimeSplinkStage):
             return super().find_matches(
                 con, stage_name, df_unmatched, df_canonical, debug_options, explain
             )
+        # Local names depend on the current postcode candidates. Materialise
+        # their evidence with the inputs, outside the reusable scoring plans.
+        with ExitStack() as workspace:
+            messy, canonical = self._local_key_inputs(
+                con, df_unmatched, df_canonical, workspace
+            )
+            return self._score(con, stage_name, messy, canonical)
+
+    def _score(
+        self,
+        con: duckdb.DuckDBPyConnection,
+        stage_name: str,
+        df_unmatched: duckdb.DuckDBPyRelation,
+        df_canonical: duckdb.DuckDBPyRelation,
+    ) -> duckdb.DuckDBPyRelation | None:
         df_unmatched = _with_unseen_words(con, df_unmatched, self._unseen_vocabulary)
         inputs = {"messy": df_unmatched, "canonical": df_canonical}
         key = (

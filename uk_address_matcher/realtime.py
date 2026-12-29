@@ -24,6 +24,7 @@ from uk_address_matcher.helpers.canonical_inputs import (
 from uk_address_matcher.helpers.path_parsing import is_remote_folder_reference
 from uk_address_matcher.linking_model.matching.stages import (
     ExactMatchStage,
+    PeeledAddressStage,
     SplinkStage,
     UniqueTrigramStage,
 )
@@ -37,11 +38,13 @@ from uk_address_matcher.linking_model.matching.stages.realtime_splink import (
 from uk_address_matcher.prepare_canonical import (
     MANIFEST_FILENAME,
     _ParquetArtefactSettings,
+    _read_manifest,
+    _read_preparation_options,
     _sha256_file,
     _write_parquet_artefact,
     load_prepared_canonical_data,
 )
-from uk_address_matcher.sql_pipeline.helpers import _register_relation, _uid
+from uk_address_matcher.sql_pipeline.helpers import _uid
 from uk_address_matcher.sql_pipeline.runner import _request_aliases
 
 if TYPE_CHECKING:
@@ -108,10 +111,13 @@ def _probe(column: str, keys: duckdb.DuckDBPyRelation):
     return match | key.isnull() if None in values else match
 
 
-def _realtime_stage(stage: MatchingStage, prepare_scoring: bool = False) -> MatchingStage:
+def _realtime_stage(stage: MatchingStage, prepare_scoring: bool) -> MatchingStage:
     if isinstance(stage, UniqueTrigramStage):
         return stage
-    if isinstance(stage, ExactMatchStage) and not stage.inward_postcode_levenshtein:
+    if (
+        isinstance(stage, (ExactMatchStage, PeeledAddressStage))
+        and not stage.inward_postcode_levenshtein
+    ):
         return stage
     if (
         type(stage) is SplinkStage
@@ -123,21 +129,22 @@ def _realtime_stage(stage: MatchingStage, prepare_scoring: bool = False) -> Matc
             return _PreparedRealTimeSplinkStage(**options)
         return _RealTimeSplinkStage(**options)
     raise ValueError(
-        "Use ExactMatchStage(), UniqueTrigramStage() or "
+        "Use ExactMatchStage(), PeeledAddressStage(), UniqueTrigramStage() or "
         "SplinkStage() with the bundled model and no intermediate columns "
         "for realtime matching. Use AddressMatcher for other stages."
     )
 
 
 class RealTimeAddressMatcher(AddressMatcher):
-    """Match up to 100 records per call against one immutable local snapshot.
+    """Reuse a local snapshot for requests of up to 100 records.
 
-    Uses postcode and signature retrieval without hybrid or local context.
-    Uses the batch defaults for exact matching, Splink, reranking and
-    learned acceptance. Close results after use and pass new inputs to match().
+    Small requests use postcode and signature retrieval, local name evidence
+    where available, and the batch scoring defaults. Larger requests run
+    through AddressMatcher on the same snapshot.
 
-    Experimental prepare_scoring=True needs a dedicated DuckDB 1.5.6 database
-    in autocommit mode. Reuse sequentially and close before disconnecting.
+    Prepared scoring needs a dedicated connection in autocommit mode. Reuse
+    sequentially, close each result and call close() before disconnecting.
+    Set prepare_scoring=False to run without cached plans.
     """
 
     def __init__(
@@ -150,13 +157,13 @@ class RealTimeAddressMatcher(AddressMatcher):
         stages: list[MatchingStage] | None = None,
         debug_options: DebugOptions | None = None,
         cleaning_num_chunks: int = 1,
-        prepare_scoring: bool = False,
+        prepare_scoring: bool = True,
     ):
-        if prepare_scoring and duckdb.__version__ != "1.5.6":
-            raise ValueError("Experimental prepared scoring requires DuckDB 1.5.6.")
         root = _local_folder(canonical_addresses)
+        self._batch_stages = stages
         if stages is None:
             stages = _default_stages()
+        prepare_scoring = prepare_scoring and debug_options is None
         super().__init__(
             root,
             addresses_to_match,
@@ -189,7 +196,7 @@ class RealTimeAddressMatcher(AddressMatcher):
             self._locations = con.read_parquet(str(lookup / "locations.parquet"))
         self._canonical_count = self._addresses.count("*").fetchall()[0][0]
         for stage in self._scorers:
-            stage._local_keys_enabled = False
+            stage._local_keys_enabled = "local_key_index" in self._addresses.columns
 
     def close(self) -> None:
         """Release prepared scoring plans without closing the caller's connection."""
@@ -200,7 +207,9 @@ class RealTimeAddressMatcher(AddressMatcher):
     @classmethod
     def available_stages(cls) -> list[type[MatchingStage]]:
         """Supported stages. Splink uses the bundled model."""
-        return _StageList([ExactMatchStage, UniqueTrigramStage, SplinkStage])
+        return _StageList(
+            [ExactMatchStage, PeeledAddressStage, UniqueTrigramStage, SplinkStage]
+        )
 
     def _register_messy(
         self, relation: duckdb.DuckDBPyRelation
@@ -218,21 +227,31 @@ class RealTimeAddressMatcher(AddressMatcher):
         if addresses_to_match is not None:
             self._raw_messy = self._coerce_addresses_to_match(addresses_to_match)
         with _request_aliases(self.con):
-            return super().match()
+            if self._raw_messy.limit(101).count("*").fetchall()[0][0] <= 100:
+                return super().match()
+            return self._match_batch()
+
+    def _match_batch(self) -> MatchResult:
+        options = _read_preparation_options(_read_manifest(self._raw_canonical, self.con))
+        return AddressMatcher(
+            self._raw_canonical,
+            self._raw_messy,
+            con=self.con,
+            canonical_address_filter=self.canonical_address_filter,
+            stages=self._batch_stages,
+            debug_options=self.debug_options,
+            cleaning_num_chunks=self.cleaning_num_chunks,
+            show_progress="off",
+            run_mode="low" if options.get("preparation_mode") == "low" else "medium",
+        ).match()
 
     def _resolve_canonical_data(self, workspace: ExitStack | None = None) -> None:
         self._canonical_clean = None
 
     def _resolve_messy_data(self, *, show_progress: ShowProgress | None = None) -> None:
-        if self._raw_messy.limit(101).count("*").fetchall()[0][0] > 100:
-            raise ValueError(
-                "RealTimeAddressMatcher accepts up to 100 records per call. "
-                "Use AddressMatcher for larger batches."
-            )
         con = self.con
-        source = f"__ukam__tmp_realtime_input_{_uid()}"
-        _register_relation(con, source, self._raw_messy)
-        raw = _normalise_and_validate_address_input(con.table(source), dataset="messy")
+        source = super()._register_messy(self._raw_messy)
+        raw = _normalise_and_validate_address_input(source, dataset="messy")
         cleaned = clean_data_pre_term_frequencies(
             raw,
             con,

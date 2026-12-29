@@ -77,11 +77,13 @@ logger = logging.getLogger("uk_address_matcher")
 
 
 def _default_stages() -> list[MatchingStage]:
-    """Return the default stage sequence: exact match then Splink."""
-    from uk_address_matcher.linking_model.matching.stages import ExactMatchStage
-    from uk_address_matcher.linking_model.matching.stages.splink import SplinkStage
+    from uk_address_matcher.linking_model.matching.stages import (
+        ExactMatchStage,
+        PeeledAddressStage,
+        SplinkStage,
+    )
 
-    return [ExactMatchStage(), SplinkStage()]
+    return [ExactMatchStage(), PeeledAddressStage(), SplinkStage()]
 
 
 class AddressMatcher:
@@ -93,10 +95,8 @@ class AddressMatcher:
     Messy addresses can be a DuckDB relation or a list of
     `AddressRecord` / dicts.
 
-    Stages default to `[ExactMatchStage(), SplinkStage()]`. Pass your own
-    list to customise matching behaviour — the existing stage dataclasses
-    (`ExactMatchStage`, `UniqueTrigramStage`, `SplinkStage`) already
-    expose all the knobs you need.
+    By default, Exact and Peeled resolve unique matches before Splink scores
+    the remaining addresses. Pass `stages` to customise the sequence.
 
     Args:
         canonical_addresses: Canonical dataset to match against. Can be a
