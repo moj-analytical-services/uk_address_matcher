@@ -1767,6 +1767,8 @@ def _contextual_reranking_features(
         SELECT b.ukam_address_id_r AS input_id, b.unique_id_l AS property_id,
             b.candidate_rank AS original_rank, b.match_weight AS weight,
             b.address_concat_r AS source_text, b.clean_full_address_l AS candidate_text,
+            split_part(b.postcode_r, ' ', 1) AS district,
+            nullif(b.postcode_r, '') = nullif(b.postcode_l, '') AS postcode_match,
             p.support
         FROM ({shortlist.sql_query()}) b
         LEFT JOIN ({first_pass.sql_query()}) p
