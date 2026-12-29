@@ -151,27 +151,6 @@ def _validate_unique_messy_ids(
         raise ValueError("Messy unique_id must be unique for labelling bundle export.")
 
 
-def _validate_label_compatibility(
-    con: DuckDBPyConnection,
-    messy_relation: DuckDBPyRelation,
-    canonical_label_type: str,
-) -> None:
-    relation_sql = messy_relation.sql_query()
-    incompatible_count = con.execute(
-        f"""
-        SELECT COUNT(*)
-        FROM ({relation_sql}) AS messy
-        WHERE ukam_label IS NOT NULL
-            AND TRY_CAST(ukam_label AS {canonical_label_type}) IS NULL
-        """
-    ).fetchall()[0][0]
-    if incompatible_count:
-        raise ValueError(
-            "Existing ukam_label values cannot be represented using the canonical "
-            "unique_id type."
-        )
-
-
 def _column_type(
     con: DuckDBPyConnection,
     relation: DuckDBPyRelation,

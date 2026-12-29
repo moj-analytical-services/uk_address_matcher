@@ -1,6 +1,8 @@
 # This turns out to not be really a training script
 # since we hard code all the values!
 
+from string import ascii_uppercase
+
 import splink.comparison_level_library as cll
 from splink import SettingsCreator, block_on
 from splink.internals.misc import match_weight_to_bayes_factor
@@ -179,87 +181,23 @@ def get_flat_identity_comparison(
     AND flat_positional_r IS NOT NULL
     AND flat_positional_l != flat_positional_r"""
 
-    letter_to_number_l = """
-        CASE UPPER(flat_letter_l)
-            WHEN 'A' THEN 1
-            WHEN 'B' THEN 2
-            WHEN 'C' THEN 3
-            WHEN 'D' THEN 4
-            WHEN 'E' THEN 5
-            WHEN 'F' THEN 6
-            WHEN 'G' THEN 7
-            WHEN 'H' THEN 8
-            WHEN 'I' THEN 9
-            WHEN 'J' THEN 10
-            WHEN 'K' THEN 11
-            WHEN 'L' THEN 12
-            WHEN 'M' THEN 13
-            WHEN 'N' THEN 14
-            WHEN 'O' THEN 15
-            WHEN 'P' THEN 16
-            WHEN 'Q' THEN 17
-            WHEN 'R' THEN 18
-            WHEN 'S' THEN 19
-            WHEN 'T' THEN 20
-            WHEN 'U' THEN 21
-            WHEN 'V' THEN 22
-            WHEN 'W' THEN 23
-            WHEN 'X' THEN 24
-            WHEN 'Y' THEN 25
-            WHEN 'Z' THEN 26
+    letter_cases = "\n".join(
+        f"            WHEN '{letter}' THEN {number}"
+        for number, letter in enumerate(ascii_uppercase, start=1)
+    )
+    letter_to_number = f"""
+        CASE UPPER(flat_letter_{{side}})
+{letter_cases}
             ELSE NULL
         END
     """
-
-    letter_to_number_r = """
-        CASE UPPER(flat_letter_r)
-            WHEN 'A' THEN 1
-            WHEN 'B' THEN 2
-            WHEN 'C' THEN 3
-            WHEN 'D' THEN 4
-            WHEN 'E' THEN 5
-            WHEN 'F' THEN 6
-            WHEN 'G' THEN 7
-            WHEN 'H' THEN 8
-            WHEN 'I' THEN 9
-            WHEN 'J' THEN 10
-            WHEN 'K' THEN 11
-            WHEN 'L' THEN 12
-            WHEN 'M' THEN 13
-            WHEN 'N' THEN 14
-            WHEN 'O' THEN 15
-            WHEN 'P' THEN 16
-            WHEN 'Q' THEN 17
-            WHEN 'R' THEN 18
-            WHEN 'S' THEN 19
-            WHEN 'T' THEN 20
-            WHEN 'U' THEN 21
-            WHEN 'V' THEN 22
-            WHEN 'W' THEN 23
-            WHEN 'X' THEN 24
-            WHEN 'Y' THEN 25
-            WHEN 'Z' THEN 26
-            ELSE NULL
-        END
-    """
-
-    positional_group_l = """
+    positional_group = """
         CASE
-            WHEN flat_positional_l IN ('BASEMENT', 'LOWER GROUND', 'GROUND FLOOR')
+            WHEN flat_positional_{side} IN ('BASEMENT', 'LOWER GROUND', 'GROUND FLOOR')
                 THEN 'LOWER_GROUND_GROUP'
-            WHEN flat_positional_l IN ('TOP FLOOR', 'UPPER FLOOR')
+            WHEN flat_positional_{side} IN ('TOP FLOOR', 'UPPER FLOOR')
                 THEN 'TOP_UPPER_GROUP'
-            ELSE flat_positional_l
-        END
-    """
-
-    positional_group_r = """
-        CASE
-            WHEN flat_positional_r IN ('BASEMENT', 'LOWER GROUND', 'GROUND FLOOR')
-                THEN 'LOWER_GROUND_GROUP'
-            WHEN flat_positional_r IN ('TOP FLOOR', 'UPPER FLOOR')
-                THEN 'TOP_UPPER_GROUP'
-            ELSE flat_positional_r
+            ELSE flat_positional_{side}
         END
     """
 
@@ -267,9 +205,11 @@ def get_flat_identity_comparison(
         flat_positional_l IS NOT NULL
         AND flat_positional_r IS NOT NULL
         AND flat_positional_l != flat_positional_r
-        AND {positional_group_l} = {positional_group_r}
+        AND {positional_group.format(side="l")} = {positional_group.format(side="r")}
     """
 
+    letter_to_number_l = letter_to_number.format(side="l")
+    letter_to_number_r = letter_to_number.format(side="r")
     letter_number_equivalence_sql = f"""
         (
             {letter_to_number_l} IS NOT NULL

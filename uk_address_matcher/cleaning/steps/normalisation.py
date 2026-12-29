@@ -335,28 +335,6 @@ def _remove_duplicate_end_tokens() -> list[CTEStep]:
 
 
 @pipeline_stage(
-    name="clean_address_string_second_pass",
-    description=(
-        "Apply final cleaning operations to address without numbers: "
-        "remove extra spaces and trim"
-    ),
-    tags=["cleaning"],
-)
-def _clean_address_string_second_pass() -> str:
-    fn_call = construct_nested_call(
-        "address_without_numbers",
-        [remove_multiple_spaces, trim],
-    )
-    sql = f"""
-    SELECT
-        * EXCLUDE (address_without_numbers),
-        {fn_call} AS address_without_numbers
-    FROM {{input}}
-    """
-    return sql
-
-
-@pipeline_stage(
     name="normalise_abbreviations_and_units",
     description=(
         "Normalise address abbreviations (RD->ROAD) and "

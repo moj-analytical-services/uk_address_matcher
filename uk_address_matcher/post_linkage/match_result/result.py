@@ -349,10 +349,6 @@ class MatchResult:
 
         return _calculate_match_metrics(self._relation, order=order)
 
-    def _has_splink(self) -> bool:
-        """True when a Splink stage was configured in the pipeline."""
-        return self._splink_stage is not None
-
     def _require_splink_stage(self) -> SplinkStage:
         """Return the configured SplinkStage or raise if unavailable."""
         if self._splink_stage is None:

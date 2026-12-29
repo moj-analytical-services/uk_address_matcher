@@ -19,7 +19,7 @@ do not restate them as findings.
 set -o pipefail
 uv run --locked --group linting ruff check uk_address_matcher tests benchmarking
 uv run --locked --group linting ruff format --check uk_address_matcher tests benchmarking
-RUN_LABELLING_BROWSER_TESTS=1 uv run --locked --group model-training --group security pytest -o addopts=""
+uv run --locked --group model-training --group security pytest -o addopts="" --ignore=tests/labelling/test_browser_app.py
 git diff --check "$BASE"...HEAD
 git diff --name-only -z --diff-filter=d "$BASE"...HEAD | xargs -0 -r uv run --locked --group security python dev_scripts/check_secrets.py --
 git diff --exit-code --name-only "$BASE"...HEAD -- benchmarking/.config.json
@@ -27,8 +27,7 @@ git log --no-merges --format=%s "$BASE"..HEAD | awk 'length > 72 || !/^(feat|fix
 ```
 
 Every command must exit 0; the last two print the offending path or commit
-subjects when they fail. The full suite needs Node.js
-and Playwright Chromium; a missing prerequisite is a blocker, not a reason to skip.
+subjects when they fail. The labelling workflow runs Chromium separately.
 
 ## 2. Judgement rules
 
@@ -51,6 +50,9 @@ Only flag what a deterministic check cannot catch.
 | AIL012 | error | includes documentation the author has not requested or explicitly approved for this push |
 | AIL013 | error | introduces an opt-in switch or changes feature activation without confirming the author's intended activation |
 | AIL014 | error | adds a Splink feature without preserving compatibility with older model settings and prepared inputs, unless the author explicitly approves a break |
+| AIL015 | error | hides a failure behind a broad exception handler, an empty result or a fallback value without a defined recovery case |
+| AIL016 | error | makes a check pass by weakening assertions, skipping cases, suppressing diagnostics or special-casing fixture values without an approved change in scope |
+| AIL017 | error | masks an incorrect join or ambiguous match with `DISTINCT`, arbitrary aggregation or a row limit instead of fixing the join keys or applying the intended tie-break |
 
 For AIL014, check both directions: the new model must score older prepared
 inputs that lack the feature, and older model settings must still score current
