@@ -153,10 +153,11 @@ def _resolve_with_trigrams(
     """
 
     requested_sql = f"""
-        SELECT DISTINCT id, postcode,
-               array_to_string(input_words[i:i + {ngram_size - 1}], ' ') AS trigram_text
-        FROM {{trigram_candidates}},
-             unnest(range(1, len(input_words) - {ngram_size} + 2)) AS positions(i)
+        SELECT DISTINCT id, postcode, unnest(list_transform(
+                   range(1, len(input_words) - {ngram_size} + 2),
+                   lambda i: array_to_string(input_words[i:i + {ngram_size - 1}], ' ')
+               )) AS trigram_text
+        FROM {{trigram_candidates}}
     """
 
     # Check uniqueness before applying the number and unit filters.
