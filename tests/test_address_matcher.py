@@ -277,9 +277,9 @@ def test_chunked_splink_reuses_and_cleans_canonical_cache(
     def register_index(index):
         original_register_index(index)
         assert con.sql(
-            "SELECT count(*) FROM duckdb_tables() WHERE table_name = ?",
+            "SELECT temporary FROM duckdb_views() WHERE view_name = ?",
             params=[matcher._inverted_index_table_name],
-        ).fetchall() == [(int(matcher.matching_num_chunks == 1),)]
+        ).fetchall() == [(True,)]
 
     monkeypatch.setattr(matcher, "_register_inverted_index", register_index)
     expected = None if fail_on_second_chunk else matcher.match()
@@ -1346,6 +1346,14 @@ def test_match_result_close_is_scoped_and_idempotent(con, canonical_data, messy_
         stages=stages,
     ).match()
 
+    assert not any(
+        name.startswith(("__splink__blocked_id_pairs", "__ukam__splink__hybrid_blocked"))
+        for name in _catalogue_snapshot(con) - baseline
+    )
+    first_view = stages[0].predictions_table
+    assert con.execute(
+        "SELECT temporary FROM duckdb_views() WHERE view_name = ?", [first_view]
+    ).fetchall() == [(True,)]
     first_predictions = first_result._splink_predictions().fetchall()
     second_messy = _make_addresses(
         con,
@@ -1368,6 +1376,7 @@ def test_match_result_close_is_scoped_and_idempotent(con, canonical_data, messy_
     second_predictions = second_result._splink_predictions().fetchall()
     # Closing the earlier result must not break the later live one
     first_result.close()
+    assert first_view not in _catalogue_snapshot(con)
     assert second_result.matches().count("*").fetchall()[0][0] == 1
     assert second_result._splink_predictions().fetchall() == second_predictions
 

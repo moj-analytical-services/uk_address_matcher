@@ -168,7 +168,7 @@
           "is_null_level": true
         },
         {
-          "sql_condition": "(numeric_tokens_l IS NOT NULL AND len(numeric_tokens_l) > 0 AND numeric_tokens_r IS NOT NULL AND len(numeric_tokens_r) > 0) AND numeric_tokens_l != numeric_tokens_r AND (regexp_replace(regexp_replace(clean_full_address_l, '[0-9]+', '#', 'g'), '[^A-Z#]+', ' ', 'g') = regexp_replace(regexp_replace(clean_full_address_r, '[0-9]+', '#', 'g'), '[^A-Z#]+', ' ', 'g'))",
+          "sql_condition": "(numeric_tokens_l IS NOT NULL AND len(numeric_tokens_l) > 0 AND numeric_tokens_r IS NOT NULL AND len(numeric_tokens_r) > 0) AND numeric_tokens_l != numeric_tokens_r AND (ukam_numeric_shape_l = ukam_numeric_shape_r)",
           "label_for_charts": "Numeric conflict with strong context (-4)",
           "m_probability": 0.061697744560152167,
           "u_probability": 1.0,
@@ -176,7 +176,7 @@
           "fix_u_probability": true
         },
         {
-          "sql_condition": "numeric_tokens_l IS NOT NULL AND len(numeric_tokens_l) > 0 AND numeric_tokens_r IS NOT NULL AND len(numeric_tokens_r) > 0 AND (numeric_tokens_l = numeric_tokens_r) AND (regexp_replace(regexp_replace(clean_full_address_l, '[0-9]+', '#', 'g'), '[^A-Z#]+', ' ', 'g') = regexp_replace(regexp_replace(clean_full_address_r, '[0-9]+', '#', 'g'), '[^A-Z#]+', ' ', 'g'))",
+          "sql_condition": "numeric_tokens_l IS NOT NULL AND len(numeric_tokens_l) > 0 AND numeric_tokens_r IS NOT NULL AND len(numeric_tokens_r) > 0 AND (numeric_tokens_l = numeric_tokens_r) AND (ukam_numeric_shape_l = ukam_numeric_shape_r)",
           "label_for_charts": "Exact numeric structure with strong context (+2)",
           "m_probability": 4.015024368699866,
           "u_probability": 1.0,
@@ -198,14 +198,14 @@
       "output_column_name": "address_without_numbers",
       "comparison_levels": [
         {
-          "sql_condition": "nullif(trim(regexp_replace(regexp_replace(clean_full_address_l, '\\b(\\d{1,5}-\\d{1,5}|[A-Za-z]?\\d{1,5}[A-Za-z]?)\\b', '', 'g'), '\\s+', ' ', 'g')), '') IS NULL OR nullif(trim(regexp_replace(regexp_replace(clean_full_address_r, '\\b(\\d{1,5}-\\d{1,5}|[A-Za-z]?\\d{1,5}[A-Za-z]?)\\b', '', 'g'), '\\s+', ' ', 'g')), '') IS NULL",
+          "sql_condition": "ukam_non_numeric_text_l IS NULL OR ukam_non_numeric_text_r IS NULL",
           "label_for_charts": "address_without_numbers is NULL",
           "fix_m_probability": false,
           "fix_u_probability": false,
           "is_null_level": true
         },
         {
-          "sql_condition": "nullif(trim(regexp_replace(regexp_replace(clean_full_address_l, '\\b(\\d{1,5}-\\d{1,5}|[A-Za-z]?\\d{1,5}[A-Za-z]?)\\b', '', 'g'), '\\s+', ' ', 'g')), '') = nullif(trim(regexp_replace(regexp_replace(clean_full_address_r, '\\b(\\d{1,5}-\\d{1,5}|[A-Za-z]?\\d{1,5}[A-Za-z]?)\\b', '', 'g'), '\\s+', ' ', 'g')), '')",
+          "sql_condition": "ukam_non_numeric_text_l = ukam_non_numeric_text_r",
           "label_for_charts": "Exact match on address_without_numbers",
           "m_probability": 15.023115617148585,
           "u_probability": 1,
@@ -213,7 +213,7 @@
           "fix_u_probability": false
         },
         {
-          "sql_condition": "jaccard(nullif(trim(regexp_replace(regexp_replace(clean_full_address_l, '\\b(\\d{1,5}-\\d{1,5}|[A-Za-z]?\\d{1,5}[A-Za-z]?)\\b', '', 'g'), '\\s+', ' ', 'g')), ''), nullif(trim(regexp_replace(regexp_replace(clean_full_address_r, '\\b(\\d{1,5}-\\d{1,5}|[A-Za-z]?\\d{1,5}[A-Za-z]?)\\b', '', 'g'), '\\s+', ' ', 'g')), '')) >= 0.95",
+          "sql_condition": "jaccard(ukam_non_numeric_text_l, ukam_non_numeric_text_r) >= 0.95",
           "label_for_charts": "Jaccard >= 0.95 on address_without_numbers",
           "m_probability": 10.824133730988509,
           "u_probability": 1,
@@ -221,7 +221,7 @@
           "fix_u_probability": false
         },
         {
-          "sql_condition": "jaccard(nullif(trim(regexp_replace(regexp_replace(clean_full_address_l, '\\b(\\d{1,5}-\\d{1,5}|[A-Za-z]?\\d{1,5}[A-Za-z]?)\\b', '', 'g'), '\\s+', ' ', 'g')), ''), nullif(trim(regexp_replace(regexp_replace(clean_full_address_r, '\\b(\\d{1,5}-\\d{1,5}|[A-Za-z]?\\d{1,5}[A-Za-z]?)\\b', '', 'g'), '\\s+', ' ', 'g')), '')) >= 0.88",
+          "sql_condition": "jaccard(ukam_non_numeric_text_l, ukam_non_numeric_text_r) >= 0.88",
           "label_for_charts": "Jaccard >= 0.88 on address_without_numbers",
           "m_probability": 5.527417820573692,
           "u_probability": 1,
@@ -229,7 +229,7 @@
           "fix_u_probability": false
         },
         {
-          "sql_condition": "jaccard(nullif(trim(regexp_replace(regexp_replace(clean_full_address_l, '\\b(\\d{1,5}-\\d{1,5}|[A-Za-z]?\\d{1,5}[A-Za-z]?)\\b', '', 'g'), '\\s+', ' ', 'g')), ''), nullif(trim(regexp_replace(regexp_replace(clean_full_address_r, '\\b(\\d{1,5}-\\d{1,5}|[A-Za-z]?\\d{1,5}[A-Za-z]?)\\b', '', 'g'), '\\s+', ' ', 'g')), '')) >= 0.80",
+          "sql_condition": "jaccard(ukam_non_numeric_text_l, ukam_non_numeric_text_r) >= 0.80",
           "label_for_charts": "Jaccard >= 0.80 on address_without_numbers",
           "m_probability": 2.0710029252853754,
           "u_probability": 1,
@@ -791,7 +791,7 @@
       "output_column_name": "token_rel_freq_arr_hist",
       "comparison_levels": [
         {
-          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_PREPEND(1.0, LIST_FILTER(LIST_TRANSFORM(FLATTEN(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: CASE WHEN COALESCE(token_rel_freq_arr_hist_r[entry.key], 0) > 0 THEN [POWER(entry.key.rel_freq, LEAST(entry.value, token_rel_freq_arr_hist_r[entry.key]))] ELSE [] END)), lambda x: x), lambda x: NOT x IS NULL)), lambda p, q: p * q), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).local_evidence",
+          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: COALESCE(POWER(entry.key.rel_freq, LEAST(entry.value, COALESCE(token_rel_freq_arr_hist_r[entry.key], 0))), 1.0)), lambda p, q: p * q, CAST(1 AS DOUBLE)), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).local_evidence",
           "label_for_charts": "Postcode-local anchor lane: TF contribution replaced by joint local levels",
           "m_probability": 1.3358412209175723,
           "u_probability": 1.0,
@@ -799,12 +799,12 @@
           "fix_u_probability": true
         },
         {
-          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_PREPEND(1.0, LIST_FILTER(LIST_TRANSFORM(FLATTEN(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: CASE WHEN COALESCE(token_rel_freq_arr_hist_r[entry.key], 0) > 0 THEN [POWER(entry.key.rel_freq, LEAST(entry.value, token_rel_freq_arr_hist_r[entry.key]))] ELSE [] END)), lambda x: x), lambda x: NOT x IS NULL)), lambda p, q: p * q), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).missing_histogram",
+          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: COALESCE(POWER(entry.key.rel_freq, LEAST(entry.value, COALESCE(token_rel_freq_arr_hist_r[entry.key], 0))), 1.0)), lambda p, q: p * q, CAST(1 AS DOUBLE)), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).missing_histogram",
           "label_for_charts": "Term-frequency history unavailable",
           "is_null_level": true
         },
         {
-          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_PREPEND(1.0, LIST_FILTER(LIST_TRANSFORM(FLATTEN(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: CASE WHEN COALESCE(token_rel_freq_arr_hist_r[entry.key], 0) > 0 THEN [POWER(entry.key.rel_freq, LEAST(entry.value, token_rel_freq_arr_hist_r[entry.key]))] ELSE [] END)), lambda x: x), lambda x: NOT x IS NULL)), lambda p, q: p * q), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-29",
+          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: COALESCE(POWER(entry.key.rel_freq, LEAST(entry.value, COALESCE(token_rel_freq_arr_hist_r[entry.key], 0))), 1.0)), lambda p, q: p * q, CAST(1 AS DOUBLE)), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-29",
           "label_for_charts": " < 1e-29",
           "m_probability": 77935.88669063042,
           "u_probability": 1,
@@ -812,7 +812,7 @@
           "fix_u_probability": true
         },
         {
-          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_PREPEND(1.0, LIST_FILTER(LIST_TRANSFORM(FLATTEN(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: CASE WHEN COALESCE(token_rel_freq_arr_hist_r[entry.key], 0) > 0 THEN [POWER(entry.key.rel_freq, LEAST(entry.value, token_rel_freq_arr_hist_r[entry.key]))] ELSE [] END)), lambda x: x), lambda x: NOT x IS NULL)), lambda p, q: p * q), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-28",
+          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: COALESCE(POWER(entry.key.rel_freq, LEAST(entry.value, COALESCE(token_rel_freq_arr_hist_r[entry.key], 0))), 1.0)), lambda p, q: p * q, CAST(1 AS DOUBLE)), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-28",
           "label_for_charts": " < 1e-28",
           "m_probability": 65535.999998055275,
           "u_probability": 1,
@@ -820,7 +820,7 @@
           "fix_u_probability": true
         },
         {
-          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_PREPEND(1.0, LIST_FILTER(LIST_TRANSFORM(FLATTEN(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: CASE WHEN COALESCE(token_rel_freq_arr_hist_r[entry.key], 0) > 0 THEN [POWER(entry.key.rel_freq, LEAST(entry.value, token_rel_freq_arr_hist_r[entry.key]))] ELSE [] END)), lambda x: x), lambda x: NOT x IS NULL)), lambda p, q: p * q), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-27",
+          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: COALESCE(POWER(entry.key.rel_freq, LEAST(entry.value, COALESCE(token_rel_freq_arr_hist_r[entry.key], 0))), 1.0)), lambda p, q: p * q, CAST(1 AS DOUBLE)), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-27",
           "label_for_charts": " < 1e-27",
           "m_probability": 55108.98050625792,
           "u_probability": 1,
@@ -828,7 +828,7 @@
           "fix_u_probability": true
         },
         {
-          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_PREPEND(1.0, LIST_FILTER(LIST_TRANSFORM(FLATTEN(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: CASE WHEN COALESCE(token_rel_freq_arr_hist_r[entry.key], 0) > 0 THEN [POWER(entry.key.rel_freq, LEAST(entry.value, token_rel_freq_arr_hist_r[entry.key]))] ELSE [] END)), lambda x: x), lambda x: NOT x IS NULL)), lambda p, q: p * q), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-26",
+          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: COALESCE(POWER(entry.key.rel_freq, LEAST(entry.value, COALESCE(token_rel_freq_arr_hist_r[entry.key], 0))), 1.0)), lambda p, q: p * q, CAST(1 AS DOUBLE)), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-26",
           "label_for_charts": " < 1e-26",
           "m_probability": 46352.372751517956,
           "u_probability": 1,
@@ -836,7 +836,7 @@
           "fix_u_probability": true
         },
         {
-          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_PREPEND(1.0, LIST_FILTER(LIST_TRANSFORM(FLATTEN(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: CASE WHEN COALESCE(token_rel_freq_arr_hist_r[entry.key], 0) > 0 THEN [POWER(entry.key.rel_freq, LEAST(entry.value, token_rel_freq_arr_hist_r[entry.key]))] ELSE [] END)), lambda x: x), lambda x: NOT x IS NULL)), lambda p, q: p * q), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-25",
+          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: COALESCE(POWER(entry.key.rel_freq, LEAST(entry.value, COALESCE(token_rel_freq_arr_hist_r[entry.key], 0))), 1.0)), lambda p, q: p * q, CAST(1 AS DOUBLE)), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-25",
           "label_for_charts": " < 1e-25",
           "m_probability": 38951.920858762176,
           "u_probability": 1,
@@ -844,7 +844,7 @@
           "fix_u_probability": true
         },
         {
-          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_PREPEND(1.0, LIST_FILTER(LIST_TRANSFORM(FLATTEN(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: CASE WHEN COALESCE(token_rel_freq_arr_hist_r[entry.key], 0) > 0 THEN [POWER(entry.key.rel_freq, LEAST(entry.value, token_rel_freq_arr_hist_r[entry.key]))] ELSE [] END)), lambda x: x), lambda x: NOT x IS NULL)), lambda p, q: p * q), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-24",
+          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: COALESCE(POWER(entry.key.rel_freq, LEAST(entry.value, COALESCE(token_rel_freq_arr_hist_r[entry.key], 0))), 1.0)), lambda p, q: p * q, CAST(1 AS DOUBLE)), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-24",
           "label_for_charts": " < 1e-24",
           "m_probability": 33451.166851625305,
           "u_probability": 1,
@@ -852,7 +852,7 @@
           "fix_u_probability": true
         },
         {
-          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_PREPEND(1.0, LIST_FILTER(LIST_TRANSFORM(FLATTEN(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: CASE WHEN COALESCE(token_rel_freq_arr_hist_r[entry.key], 0) > 0 THEN [POWER(entry.key.rel_freq, LEAST(entry.value, token_rel_freq_arr_hist_r[entry.key]))] ELSE [] END)), lambda x: x), lambda x: NOT x IS NULL)), lambda p, q: p * q), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-23",
+          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: COALESCE(POWER(entry.key.rel_freq, LEAST(entry.value, COALESCE(token_rel_freq_arr_hist_r[entry.key], 0))), 1.0)), lambda p, q: p * q, CAST(1 AS DOUBLE)), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-23",
           "label_for_charts": " < 1e-23",
           "m_probability": 6896.888742849471,
           "u_probability": 1,
@@ -860,7 +860,7 @@
           "fix_u_probability": true
         },
         {
-          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_PREPEND(1.0, LIST_FILTER(LIST_TRANSFORM(FLATTEN(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: CASE WHEN COALESCE(token_rel_freq_arr_hist_r[entry.key], 0) > 0 THEN [POWER(entry.key.rel_freq, LEAST(entry.value, token_rel_freq_arr_hist_r[entry.key]))] ELSE [] END)), lambda x: x), lambda x: NOT x IS NULL)), lambda p, q: p * q), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-22",
+          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: COALESCE(POWER(entry.key.rel_freq, LEAST(entry.value, COALESCE(token_rel_freq_arr_hist_r[entry.key], 0))), 1.0)), lambda p, q: p * q, CAST(1 AS DOUBLE)), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-22",
           "label_for_charts": " < 1e-22",
           "m_probability": 23710.05629904166,
           "u_probability": 1,
@@ -868,7 +868,7 @@
           "fix_u_probability": true
         },
         {
-          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_PREPEND(1.0, LIST_FILTER(LIST_TRANSFORM(FLATTEN(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: CASE WHEN COALESCE(token_rel_freq_arr_hist_r[entry.key], 0) > 0 THEN [POWER(entry.key.rel_freq, LEAST(entry.value, token_rel_freq_arr_hist_r[entry.key]))] ELSE [] END)), lambda x: x), lambda x: NOT x IS NULL)), lambda p, q: p * q), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-21",
+          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: COALESCE(POWER(entry.key.rel_freq, LEAST(entry.value, COALESCE(token_rel_freq_arr_hist_r[entry.key], 0))), 1.0)), lambda p, q: p * q, CAST(1 AS DOUBLE)), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-21",
           "label_for_charts": " < 1e-21",
           "m_probability": 20007.5022139067,
           "u_probability": 1,
@@ -876,7 +876,7 @@
           "fix_u_probability": true
         },
         {
-          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_PREPEND(1.0, LIST_FILTER(LIST_TRANSFORM(FLATTEN(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: CASE WHEN COALESCE(token_rel_freq_arr_hist_r[entry.key], 0) > 0 THEN [POWER(entry.key.rel_freq, LEAST(entry.value, token_rel_freq_arr_hist_r[entry.key]))] ELSE [] END)), lambda x: x), lambda x: NOT x IS NULL)), lambda p, q: p * q), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-20",
+          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: COALESCE(POWER(entry.key.rel_freq, LEAST(entry.value, COALESCE(token_rel_freq_arr_hist_r[entry.key], 0))), 1.0)), lambda p, q: p * q, CAST(1 AS DOUBLE)), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-20",
           "label_for_charts": " < 1e-20",
           "m_probability": 16336.216976556138,
           "u_probability": 1,
@@ -884,7 +884,7 @@
           "fix_u_probability": true
         },
         {
-          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_PREPEND(1.0, LIST_FILTER(LIST_TRANSFORM(FLATTEN(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: CASE WHEN COALESCE(token_rel_freq_arr_hist_r[entry.key], 0) > 0 THEN [POWER(entry.key.rel_freq, LEAST(entry.value, token_rel_freq_arr_hist_r[entry.key]))] ELSE [] END)), lambda x: x), lambda x: NOT x IS NULL)), lambda p, q: p * q), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-19",
+          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: COALESCE(POWER(entry.key.rel_freq, LEAST(entry.value, COALESCE(token_rel_freq_arr_hist_r[entry.key], 0))), 1.0)), lambda p, q: p * q, CAST(1 AS DOUBLE)), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-19",
           "label_for_charts": " < 1e-19",
           "m_probability": 12547.584605962593,
           "u_probability": 1,
@@ -892,7 +892,7 @@
           "fix_u_probability": true
         },
         {
-          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_PREPEND(1.0, LIST_FILTER(LIST_TRANSFORM(FLATTEN(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: CASE WHEN COALESCE(token_rel_freq_arr_hist_r[entry.key], 0) > 0 THEN [POWER(entry.key.rel_freq, LEAST(entry.value, token_rel_freq_arr_hist_r[entry.key]))] ELSE [] END)), lambda x: x), lambda x: NOT x IS NULL)), lambda p, q: p * q), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-18",
+          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: COALESCE(POWER(entry.key.rel_freq, LEAST(entry.value, COALESCE(token_rel_freq_arr_hist_r[entry.key], 0))), 1.0)), lambda p, q: p * q, CAST(1 AS DOUBLE)), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-18",
           "label_for_charts": " < 1e-18",
           "m_probability": 12907.47579707923,
           "u_probability": 1,
@@ -900,7 +900,7 @@
           "fix_u_probability": true
         },
         {
-          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_PREPEND(1.0, LIST_FILTER(LIST_TRANSFORM(FLATTEN(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: CASE WHEN COALESCE(token_rel_freq_arr_hist_r[entry.key], 0) > 0 THEN [POWER(entry.key.rel_freq, LEAST(entry.value, token_rel_freq_arr_hist_r[entry.key]))] ELSE [] END)), lambda x: x), lambda x: NOT x IS NULL)), lambda p, q: p * q), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-17",
+          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: COALESCE(POWER(entry.key.rel_freq, LEAST(entry.value, COALESCE(token_rel_freq_arr_hist_r[entry.key], 0))), 1.0)), lambda p, q: p * q, CAST(1 AS DOUBLE)), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-17",
           "label_for_charts": " < 1e-17",
           "m_probability": 10128.871144278379,
           "u_probability": 1,
@@ -908,7 +908,7 @@
           "fix_u_probability": true
         },
         {
-          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_PREPEND(1.0, LIST_FILTER(LIST_TRANSFORM(FLATTEN(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: CASE WHEN COALESCE(token_rel_freq_arr_hist_r[entry.key], 0) > 0 THEN [POWER(entry.key.rel_freq, LEAST(entry.value, token_rel_freq_arr_hist_r[entry.key]))] ELSE [] END)), lambda x: x), lambda x: NOT x IS NULL)), lambda p, q: p * q), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-16",
+          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: COALESCE(POWER(entry.key.rel_freq, LEAST(entry.value, COALESCE(token_rel_freq_arr_hist_r[entry.key], 0))), 1.0)), lambda p, q: p * q, CAST(1 AS DOUBLE)), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-16",
           "label_for_charts": " < 1e-16",
           "m_probability": 8566.31299078255,
           "u_probability": 1,
@@ -916,7 +916,7 @@
           "fix_u_probability": true
         },
         {
-          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_PREPEND(1.0, LIST_FILTER(LIST_TRANSFORM(FLATTEN(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: CASE WHEN COALESCE(token_rel_freq_arr_hist_r[entry.key], 0) > 0 THEN [POWER(entry.key.rel_freq, LEAST(entry.value, token_rel_freq_arr_hist_r[entry.key]))] ELSE [] END)), lambda x: x), lambda x: NOT x IS NULL)), lambda p, q: p * q), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-15",
+          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: COALESCE(POWER(entry.key.rel_freq, LEAST(entry.value, COALESCE(token_rel_freq_arr_hist_r[entry.key], 0))), 1.0)), lambda p, q: p * q, CAST(1 AS DOUBLE)), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-15",
           "label_for_charts": " < 1e-15",
           "m_probability": 7986.1574805555365,
           "u_probability": 1,
@@ -924,7 +924,7 @@
           "fix_u_probability": true
         },
         {
-          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_PREPEND(1.0, LIST_FILTER(LIST_TRANSFORM(FLATTEN(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: CASE WHEN COALESCE(token_rel_freq_arr_hist_r[entry.key], 0) > 0 THEN [POWER(entry.key.rel_freq, LEAST(entry.value, token_rel_freq_arr_hist_r[entry.key]))] ELSE [] END)), lambda x: x), lambda x: NOT x IS NULL)), lambda p, q: p * q), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-14",
+          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: COALESCE(POWER(entry.key.rel_freq, LEAST(entry.value, COALESCE(token_rel_freq_arr_hist_r[entry.key], 0))), 1.0)), lambda p, q: p * q, CAST(1 AS DOUBLE)), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-14",
           "label_for_charts": " < 1e-14",
           "m_probability": 6612.215525402354,
           "u_probability": 1,
@@ -932,7 +932,7 @@
           "fix_u_probability": true
         },
         {
-          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_PREPEND(1.0, LIST_FILTER(LIST_TRANSFORM(FLATTEN(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: CASE WHEN COALESCE(token_rel_freq_arr_hist_r[entry.key], 0) > 0 THEN [POWER(entry.key.rel_freq, LEAST(entry.value, token_rel_freq_arr_hist_r[entry.key]))] ELSE [] END)), lambda x: x), lambda x: NOT x IS NULL)), lambda p, q: p * q), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-13",
+          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: COALESCE(POWER(entry.key.rel_freq, LEAST(entry.value, COALESCE(token_rel_freq_arr_hist_r[entry.key], 0))), 1.0)), lambda p, q: p * q, CAST(1 AS DOUBLE)), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-13",
           "label_for_charts": " < 1e-13",
           "m_probability": 4813.10541948705,
           "u_probability": 1,
@@ -940,7 +940,7 @@
           "fix_u_probability": true
         },
         {
-          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_PREPEND(1.0, LIST_FILTER(LIST_TRANSFORM(FLATTEN(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: CASE WHEN COALESCE(token_rel_freq_arr_hist_r[entry.key], 0) > 0 THEN [POWER(entry.key.rel_freq, LEAST(entry.value, token_rel_freq_arr_hist_r[entry.key]))] ELSE [] END)), lambda x: x), lambda x: NOT x IS NULL)), lambda p, q: p * q), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-12",
+          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: COALESCE(POWER(entry.key.rel_freq, LEAST(entry.value, COALESCE(token_rel_freq_arr_hist_r[entry.key], 0))), 1.0)), lambda p, q: p * q, CAST(1 AS DOUBLE)), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-12",
           "label_for_charts": " < 1e-12",
           "m_probability": 4185.3472608797465,
           "u_probability": 1,
@@ -948,7 +948,7 @@
           "fix_u_probability": true
         },
         {
-          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_PREPEND(1.0, LIST_FILTER(LIST_TRANSFORM(FLATTEN(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: CASE WHEN COALESCE(token_rel_freq_arr_hist_r[entry.key], 0) > 0 THEN [POWER(entry.key.rel_freq, LEAST(entry.value, token_rel_freq_arr_hist_r[entry.key]))] ELSE [] END)), lambda x: x), lambda x: NOT x IS NULL)), lambda p, q: p * q), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-11",
+          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: COALESCE(POWER(entry.key.rel_freq, LEAST(entry.value, COALESCE(token_rel_freq_arr_hist_r[entry.key], 0))), 1.0)), lambda p, q: p * q, CAST(1 AS DOUBLE)), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-11",
           "label_for_charts": " < 1e-11",
           "m_probability": 2165.890157995089,
           "u_probability": 1,
@@ -956,7 +956,7 @@
           "fix_u_probability": true
         },
         {
-          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_PREPEND(1.0, LIST_FILTER(LIST_TRANSFORM(FLATTEN(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: CASE WHEN COALESCE(token_rel_freq_arr_hist_r[entry.key], 0) > 0 THEN [POWER(entry.key.rel_freq, LEAST(entry.value, token_rel_freq_arr_hist_r[entry.key]))] ELSE [] END)), lambda x: x), lambda x: NOT x IS NULL)), lambda p, q: p * q), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-10",
+          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: COALESCE(POWER(entry.key.rel_freq, LEAST(entry.value, COALESCE(token_rel_freq_arr_hist_r[entry.key], 0))), 1.0)), lambda p, q: p * q, CAST(1 AS DOUBLE)), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-10",
           "label_for_charts": " < 1e-10",
           "m_probability": 950.5951440131463,
           "u_probability": 1,
@@ -964,7 +964,7 @@
           "fix_u_probability": true
         },
         {
-          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_PREPEND(1.0, LIST_FILTER(LIST_TRANSFORM(FLATTEN(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: CASE WHEN COALESCE(token_rel_freq_arr_hist_r[entry.key], 0) > 0 THEN [POWER(entry.key.rel_freq, LEAST(entry.value, token_rel_freq_arr_hist_r[entry.key]))] ELSE [] END)), lambda x: x), lambda x: NOT x IS NULL)), lambda p, q: p * q), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-9",
+          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: COALESCE(POWER(entry.key.rel_freq, LEAST(entry.value, COALESCE(token_rel_freq_arr_hist_r[entry.key], 0))), 1.0)), lambda p, q: p * q, CAST(1 AS DOUBLE)), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-9",
           "label_for_charts": " < 1e-9",
           "m_probability": 564.6179839843753,
           "u_probability": 1,
@@ -972,7 +972,7 @@
           "fix_u_probability": true
         },
         {
-          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_PREPEND(1.0, LIST_FILTER(LIST_TRANSFORM(FLATTEN(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: CASE WHEN COALESCE(token_rel_freq_arr_hist_r[entry.key], 0) > 0 THEN [POWER(entry.key.rel_freq, LEAST(entry.value, token_rel_freq_arr_hist_r[entry.key]))] ELSE [] END)), lambda x: x), lambda x: NOT x IS NULL)), lambda p, q: p * q), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-8",
+          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: COALESCE(POWER(entry.key.rel_freq, LEAST(entry.value, COALESCE(token_rel_freq_arr_hist_r[entry.key], 0))), 1.0)), lambda p, q: p * q, CAST(1 AS DOUBLE)), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-8",
           "label_for_charts": " < 1e-8",
           "m_probability": 303.21946763799497,
           "u_probability": 1,
@@ -980,7 +980,7 @@
           "fix_u_probability": true
         },
         {
-          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_PREPEND(1.0, LIST_FILTER(LIST_TRANSFORM(FLATTEN(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: CASE WHEN COALESCE(token_rel_freq_arr_hist_r[entry.key], 0) > 0 THEN [POWER(entry.key.rel_freq, LEAST(entry.value, token_rel_freq_arr_hist_r[entry.key]))] ELSE [] END)), lambda x: x), lambda x: NOT x IS NULL)), lambda p, q: p * q), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-7",
+          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: COALESCE(POWER(entry.key.rel_freq, LEAST(entry.value, COALESCE(token_rel_freq_arr_hist_r[entry.key], 0))), 1.0)), lambda p, q: p * q, CAST(1 AS DOUBLE)), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-7",
           "label_for_charts": " < 1e-7",
           "m_probability": 165.6788187541882,
           "u_probability": 1,
@@ -988,7 +988,7 @@
           "fix_u_probability": true
         },
         {
-          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_PREPEND(1.0, LIST_FILTER(LIST_TRANSFORM(FLATTEN(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: CASE WHEN COALESCE(token_rel_freq_arr_hist_r[entry.key], 0) > 0 THEN [POWER(entry.key.rel_freq, LEAST(entry.value, token_rel_freq_arr_hist_r[entry.key]))] ELSE [] END)), lambda x: x), lambda x: NOT x IS NULL)), lambda p, q: p * q), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-6",
+          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: COALESCE(POWER(entry.key.rel_freq, LEAST(entry.value, COALESCE(token_rel_freq_arr_hist_r[entry.key], 0))), 1.0)), lambda p, q: p * q, CAST(1 AS DOUBLE)), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-6",
           "label_for_charts": " < 1e-6",
           "m_probability": 59.76915182024506,
           "u_probability": 1,
@@ -996,7 +996,7 @@
           "fix_u_probability": true
         },
         {
-          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_PREPEND(1.0, LIST_FILTER(LIST_TRANSFORM(FLATTEN(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: CASE WHEN COALESCE(token_rel_freq_arr_hist_r[entry.key], 0) > 0 THEN [POWER(entry.key.rel_freq, LEAST(entry.value, token_rel_freq_arr_hist_r[entry.key]))] ELSE [] END)), lambda x: x), lambda x: NOT x IS NULL)), lambda p, q: p * q), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-5",
+          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: COALESCE(POWER(entry.key.rel_freq, LEAST(entry.value, COALESCE(token_rel_freq_arr_hist_r[entry.key], 0))), 1.0)), lambda p, q: p * q, CAST(1 AS DOUBLE)), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-5",
           "label_for_charts": " < 1e-5",
           "m_probability": 29.838110150596126,
           "u_probability": 1,
@@ -1004,7 +1004,7 @@
           "fix_u_probability": true
         },
         {
-          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_PREPEND(1.0, LIST_FILTER(LIST_TRANSFORM(FLATTEN(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: CASE WHEN COALESCE(token_rel_freq_arr_hist_r[entry.key], 0) > 0 THEN [POWER(entry.key.rel_freq, LEAST(entry.value, token_rel_freq_arr_hist_r[entry.key]))] ELSE [] END)), lambda x: x), lambda x: NOT x IS NULL)), lambda p, q: p * q), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-4",
+          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: COALESCE(POWER(entry.key.rel_freq, LEAST(entry.value, COALESCE(token_rel_freq_arr_hist_r[entry.key], 0))), 1.0)), lambda p, q: p * q, CAST(1 AS DOUBLE)), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-4",
           "label_for_charts": " < 1e-4",
           "m_probability": 13.432862816814971,
           "u_probability": 1,
@@ -1012,7 +1012,7 @@
           "fix_u_probability": true
         },
         {
-          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_PREPEND(1.0, LIST_FILTER(LIST_TRANSFORM(FLATTEN(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: CASE WHEN COALESCE(token_rel_freq_arr_hist_r[entry.key], 0) > 0 THEN [POWER(entry.key.rel_freq, LEAST(entry.value, token_rel_freq_arr_hist_r[entry.key]))] ELSE [] END)), lambda x: x), lambda x: NOT x IS NULL)), lambda p, q: p * q), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-3",
+          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: COALESCE(POWER(entry.key.rel_freq, LEAST(entry.value, COALESCE(token_rel_freq_arr_hist_r[entry.key], 0))), 1.0)), lambda p, q: p * q, CAST(1 AS DOUBLE)), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-3",
           "label_for_charts": " < 1e-3",
           "m_probability": 8.295322039068893,
           "u_probability": 1,
@@ -1020,7 +1020,7 @@
           "fix_u_probability": true
         },
         {
-          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_PREPEND(1.0, LIST_FILTER(LIST_TRANSFORM(FLATTEN(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: CASE WHEN COALESCE(token_rel_freq_arr_hist_r[entry.key], 0) > 0 THEN [POWER(entry.key.rel_freq, LEAST(entry.value, token_rel_freq_arr_hist_r[entry.key]))] ELSE [] END)), lambda x: x), lambda x: NOT x IS NULL)), lambda p, q: p * q), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-2",
+          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: COALESCE(POWER(entry.key.rel_freq, LEAST(entry.value, COALESCE(token_rel_freq_arr_hist_r[entry.key], 0))), 1.0)), lambda p, q: p * q, CAST(1 AS DOUBLE)), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-2",
           "label_for_charts": " < 1e-2",
           "m_probability": 3.6862103788183553,
           "u_probability": 1,
@@ -1028,7 +1028,7 @@
           "fix_u_probability": true
         },
         {
-          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_PREPEND(1.0, LIST_FILTER(LIST_TRANSFORM(FLATTEN(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: CASE WHEN COALESCE(token_rel_freq_arr_hist_r[entry.key], 0) > 0 THEN [POWER(entry.key.rel_freq, LEAST(entry.value, token_rel_freq_arr_hist_r[entry.key]))] ELSE [] END)), lambda x: x), lambda x: NOT x IS NULL)), lambda p, q: p * q), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-1",
+          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: COALESCE(POWER(entry.key.rel_freq, LEAST(entry.value, COALESCE(token_rel_freq_arr_hist_r[entry.key], 0))), 1.0)), lambda p, q: p * q, CAST(1 AS DOUBLE)), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e-1",
           "label_for_charts": " < 1e-1",
           "m_probability": 1.9819889199395344,
           "u_probability": 1,
@@ -1036,7 +1036,7 @@
           "fix_u_probability": true
         },
         {
-          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_PREPEND(1.0, LIST_FILTER(LIST_TRANSFORM(FLATTEN(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: CASE WHEN COALESCE(token_rel_freq_arr_hist_r[entry.key], 0) > 0 THEN [POWER(entry.key.rel_freq, LEAST(entry.value, token_rel_freq_arr_hist_r[entry.key]))] ELSE [] END)), lambda x: x), lambda x: NOT x IS NULL)), lambda p, q: p * q), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e0",
+          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: COALESCE(POWER(entry.key.rel_freq, LEAST(entry.value, COALESCE(token_rel_freq_arr_hist_r[entry.key], 0))), 1.0)), lambda p, q: p * q, CAST(1 AS DOUBLE)), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e0",
           "label_for_charts": " < 1e0",
           "m_probability": 1,
           "u_probability": 1,
@@ -1044,7 +1044,7 @@
           "fix_u_probability": true
         },
         {
-          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_PREPEND(1.0, LIST_FILTER(LIST_TRANSFORM(FLATTEN(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: CASE WHEN COALESCE(token_rel_freq_arr_hist_r[entry.key], 0) > 0 THEN [POWER(entry.key.rel_freq, LEAST(entry.value, token_rel_freq_arr_hist_r[entry.key]))] ELSE [] END)), lambda x: x), lambda x: NOT x IS NULL)), lambda p, q: p * q), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e1",
+          "sql_condition": "(list_extract(list_value(struct_pack(product := LIST_REDUCE(LIST_TRANSFORM(MAP_ENTRIES(token_rel_freq_arr_hist_l), lambda entry: COALESCE(POWER(entry.key.rel_freq, LEAST(entry.value, COALESCE(token_rel_freq_arr_hist_r[entry.key], 0))), 1.0)), lambda p, q: p * q, CAST(1 AS DOUBLE)), local_evidence := (lk_eligible_r AND postcode_l = postcode_r), missing_histogram := (token_rel_freq_arr_hist_l IS NULL OR token_rel_freq_arr_hist_r IS NULL))), 1)).product < 1e1",
           "label_for_charts": " < 1e1",
           "m_probability": 0.4750204851273269,
           "u_probability": 1,

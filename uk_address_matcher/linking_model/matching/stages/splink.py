@@ -42,6 +42,7 @@ from uk_address_matcher.post_linkage.identify_distinguishing_tokens import (
 )
 from uk_address_matcher.sql_pipeline.helpers import (
     _drop_table_and_registered_aliases,
+    _quote_identifier,
     _uid,
 )
 from uk_address_matcher.sql_pipeline.match_reasons import MatchReason
@@ -58,10 +59,45 @@ def _materialise_splink_table(
     con: duckdb.DuckDBPyConnection,
     relation: duckdb.DuckDBPyRelation,
     purpose: str,
+    *,
+    storage: Literal["TABLE", "VIEW"] = "TABLE",
 ) -> str:
     name = f"__ukam__splink__{purpose}__{_uid()}"
-    con.execute(f'CREATE TEMP TABLE "{name}" AS {relation.sql_query()}').fetchall()
+    con.execute(f'CREATE TEMP {storage} "{name}" AS {relation.sql_query()}').fetchall()
     return name
+
+
+def _with_prediction_addresses(
+    con: duckdb.DuckDBPyConnection,
+    predictions: duckdb.DuckDBPyRelation,
+    canonical: duckdb.DuckDBPyRelation,
+    messy: duckdb.DuckDBPyRelation,
+    columns: list[str],
+) -> duckdb.DuckDBPyRelation:
+    """Store address evidence once per scored row, preserving Splink's column order."""
+    joins = []
+    for side, addresses in (("l", canonical), ("r", messy)):
+        rows = con.sql(f"""
+            SELECT ukam_address_id, {", ".join(columns)}
+            FROM ({addresses.sql_query()}) AS addresses
+            SEMI JOIN ({predictions.sql_query()}) AS p
+              ON addresses.ukam_address_id = p.ukam_address_id_{side}
+        """)
+        table = _materialise_splink_table(con, rows, f"addresses_{side}")
+        joins.append(
+            f"JOIN {table} {side} ON p.ukam_address_id_{side} = {side}.ukam_address_id"
+        )
+
+    fields = [f"p.{_quote_identifier(column)}" for column in predictions.columns]
+    position = predictions.columns.index("unique_id_l")
+    fields[position:position] = [
+        f"{side}.{column} AS {column}_{side}" for column in columns for side in ("l", "r")
+    ]
+    return con.sql(f"""
+        SELECT {", ".join(fields)}
+        FROM ({predictions.sql_query()}) AS p
+        {" ".join(joins)}
+    """)
 
 
 @dataclass(repr=False, kw_only=True)
@@ -208,13 +244,19 @@ class SplinkStage(MatchingStage):
                 df_unmatched = splink_model._ensure_unseen_evidence(df_unmatched)
                 df_canonical = splink_model._ensure_unseen_evidence(df_canonical)
 
+            defer_addresses = (
+                self._uses_confidence
+                and not self.retain_intermediate_calculation_columns
+                and set(linker_columns).issubset(df_unmatched.columns)
+                and set(linker_columns).issubset(df_canonical.columns)
+            )
             linker = splink_model._get_linker(
                 df_addresses_to_match=df_unmatched,
                 df_addresses_to_search_within=df_canonical,
                 con=con,
                 include_full_postcode_block=self._include_full_postcode_block,
                 include_outside_postcode_block=self._include_outside_postcode_block,
-                additional_columns_to_retain=linker_columns,
+                additional_columns_to_retain=[] if defer_addresses else linker_columns,
                 retain_intermediate_calculation_columns=True,
                 retain_signature_map_columns=(
                     self.retain_intermediate_calculation_columns
@@ -229,7 +271,10 @@ class SplinkStage(MatchingStage):
             self.linker = linker
 
             blocked_pairs = linker.inference.compute_blocked_pairs_for_predict_chunk()
-            owned_frames.append(blocked_pairs)
+            blocking = workspace.enter_context(ExitStack())
+            blocking.callback(
+                blocked_pairs.drop_table_from_database_and_remove_from_cache
+            )
 
             if self._hybrid_sidecar is not None:
                 # Retrieval excludes already-blocked properties before expansion.
@@ -247,15 +292,24 @@ class SplinkStage(MatchingStage):
                         f"SELECT * FROM ({extra_pairs.sql_query()})"
                     )
                     name = _materialise_splink_table(con, combined, "hybrid_blocked")
-                workspace.callback(_drop_table_and_registered_aliases, con, name)
+                blocking.close()
+                blocking.callback(_drop_table_and_registered_aliases, con, name)
                 blocked_pairs = linker.table_management.register_table(name, name)
-                owned_frames.append(blocked_pairs)
+                blocking.callback(
+                    blocked_pairs.drop_table_from_database_and_remove_from_cache,
+                    force_non_splink_table=True,
+                )
             linker.table_management.register_blocked_pairs_for_predict(blocked_pairs)
             df_predict = linker.inference.predict(
                 threshold_match_weight=self._predict_threshold_match_weight
             )
             owned_frames.append(df_predict)
+            blocking.close()
             raw_prediction_ddb = df_predict.as_duckdbpyrelation()
+            if defer_addresses:
+                raw_prediction_ddb = _with_prediction_addresses(
+                    con, raw_prediction_ddb, df_canonical, df_unmatched, linker_columns
+                )
 
             prediction_output = project_splink_predictions(
                 con,
@@ -264,8 +318,9 @@ class SplinkStage(MatchingStage):
                     self.retain_intermediate_calculation_columns
                 ),
             )
+            # The result owns df_predict for the lifetime of this inspection view.
             self.predictions_table = _materialise_splink_table(
-                con, prediction_output, "predictions"
+                con, prediction_output, "predictions", storage="VIEW"
             )
             if self.rerank_candidates:
                 prediction_columns = set(prediction_output.columns)
@@ -344,6 +399,7 @@ class SplinkStage(MatchingStage):
                 con, shortlist, "best_matches"
             )
 
+            workspace.close()
             best = con.table(self.best_matches_table)
             accepted = _accept_shortlist(
                 con,
@@ -390,7 +446,7 @@ class SplinkStage(MatchingStage):
             audit_columns = "".join(
                 f", {column}"
                 for column in NumericRangeRerankerConfig.audit_columns
-                if column in shortlist.columns
+                if column in best.columns
             )
             result = accepted.project(f"""
                 ukam_address_id_r AS ukam_address_id,
@@ -402,7 +458,6 @@ class SplinkStage(MatchingStage):
                 match_confidence
                 {audit_columns}
             """)
-            workspace.close()
             completed = True
             return result
         finally:
