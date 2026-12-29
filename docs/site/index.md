@@ -38,7 +38,7 @@ pip install uk_address_matcher
 - **Input:** provide a messy dataset, such as addresses typed by users, and a canonical dataset of known addresses. See the [input data requirements](get_started.md#input-data-requirements).
 - **Preparation:** addresses are cleaned, standardised, and enriched with useful features such as postcodes. See the [canonical dataset preprocessing guidance](get_started.md#choose-whether-to-pre-process-your-canonical-dataset).
 - [How matching works](how_matching_works.md) shows how the matcher rules out alternatives and chooses a property.
-- The result gives the property ID, the match reason and, for scored matches from the bundled model, [how confident the matcher is](choosing_a_matching_threshold.md#what-does-the-score-mean).
+- The result gives the property ID, the match reason and, for scored matches from the bundled model, [how confident the matcher is](choosing_a_matching_threshold.md#what-does-match-confidence-mean).
 
 
 ## Example:
@@ -88,9 +88,9 @@ con.close()
 
 Selected output columns:
 
-| address_id | canonical_address_id | original_address_concat | original_address_concat_canonical | match_reason | match_weight | distinguishability |
-|----------|------------------------|-------------------------|-----------------------------------|--------------|--------------|--------------------|
-| m_1 | c_2 | Flat A Example Court, 10 Demo Road, Townton | Flat A, 10 Demo Road, Townton | splink: probabilistic match | 13.5885 | 11.5033 |
+| address_id | canonical_address_id | original_address_concat | original_address_concat_canonical | match_reason | match_confidence |
+|----------|------------------------|-------------------------|-----------------------------------|--------------|-----------------:|
+| m_1 | c_2 | Flat A Example Court, 10 Demo Road, Townton | Flat A, 10 Demo Road, Townton | splink: probabilistic match | 0.9938 |
 
 Default results also include both per-run UKAM row keys. Use
 `matches(include_unmatched=False)` for successful matches only. See

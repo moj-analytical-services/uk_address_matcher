@@ -39,7 +39,7 @@ Typical example:
 STAGES = [
     ExactMatchStage(),
     PeeledAddressStage(),
-    SplinkStage(final_match_weight_threshold=SPLINK_BASELINE_WEIGHT),
+    SplinkStage(),
 ]
 ```
 
