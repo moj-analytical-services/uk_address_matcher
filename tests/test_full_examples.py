@@ -1,16 +1,21 @@
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 import duckdb
 import pytest
 
 from uk_address_matcher import AddressMatcher, ExactMatchStage, SplinkStage
+from uk_address_matcher.datasets.manager import DATASETS_CACHE_DIR_ENV
 
 
 @pytest.mark.e2e
 def test_example_matching():
     env = os.environ.copy()
+    env[DATASETS_CACHE_DIR_ENV] = str(
+        Path(__file__).resolve().parents[1] / "example_data"
+    )
 
     # Set flag to limit the number of records for testing
     env["TEST_LIMIT"] = "1"

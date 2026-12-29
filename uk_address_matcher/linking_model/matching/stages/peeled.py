@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
+from uk_address_matcher.cleaning.address_vocabulary import _ADDRESS_VOCABULARY
 from uk_address_matcher.cleaning.steps.road_resources import (
     suffix_peel_regex_sql_literal as _build_suffix_peel_regex_sql_literal,
 )
@@ -11,6 +12,7 @@ from uk_address_matcher.linking_model.matching.input_filters import (
     _validate_inward_postcode_levenshtein,
 )
 from uk_address_matcher.linking_model.matching.stages.base_stage import MatchingStage
+from uk_address_matcher.linking_model.matching.stages.exact_match import _postcode_join
 from uk_address_matcher.sql_pipeline.match_reasons import MatchReason
 from uk_address_matcher.sql_pipeline.steps import CTEStep, pipeline_stage
 
@@ -22,29 +24,12 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, repr=False)
 class PeeledAddressStage(MatchingStage):
-    """Deterministic matching after peeling common UK locality suffixes.
+    """Match a unique property after peeling locality names.
 
-    This stage removes trailing locality words such as borough, county, or city
-    names, then performs an exact match on the peeled address plus postcode.
-    It is useful when one side includes extra suffixes such as ``"Hackney
-    London"`` and the other does not. A second, optional pass supports the
-    configured inward-postcode edit distance when outward postcodes match.
-
-    Use this before ``SplinkStage`` so these high-precision cases are resolved
-    without needing probabilistic thresholds.
-
-    Set ``inward_postcode_levenshtein`` to a positive integer to enable the
-    optional inward postcode phase; the default ``0`` skips it.
-    Cross-postcode matches require a unique entity within the postcode district.
-    Exact-postcode matches also require one distinct canonical entity.
-
-    Example:
-        ``"100 Test Street Hackney London"`` can match
-        ``"100 Test Street"`` when both share the same postcode. The optional
-        partial-postcode pass also permits the configured inward edit distance.
+    Ignore spaces but preserve numbers and unit markers. For unfamiliar endings,
+    accept short additions or changes repeated across nearby postcodes.
     """
 
-    enable_whitespace_punctuation_stripping: bool = True
     inward_postcode_levenshtein: int = 0
 
     def __post_init__(self) -> None:
@@ -70,9 +55,6 @@ class PeeledAddressStage(MatchingStage):
                     "outward" if self.inward_postcode_levenshtein > 0 else "exact"
                 ),
                 _peeled_address_matches(
-                    enable_whitespace_punctuation_stripping=(
-                        self.enable_whitespace_punctuation_stripping
-                    ),
                     inward_postcode_levenshtein=self.inward_postcode_levenshtein,
                 ),
             ],
@@ -84,468 +66,162 @@ class PeeledAddressStage(MatchingStage):
         )
 
 
+_MAX_TAIL = 5
+
+
+def _national_keys(source: str, canonical: bool) -> str:
+    pattern = _build_suffix_peel_regex_sql_literal()
+    uid = ", canonical_unique_id AS uid" if canonical else ""
+    return rf"""
+        WITH initial AS (
+            SELECT ukam_address_id AS id, postcode {uid},
+                regexp_replace(upper(trim(clean_full_address)), '\s+', ' ', 'g') raw_text
+            FROM {{{source}}}
+        ), peeled AS (
+            SELECT *, trim(regexp_replace(raw_text, '{pattern}', '')) AS txt
+            FROM initial WHERE trim(postcode)<>''
+        )
+        SELECT *, {_compacted_address_sql("txt")} AS compact_key,
+               replace(raw_text,' ','') AS raw_key, raw_text<>txt AS did_peel
+        FROM peeled
+    """
+
+
+def _national_hits(cap: int) -> str:
+    # Keep ambiguous hits so they cannot fall through to a weaker match.
+    return f"""
+        WITH pairs AS (
+            SELECT m.id,c.id AS cid,c.uid,m.postcode<>c.postcode AS partial_pc,
+                   m.did_peel OR c.did_peel AS used_peel,m.txt=c.txt AS literal_hit
+            FROM {{national_input}} m JOIN {{national_canon}} c
+                ON {_postcode_join(cap)}
+               AND m.compact_key=c.compact_key
+               AND regexp_extract_all(m.txt,'[0-9]+')=regexp_extract_all(c.txt,'[0-9]+')
+            WHERE m.compact_key<>''
+        )
+        SELECT *, min(uid) OVER w <> max(uid) OVER w AS collision
+        FROM pairs
+        WINDOW w AS (PARTITION BY id,partial_pc)
+        QUALIFY row_number() OVER (
+            PARTITION BY id ORDER BY partial_pc,used_peel DESC,literal_hit DESC,cid
+        )=1
+    """
+
+
+def _suffix_keys(source: str) -> str:
+    return f"""
+        WITH cuts AS (
+            SELECT id, pc, n, array_to_string(words[:len(words)-n],' ') AS head,
+                   array_to_string(words[len(words)-n+1:],' ') AS tail
+            FROM {{{source}}} CROSS JOIN range({_MAX_TAIL + 1}) AS k(n)
+            WHERE len(words)>=n+2
+        )
+        SELECT *,replace(head,' ','') AS stem FROM cuts
+    """
+
+
+def _suffix_winners() -> str:
+    protected = _ADDRESS_VOCABULARY.alternation(
+        ("flat_forms", "annexe_forms", "protected_endings")
+    )
+    # Check all ties on the longest stem before rejecting unsafe endings.
+    return f"""
+        WITH longest AS (
+            SELECT m.id, c.id AS cid, m.pc, m.head AS m_head, c.head AS c_head,
+                   m.tail AS m_tail, c.tail AS c_tail, m.n AS m_len, c.n AS c_len
+            FROM {{input_cuts}} m JOIN {{canonical_cuts}} c USING (pc,stem)
+            QUALIFY length(m.stem)=max(length(m.stem)) OVER (PARTITION BY m.id)
+        ), unique_entity AS (
+            SELECT l.*,c.uid FROM longest l JOIN {{national_canon}} c ON c.id=l.cid
+            WINDOW w AS (PARTITION BY l.id)
+            QUALIFY min(c.uid) OVER w = max(c.uid) OVER w
+        ), eligible AS (
+            SELECT *, split_part(pc,' ',1) AS district,
+                ((m_len=0 OR c_len=0) AND m_len+c_len<=3) AS one_sided
+            FROM unique_entity
+            WHERE m_len+c_len>0 AND regexp_matches(m_head,'[A-Z]')
+              AND regexp_extract_all(m_head,'[0-9]+')
+                  = regexp_extract_all(c_head,'[0-9]+')
+              AND regexp_full_match(m_tail||' '||c_tail,'[A-Z ]+')
+              AND NOT regexp_matches(m_tail||' '||c_tail,
+                                     '(^| )([A-Z]|{protected})( |$)')
+            QUALIFY one_sided OR count(DISTINCT pc) OVER (
+                PARTITION BY district, m_tail, c_tail
+            ) >= 4
+        )
+        SELECT id AS ukam_address_id, cid AS canonical_ukam_address_id,
+               uid AS resolved_canonical_id,
+               '{MatchReason.PEELED_ADDRESS_SUFFIX.value}'
+                   ::ENUM {MatchReason.enum_values()} AS match_reason
+        FROM eligible
+        QUALIFY row_number() OVER (
+            PARTITION BY id ORDER BY one_sided DESC, (m_head=c_head) DESC,
+                                     m_len+c_len, cid
+        )=1
+    """
+
+
 @pipeline_stage(
     name="peeled_address_matching",
-    description=(
-        "Find matches by comparing addresses after peeling common UK end tokens "
-        "(cities, counties, boroughs), with an optional whitespace/punctuation "
-        "stripping fallback on the peeled shell and partial-postcode fallback."
-    ),
+    description="Resolve unique national and bounded suffix matches",
     tags=["phase_1", "matching"],
     depends_on=["restrict_canonical_to_messy_postcodes"],
 )
-def _peeled_address_matches(
-    *,
-    enable_whitespace_punctuation_stripping: bool = True,
-    inward_postcode_levenshtein: int = 0,
-) -> list[CTEStep]:
-    """Find matches using peeled addresses (after removing common UK end tokens).
-
-    Peeling refers to the iterative removal of common UK locality tokens from
-    the end of addresses. These include cities (LONDON, MANCHESTER), counties
-    (HERTFORDSHIRE, KENT), London boroughs (HACKNEY, LAMBETH), and regions
-    (GREATER LONDON, WEST MIDLANDS).
-
-    Example transformations:
-        - "100 TEST STREET LONDON" -> "100 TEST STREET"
-        - "25 HIGH ROAD HACKNEY LONDON" -> "25 HIGH ROAD"
-        - "10 MAIN AVENUE MANCHESTER GREATER MANCHESTER" -> "10 MAIN AVENUE"
-
-    This stage generates peeled tokens on-the-fly so it no longer relies on
-    upstream cleaning stages to populate `peeled_tokens_list`.
-
-    Matching rules:
-        1. Exact postcodes are considered first.
-          2. Optionally, unmatched rows can use an exact outward postcode and an
-              inward postcode Levenshtein distance within the configured cap.
-        3. Peeled addresses (address_tokens minus peeled words) must be identical.
-        4. At least one side must have peeled something (to avoid duplicating
-           exact match results).
+def _peeled_address_matches(*, inward_postcode_levenshtein: int = 0) -> list[CTEStep]:
+    # A split locality can hide a collision after peeling.
+    conflict_sql = f"""
+        SELECT m.id FROM {{national_input}} m JOIN {{national_canon}} c
+            ON {_postcode_join(inward_postcode_levenshtein)} AND m.raw_key=c.raw_key
+            AND regexp_extract_all(m.raw_text,'[0-9]+')
+                = regexp_extract_all(c.raw_text,'[0-9]+')
+        GROUP BY m.id HAVING min(c.uid)<>max(c.uid)
     """
-    match_reason_value = MatchReason.PEELED_ADDRESS.value
-    stripped_match_reason_value = MatchReason.PEELED_ADDRESS_STRIPPED.value
-    partial_postcode_match_reason_value = (
-        MatchReason.PEELED_ADDRESS_PARTIAL_POSTCODE.value
-    )
-    enum_values = str(MatchReason.enum_values())
-
-    messy_peeled_sql = _build_regex_peel_sql(
-        source_placeholder="__ukam__tmp_messy_addresses",
-        id_column="ukam_address_id",
-        canonical=False,
-    )
-
-    canonical_peeled_sql = _build_regex_peel_sql(
-        source_placeholder="canonical_addresses_restricted",
-        id_column="ukam_address_id",
-        canonical=True,
-    )
-
-    if inward_postcode_levenshtein > 0:
-        rescue_candidates_sql = f"""
-            SELECT
-                messy.ukam_address_id,
-                canon.canonical_ukam_address_id,
-                canon.canonical_unique_id AS resolved_canonical_id,
-                CASE
-                    WHEN messy.postcode <> canon.postcode
-                    THEN '{partial_postcode_match_reason_value}'::ENUM {enum_values}
-                    WHEN messy.peeled_address = canon.peeled_address
-                    THEN '{match_reason_value}'::ENUM {enum_values}
-                    ELSE '{stripped_match_reason_value}'::ENUM {enum_values}
-                END AS match_reason,
-                CASE WHEN messy.postcode = canon.postcode THEN 0 ELSE 1 END
-                    AS postcode_priority,
-                CASE
-                    WHEN messy.peeled_address = canon.peeled_address THEN 0
-                    WHEN messy.peeled_address = messy.compact_address
-                        OR canon.peeled_address = canon.compact_address THEN 1
-                    ELSE 2
-                END AS key_priority
-            FROM {{messy_peeled}} AS messy
-            JOIN {{canonical_peeled}} AS canon
-                ON split_part(messy.postcode, ' ', 1)
-                    = split_part(canon.postcode, ' ', 1)
-                AND messy.compact_address = canon.compact_address
-                AND regexp_extract_all(messy.peeled_address, '[0-9]+')
-                    = regexp_extract_all(canon.peeled_address, '[0-9]+')
-            WHERE split_part(messy.postcode, ' ', 2) <> ''
-            AND split_part(canon.postcode, ' ', 2) <> ''
-            AND (messy.did_peel OR canon.did_peel)
-            AND (
-                messy.peeled_address = canon.peeled_address
-                OR messy.compact_address <> ''
-            )
-            AND levenshtein(
-                split_part(messy.postcode, ' ', 2),
-                split_part(canon.postcode, ' ', 2)
-            ) <= {inward_postcode_levenshtein}
-        """
-        ranked_rescues_sql = """
-            SELECT * FROM {rescue_candidates}
-            QUALIFY row_number() OVER (
-                PARTITION BY ukam_address_id
-                ORDER BY postcode_priority, key_priority, canonical_ukam_address_id
-            ) = 1
-            AND count(DISTINCT resolved_canonical_id) OVER (
-                PARTITION BY ukam_address_id, postcode_priority, key_priority
-            ) = 1
-        """
-        return [
-            CTEStep("messy_peeled", messy_peeled_sql),
-            CTEStep("canonical_peeled", canonical_peeled_sql),
-            CTEStep("rescue_candidates", rescue_candidates_sql),
-            CTEStep("ranked_rescues", ranked_rescues_sql),
-            CTEStep(
-                "peeled_address_matches",
-                """
-                    SELECT ukam_address_id, canonical_ukam_address_id,
-                        resolved_canonical_id, match_reason
-                    FROM {ranked_rescues}
-                """,
-            ),
-        ]
-
-    peeled_candidates_sql = f"""
-        SELECT
-            messy.ukam_address_id AS ukam_address_id,
-            canon.canonical_ukam_address_id,
-            canon.canonical_unique_id AS resolved_canonical_id,
-            '{match_reason_value}'::ENUM {enum_values} AS match_reason,
-            1 AS match_priority
-        FROM {{messy_peeled}} AS messy
-        INNER JOIN {{canonical_peeled}} AS canon
-            ON messy.postcode = canon.postcode
-            AND messy.peeled_address = canon.peeled_address
-        WHERE messy.did_peel OR canon.did_peel
+    residual_sql = """
+        SELECT m.id,m.postcode AS pc,string_split(m.txt,' ') AS words
+        FROM {national_input} m
+        ANTI JOIN {national_hits} h USING(id)
+        ANTI JOIN {conflicts} x USING(id)
+        WHERE regexp_full_match(m.postcode,
+            '(GIR 0AA|[A-Z][A-Z]?[0-9][A-Z0-9]? [0-9][A-Z][A-Z])')
     """
-
-    unique_peeled_candidates_sql = """
-        SELECT * FROM {peeled_address_candidates}
-        QUALIFY count(DISTINCT resolved_canonical_id)
-            OVER (PARTITION BY ukam_address_id) = 1
-        """
-    ranked_peeled_candidates_sql = """
-        SELECT
-            candidates.ukam_address_id,
-            candidates.canonical_ukam_address_id,
-            candidates.resolved_canonical_id,
-            candidates.match_reason,
-            ROW_NUMBER() OVER (
-                PARTITION BY candidates.ukam_address_id
-                ORDER BY
-                    candidates.match_priority,
-                    candidates.canonical_ukam_address_id
-            ) AS rn
-        FROM {unique_peeled_candidates} AS candidates
+    # Only expand canonical rows that start with a possible input stem.
+    reference_sql = f"""
+        WITH needed AS (
+            SELECT DISTINCT pc,
+                array_to_string(words[:greatest(2,len(words)-{_MAX_TAIL})],'') AS anchor
+            FROM {{suffix_input}} WHERE len(words)>=2
+        )
+        SELECT c.id,c.postcode AS pc,string_split(c.txt,' ') AS words
+        FROM {{national_canon}} c SEMI JOIN needed n
+          ON c.postcode=n.pc
+         AND left(replace(c.txt,' ',''),2)=left(n.anchor,2)
+         AND starts_with(replace(c.txt,' ',''),n.anchor)
     """
-
-    pre_stripped_matches_sql = """
-        SELECT
-            ukam_address_id,
-            canonical_ukam_address_id,
-            resolved_canonical_id,
-            match_reason
-        FROM {ranked_peeled_candidates}
-        WHERE rn = 1
+    final_sql = f"""
+        SELECT h.id AS ukam_address_id,h.cid AS canonical_ukam_address_id,
+               h.uid AS resolved_canonical_id,
+               (CASE WHEN h.partial_pc
+                         THEN '{MatchReason.PEELED_ADDRESS_PARTIAL_POSTCODE.value}'
+                     WHEN h.literal_hit THEN '{MatchReason.PEELED_ADDRESS.value}'
+                     ELSE '{MatchReason.PEELED_ADDRESS_STRIPPED.value}' END)
+                   ::ENUM {MatchReason.enum_values()} AS match_reason
+        FROM {{national_hits}} h ANTI JOIN {{conflicts}} x USING(id)
+        WHERE NOT h.collision AND h.used_peel
+        UNION ALL SELECT * FROM {{suffix_winners}}
     """
-
-    steps = [
-        CTEStep("messy_peeled", messy_peeled_sql),
-        CTEStep("canonical_peeled", canonical_peeled_sql),
-        CTEStep("peeled_address_candidates", peeled_candidates_sql),
-        CTEStep("unique_peeled_candidates", unique_peeled_candidates_sql),
-        CTEStep("ranked_peeled_candidates", ranked_peeled_candidates_sql),
-        CTEStep("pre_stripped_matches", pre_stripped_matches_sql),
+    return [
+        CTEStep("national_input", _national_keys("__ukam__tmp_messy_addresses", False)),
+        CTEStep("national_canon", _national_keys("canonical_addresses_restricted", True)),
+        CTEStep("conflicts", conflict_sql),
+        CTEStep("national_hits", _national_hits(inward_postcode_levenshtein)),
+        CTEStep("suffix_input", residual_sql),
+        CTEStep("suffix_canon", reference_sql),
+        CTEStep("input_cuts", _suffix_keys("suffix_input")),
+        CTEStep("canonical_cuts", _suffix_keys("suffix_canon")),
+        CTEStep("suffix_winners", _suffix_winners()),
+        CTEStep("peeled_address_matches", final_sql),
     ]
-
-    if enable_whitespace_punctuation_stripping:
-        messy_residual_sql = """
-            SELECT messy.*
-            FROM {messy_peeled} AS messy
-            LEFT JOIN {pre_stripped_matches} AS matched
-                ON matched.ukam_address_id = messy.ukam_address_id
-            WHERE matched.ukam_address_id IS NULL
-        """
-
-        residual_postcodes_sql = """
-            SELECT DISTINCT postcode
-            FROM {messy_residual}
-        """
-
-        canonical_residual_sql = """
-            SELECT canon.*
-            FROM {canonical_peeled} AS canon
-            SEMI JOIN {residual_postcodes} AS rp
-                ON rp.postcode = canon.postcode
-        """
-
-        stripped_messy_sql = f"""
-            SELECT
-                messy.ukam_address_id,
-                messy.postcode,
-                messy.peeled_address,
-                messy.did_peel,
-                {_compacted_address_sql("messy.peeled_address")}
-                    AS compact_peeled_address
-            FROM {{messy_residual}} AS messy
-        """
-
-        stripped_canonical_sql = f"""
-            SELECT
-                canon.canonical_ukam_address_id,
-                canon.canonical_unique_id,
-                canon.postcode,
-                canon.peeled_address,
-                canon.did_peel,
-                {_compacted_address_sql("canon.peeled_address")}
-                    AS compact_peeled_address
-            FROM {{canonical_residual}} AS canon
-        """
-
-        stripped_candidates_sql = f"""
-            SELECT
-                messy.ukam_address_id,
-                canon.canonical_ukam_address_id,
-                canon.canonical_unique_id AS resolved_canonical_id,
-                '{stripped_match_reason_value}'::ENUM {enum_values} AS match_reason
-            FROM {{stripped_messy}} AS messy
-            INNER JOIN {{stripped_canonical}} AS canon
-                ON messy.postcode = canon.postcode
-                AND messy.compact_peeled_address = canon.compact_peeled_address
-                AND regexp_extract_all(messy.peeled_address, '[0-9]+')
-                    = regexp_extract_all(canon.peeled_address, '[0-9]+')
-            WHERE messy.compact_peeled_address <> ''
-            AND (messy.did_peel OR canon.did_peel)
-            AND (
-                messy.compact_peeled_address <> messy.peeled_address
-                OR canon.compact_peeled_address <> canon.peeled_address
-            )
-        """
-
-        stripped_candidates_sql += """
-            QUALIFY count(DISTINCT canon.canonical_unique_id)
-                OVER (PARTITION BY messy.ukam_address_id) = 1
-                AND row_number() OVER (
-                    PARTITION BY messy.ukam_address_id
-                    ORDER BY canon.canonical_ukam_address_id
-                ) = 1
-        """
-
-        steps.extend(
-            [
-                CTEStep("messy_residual", messy_residual_sql),
-                CTEStep("residual_postcodes", residual_postcodes_sql),
-                CTEStep("canonical_residual", canonical_residual_sql),
-                CTEStep("stripped_messy", stripped_messy_sql),
-                CTEStep("stripped_canonical", stripped_canonical_sql),
-                CTEStep("stripped_candidates", stripped_candidates_sql),
-            ]
-        )
-
-        exact_postcode_matches_sql = """
-            SELECT * FROM {pre_stripped_matches}
-            UNION ALL
-            SELECT * FROM {stripped_candidates}
-        """
-    else:
-        exact_postcode_matches_sql = "SELECT * FROM {pre_stripped_matches}"
-
-    steps.append(CTEStep("exact_postcode_matches", exact_postcode_matches_sql))
-
-    if inward_postcode_levenshtein > 0:
-        partial_messy_residual_sql = """
-            SELECT messy.*
-            FROM {messy_peeled} AS messy
-            LEFT JOIN {exact_postcode_matches} AS matched
-                ON matched.ukam_address_id = messy.ukam_address_id
-            WHERE matched.ukam_address_id IS NULL
-        """
-
-        partial_canonical_restricted_sql = """
-            SELECT
-                canon.clean_full_address,
-                canon.postcode,
-                canon.unique_id AS canonical_unique_id,
-                canon.ukam_address_id AS ukam_address_id
-            FROM {__ukam__tmp_canonical_addresses} AS canon
-            SEMI JOIN (
-                SELECT DISTINCT
-                    split_part(postcode, ' ', 1) AS postcode_outward
-                FROM {partial_messy_residual}
-                WHERE postcode IS NOT NULL
-                AND split_part(postcode, ' ', 1) <> ''
-            ) AS messy
-                ON split_part(canon.postcode, ' ', 1) = messy.postcode_outward
-            WHERE canon.unique_id IS NOT NULL
-        """
-
-        partial_canonical_peeled_sql = _build_regex_peel_sql(
-            source_placeholder="partial_canonical_addresses_restricted",
-            id_column="ukam_address_id",
-            canonical=True,
-        )
-
-        partial_candidates_sql = f"""
-            SELECT
-                messy.ukam_address_id,
-                canon.canonical_ukam_address_id,
-                canon.canonical_unique_id AS resolved_canonical_id,
-                '{partial_postcode_match_reason_value}'::ENUM {enum_values}
-                    AS match_reason
-            FROM {{partial_messy_residual}} AS messy
-            INNER JOIN {{partial_canonical_peeled}} AS canon
-                ON split_part(messy.postcode, ' ', 1)
-                    = split_part(canon.postcode, ' ', 1)
-                AND levenshtein(
-                    split_part(messy.postcode, ' ', 2),
-                    split_part(canon.postcode, ' ', 2)
-                ) <= {inward_postcode_levenshtein}
-                AND messy.peeled_address = canon.peeled_address
-            WHERE messy.postcode <> canon.postcode
-            AND split_part(messy.postcode, ' ', 2) <> ''
-            AND split_part(canon.postcode, ' ', 2) <> ''
-            AND (messy.did_peel OR canon.did_peel)
-        """
-
-        ranked_partial_candidates_sql = """
-            SELECT
-                candidates.ukam_address_id,
-                candidates.canonical_ukam_address_id,
-                candidates.resolved_canonical_id,
-                candidates.match_reason,
-                ROW_NUMBER() OVER (
-                    PARTITION BY candidates.ukam_address_id
-                    ORDER BY candidates.canonical_ukam_address_id
-                ) AS rn
-            FROM {partial_candidates} AS candidates
-        """
-
-        partial_matches_sql = """
-            SELECT
-                ukam_address_id,
-                canonical_ukam_address_id,
-                resolved_canonical_id,
-                match_reason
-            FROM {ranked_partial_candidates}
-            WHERE rn = 1
-        """
-
-        steps.extend(
-            [
-                CTEStep("partial_messy_residual", partial_messy_residual_sql),
-                CTEStep(
-                    "partial_canonical_addresses_restricted",
-                    partial_canonical_restricted_sql,
-                ),
-                CTEStep("partial_canonical_peeled", partial_canonical_peeled_sql),
-                CTEStep("partial_candidates", partial_candidates_sql),
-                CTEStep(
-                    "ranked_partial_candidates",
-                    ranked_partial_candidates_sql,
-                ),
-                CTEStep("partial_matches", partial_matches_sql),
-            ]
-        )
-
-        final_matches_sql = """
-            SELECT * FROM {exact_postcode_matches}
-            UNION ALL
-            SELECT * FROM {partial_matches}
-        """
-    else:
-        final_matches_sql = "SELECT * FROM {exact_postcode_matches}"
-
-    steps.append(CTEStep("peeled_address_matches", final_matches_sql))
-    return steps
 
 
 def _compacted_address_sql(expression: str) -> str:
     return rf"regexp_replace({expression}, '[^A-Z0-9]+', '', 'g')"
-
-
-def _build_regex_peel_sql(
-    *,
-    source_placeholder: str,
-    id_column: str,
-    canonical: bool,
-) -> str:
-    pattern_sql = _build_suffix_peel_regex_sql_literal()
-
-    if canonical:
-        return f"""
-            WITH normalised AS (
-                SELECT
-                    {id_column} AS canonical_ukam_address_id,
-                    canonical_unique_id,
-                    postcode,
-                    regexp_replace(
-                        upper(trim(clean_full_address)),
-                        '\\s+',
-                        ' ',
-                        'g'
-                    ) AS canonical_clean_full_address
-                FROM {{{source_placeholder}}}
-            ),
-            peeled AS (
-                SELECT
-                    canonical_ukam_address_id,
-                    canonical_unique_id,
-                    postcode,
-                    canonical_clean_full_address,
-                    trim(
-                        regexp_replace(
-                            canonical_clean_full_address,
-                            '{pattern_sql}',
-                            ''
-                        )
-                    ) AS peeled_address
-                FROM normalised
-            )
-            SELECT
-                canonical_ukam_address_id,
-                canonical_unique_id,
-                postcode,
-                canonical_clean_full_address,
-                peeled_address,
-                {_compacted_address_sql("peeled_address")} AS compact_address,
-                peeled_address <> canonical_clean_full_address AS did_peel
-            FROM peeled
-        """
-
-    return f"""
-        WITH normalised AS (
-            SELECT
-                {id_column} AS ukam_address_id,
-                postcode,
-                regexp_replace(
-                    upper(trim(clean_full_address)),
-                    '\\s+',
-                    ' ',
-                    'g'
-                ) AS clean_full_address
-            FROM {{{source_placeholder}}}
-        ),
-        peeled AS (
-            SELECT
-                ukam_address_id,
-                postcode,
-                clean_full_address,
-                trim(
-                    regexp_replace(
-                        clean_full_address,
-                        '{pattern_sql}',
-                        ''
-                    )
-                ) AS peeled_address
-            FROM normalised
-        )
-        SELECT
-            ukam_address_id,
-            postcode,
-            clean_full_address,
-            peeled_address,
-            {_compacted_address_sql("peeled_address")} AS compact_address,
-            peeled_address <> clean_full_address AS did_peel
-        FROM peeled
-    """

@@ -61,7 +61,7 @@ def export_features(
             canonical_addresses=str(canonical),
             addresses_to_match=inputs,
             con=con,
-            stages=[ExactMatchStage(True), PeeledAddressStage(), stage],
+            stages=[ExactMatchStage(), PeeledAddressStage(), stage],
             canonical_address_filter=canonical_filter,
             show_progress="off",
         ).match() as result:
