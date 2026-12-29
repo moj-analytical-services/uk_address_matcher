@@ -126,3 +126,18 @@ def test_drop_table_and_registered_aliases_quotes_view_identifiers():
         assert _duckdb_table_exists(con, "quoted view") is False
     finally:
         con.close()
+
+
+def test_registered_inputs_keep_bound_values_and_filters(duck_con):
+    def register(relation):
+        return _register_input_relation_once(relation, con=duck_con)
+
+    first = duck_con.sql("SELECT $id AS id", params={"id": 1})
+    second = duck_con.sql("SELECT $id AS id", params={"id": 2})
+    original = register(first)
+    assert register(second).fetchall() == [(2,)]
+    assert register(first).sql_query() == original.sql_query()
+    assert original.fetchall() == [(1,)]
+
+    duck_con.execute("CREATE TEMP TABLE inputs AS SELECT * FROM range(3) t(id)")
+    assert register(duck_con.table("inputs").filter("id = 2")).fetchall() == [(2,)]
