@@ -3,6 +3,7 @@ import pytest
 from uk_address_matcher import (
     ExactMatchStage,
     PeeledAddressStage,
+    UniqueTrigramStage,
 )
 from uk_address_matcher.linking_model.matching import runner as matching_runner
 from uk_address_matcher.linking_model.matching.runner import _run_matching
@@ -41,6 +42,84 @@ def locality_rows(fictional_localities):
             NULL::VARCHAR AS business_unit_id
         FROM ({rows}) AS input(ukam_address_id, unique_id, clean_full_address, postcode)
     """
+
+
+def test_trigram_requires_a_distinctive_opening_and_ordered_words(
+    duck_con, locality_rows
+):
+    source = duck_con.sql(
+        locality_rows.format(
+            rows="""VALUES
+            (1, 'a', 'ROSE COTTAGE LITTLE TESTVILLE', 'ZZ1 1AA'),
+            (2, 'b', '10 PEAR TREE AVENUE TESTVILLE', 'ZZ1 1AB'),
+            (3, 'c', 'IVY HOUSE FARM MILL ROAD TESTVILLE', 'ZZ1 1AC'),
+            (4, 'd', '11 PEAR TREE AVENUE TESTVILLE', 'ZZ1 1AD'),
+            (5, 'e', 'OAK FARM LANE', 'ZZ1 1AE'),
+            (6, 'f', 'ELM FARM LANE OLD OLD TESTVILLE', 'ZZ1 1AF'),
+            (7, 'g', 'ASH FARM ROAD LITTLE TESTVILLE', 'ZZ1 1AG')
+            """
+        )
+    )
+    canonical = duck_con.sql(
+        locality_rows.format(
+            rows="""VALUES
+            (11, 'A', 'IVY COTTAGE LITTLE TESTVILLE', 'ZZ1 1AA'),
+            (12, 'B', 'ROSE COTTAGE OLD LITTLE TESTVILLE', 'ZZ1 1AA'),
+            (21, 'C', 'PEAR TREE AVENUE TESTVILLE', 'ZZ1 1AB'),
+            (22, 'C', '10 PEAR TREE AVENUE RIVERDALE TESTVILLE', 'ZZ1 1AB'),
+            (23, 'C', '10 PEAR TREE AVENUE RIVERDALE TESTVILLE', 'ZZ1 1AB'),
+            (31, 'D', 'IVY HOUSE FARM ROAD MILL TESTVILLE', 'ZZ1 1AC'),
+            (41, 'E', '11 PEAR TREE AVENUE RIVERDALE TESTVILLE', 'ZZ1 1AD'),
+            (42, 'F', 'FLAT 11 OTHER ROAD', 'ZZ1 1AD'),
+            (51, 'G', 'OAK FARM LANE TESTVILLE', 'ZZ1 1AE'),
+            (61, 'H', 'ELM FARM LANE OLD NEW TESTVILLE', 'ZZ1 1AF'),
+            (71, 'I', 'ASH FARM ROAD TESTVILLE', 'ZZ1 1AG')
+            """
+        )
+    )
+    matches = UniqueTrigramStage().find_matches(duck_con, "tri", source, canonical)
+    assert matches.select(
+        "ukam_address_id, canonical_ukam_address_id, resolved_canonical_id, "
+        "trigram_hit_count"
+    ).order("ukam_address_id").fetchall() == [(2, 22, "C", 3), (7, 71, "I", 1)]
+
+    strict = UniqueTrigramStage(
+        min_unique_hits=2, include_conflicts=True, include_trigram_text=False
+    )
+    matches = strict.find_matches(duck_con, "strict", source, canonical)
+    assert "supporting_trigram_texts" not in matches.columns
+    assert matches.select("ukam_address_id").fetchall() == [(2,)]
+
+
+def test_trigram_rejects_conflicting_words_phrases_and_units(duck_con, locality_rows):
+    source = duck_con.sql(
+        locality_rows.format(
+            rows="""VALUES
+            (1, 'a', 'OAK FARM ROAD MILL TESTVILLE', 'ZZ1 1AA'),
+            (2, 'b', 'ELM FARM ROAD HILL PARK TESTVILLE', 'ZZ1 1AB'),
+            (3, 'c', 'BIRCH HOUSE ROAD TESTVILLE', 'ZZ1 1AC'),
+            (4, 'd', 'CEDAR FARM ROAD TESTVILLE', 'ZZ1 1AD')
+            """
+        )
+    )
+    canonical = duck_con.sql(
+        locality_rows.format(
+            rows="""VALUES
+            (11, 'A', 'OAK FARM ROAD TESTVILLE', 'ZZ1 1AA'),
+            (12, 'B', 'MILL HOUSE', 'ZZ1 1AA'),
+            (21, 'C', 'ELM FARM ROAD TESTVILLE', 'ZZ1 1AB'),
+            (22, 'D', 'IVY HOUSE HILL PARK TESTVILLE', 'ZZ1 1AB'),
+            (23, 'E', 'HILL PARK DEMOFORD', 'ZZ1 1AB'),
+            (31, 'F', 'BIRCH HOUSE ROAD FLAT A TESTVILLE', 'ZZ1 1AC'),
+            (41, 'G', 'CEDAR FARM ROAD 2 TESTVILLE', 'ZZ1 1AD')
+            """
+        )
+    ).select("""
+        * REPLACE (ukam_address_id = 31 AS has_flat_indicator,
+                   IF(ukam_address_id = 41, ['2'], []) AS numeric_tokens)
+    """)
+    matches = UniqueTrigramStage().find_matches(duck_con, "tri", source, canonical)
+    assert matches.fetchall() == []
 
 
 @pytest.fixture
