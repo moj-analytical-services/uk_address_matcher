@@ -13,6 +13,7 @@ from uk_address_matcher.post_linkage.distinguishing_features.runner_up_acceptanc
     _acceptance_filter_sql,
     _acceptance_sql,
     _apply_learned_acceptance,
+    _learned_reports_with_support,
     _source_context,
 )
 
@@ -300,12 +301,20 @@ def test_learned_acceptance_support_and_pair_integrity() -> None:
             ("balanced", [(11,), (21,), (31,)]),
             ("precision", [(21,), (31,)]),
         ):
+            reports = _learned_reports_with_support(
+                con, accepted, best, adjusted, raw, profile
+            ).order("ukam_address_id_r")
+            assert reports.project("ukam_address_id_l").fetchall() == expected
+            assert reports.project("first_pass_support").fetchall() == [
+                scores[i - 1] for (i,) in reports.project("ukam_address_id_r").fetchall()
+            ]
+            public = _apply_learned_acceptance(
+                con, accepted, best, adjusted, raw, profile
+            )
+            assert public.columns == accepted.columns
             assert (
-                _apply_learned_acceptance(con, accepted, best, adjusted, raw, profile)
-                .order("ukam_address_id_r")
-                .project("ukam_address_id_l")
-                .fetchall()
-                == expected
+                public.order("ukam_address_id_r").fetchall()
+                == reports.project("* EXCLUDE (first_pass_support)").fetchall()
             )
 
         for bad_raw in (

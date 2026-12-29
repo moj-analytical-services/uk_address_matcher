@@ -150,6 +150,23 @@ def _apply_learned_acceptance(
     *,
     canonical: duckdb.DuckDBPyRelation | None = None,
 ) -> duckdb.DuckDBPyRelation:
+    reports = _learned_reports_with_support(
+        con, accepted, best, adjusted, raw, profile, canonical=canonical
+    )
+    return reports.project("* EXCLUDE (first_pass_support)")
+
+
+def _learned_reports_with_support(
+    con: duckdb.DuckDBPyConnection,
+    accepted: duckdb.DuckDBPyRelation,
+    best: duckdb.DuckDBPyRelation,
+    adjusted: duckdb.DuckDBPyRelation,
+    raw: duckdb.DuckDBPyRelation,
+    profile: Literal["balanced", "precision"],
+    *,
+    canonical: duckdb.DuckDBPyRelation | None = None,
+) -> duckdb.DuckDBPyRelation:
+    """Retain support only on reports that survived the full first pass."""
     recovery = ""
     if (
         profile == "balanced"
@@ -187,7 +204,7 @@ def _apply_learned_acceptance(
         ukam_features AS MATERIALIZED ({_acceptance_sql("features")}),
         ukam_scores AS MATERIALIZED ({_acceptance_sql("model")}),
         proposals AS ({_acceptance_sql("decide")})
-        SELECT accepted.*
+        SELECT accepted.*, proposals.support AS first_pass_support
         FROM accepted
         JOIN proposals ON proposals.id = accepted.ukam_address_id_r
         WHERE CASE
