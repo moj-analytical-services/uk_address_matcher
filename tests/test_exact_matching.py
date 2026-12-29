@@ -3,6 +3,7 @@ import pytest
 from uk_address_matcher import (
     ExactMatchStage,
     PeeledAddressStage,
+    UniqueTrigramStage,
 )
 from uk_address_matcher.cleaning.steps import road_resources
 from uk_address_matcher.linking_model.matching import runner as matching_runner
@@ -32,9 +33,8 @@ def fictional_localities(monkeypatch):
 
 
 @pytest.fixture
-def rescue_data(duck_con, fictional_localities):
-    """Fictional candidates exercising locality, entity and evidence-priority guards."""
-    projection = """
+def locality_rows(fictional_localities):
+    return """
         SELECT *, clean_full_address AS original_address_concat,
             []::VARCHAR[] AS numeric_tokens, false AS has_flat_indicator,
             false AS has_business_unit, NULL::VARCHAR AS flat_positional,
@@ -43,8 +43,90 @@ def rescue_data(duck_con, fictional_localities):
             NULL::VARCHAR AS business_unit_id
         FROM ({rows}) AS input(ukam_address_id, unique_id, clean_full_address, postcode)
     """
+
+
+def test_trigram_requires_a_distinctive_opening_and_ordered_words(
+    duck_con, locality_rows
+):
     source = duck_con.sql(
-        projection.format(
+        locality_rows.format(
+            rows="""VALUES
+            (1, 'a', 'ROSE COTTAGE LITTLE TESTVILLE', 'ZZ1 1AA'),
+            (2, 'b', '10 PEAR TREE AVENUE TESTVILLE', 'ZZ1 1AB'),
+            (3, 'c', 'IVY HOUSE FARM MILL ROAD TESTVILLE', 'ZZ1 1AC'),
+            (4, 'd', '11 PEAR TREE AVENUE TESTVILLE', 'ZZ1 1AD'),
+            (5, 'e', 'OAK FARM LANE', 'ZZ1 1AE'),
+            (6, 'f', 'ELM FARM LANE OLD OLD TESTVILLE', 'ZZ1 1AF'),
+            (7, 'g', 'ASH FARM ROAD LITTLE TESTVILLE', 'ZZ1 1AG')
+            """
+        )
+    )
+    canonical = duck_con.sql(
+        locality_rows.format(
+            rows="""VALUES
+            (11, 'A', 'IVY COTTAGE LITTLE TESTVILLE', 'ZZ1 1AA'),
+            (12, 'B', 'ROSE COTTAGE OLD LITTLE TESTVILLE', 'ZZ1 1AA'),
+            (21, 'C', 'PEAR TREE AVENUE TESTVILLE', 'ZZ1 1AB'),
+            (22, 'C', '10 PEAR TREE AVENUE RIVERDALE TESTVILLE', 'ZZ1 1AB'),
+            (23, 'C', '10 PEAR TREE AVENUE RIVERDALE TESTVILLE', 'ZZ1 1AB'),
+            (31, 'D', 'IVY HOUSE FARM ROAD MILL TESTVILLE', 'ZZ1 1AC'),
+            (41, 'E', '11 PEAR TREE AVENUE RIVERDALE TESTVILLE', 'ZZ1 1AD'),
+            (42, 'F', 'FLAT 11 OTHER ROAD', 'ZZ1 1AD'),
+            (51, 'G', 'OAK FARM LANE TESTVILLE', 'ZZ1 1AE'),
+            (61, 'H', 'ELM FARM LANE OLD NEW TESTVILLE', 'ZZ1 1AF'),
+            (71, 'I', 'ASH FARM ROAD TESTVILLE', 'ZZ1 1AG')
+            """
+        )
+    )
+    matches = UniqueTrigramStage().find_matches(duck_con, "tri", source, canonical)
+    assert matches.select(
+        "ukam_address_id, canonical_ukam_address_id, resolved_canonical_id, "
+        "trigram_hit_count"
+    ).order("ukam_address_id").fetchall() == [(2, 22, "C", 3), (7, 71, "I", 1)]
+
+    strict = UniqueTrigramStage(
+        min_unique_hits=2, include_conflicts=True, include_trigram_text=False
+    )
+    matches = strict.find_matches(duck_con, "strict", source, canonical)
+    assert "supporting_trigram_texts" not in matches.columns
+    assert matches.select("ukam_address_id").fetchall() == [(2,)]
+
+
+def test_trigram_rejects_conflicting_words_phrases_and_units(duck_con, locality_rows):
+    source = duck_con.sql(
+        locality_rows.format(
+            rows="""VALUES
+            (1, 'a', 'OAK FARM ROAD MILL TESTVILLE', 'ZZ1 1AA'),
+            (2, 'b', 'ELM FARM ROAD HILL PARK TESTVILLE', 'ZZ1 1AB'),
+            (3, 'c', 'BIRCH HOUSE ROAD TESTVILLE', 'ZZ1 1AC'),
+            (4, 'd', 'CEDAR FARM ROAD TESTVILLE', 'ZZ1 1AD')
+            """
+        )
+    )
+    canonical = duck_con.sql(
+        locality_rows.format(
+            rows="""VALUES
+            (11, 'A', 'OAK FARM ROAD TESTVILLE', 'ZZ1 1AA'),
+            (12, 'B', 'MILL HOUSE', 'ZZ1 1AA'),
+            (21, 'C', 'ELM FARM ROAD TESTVILLE', 'ZZ1 1AB'),
+            (22, 'D', 'IVY HOUSE HILL PARK TESTVILLE', 'ZZ1 1AB'),
+            (23, 'E', 'HILL PARK DEMOFORD', 'ZZ1 1AB'),
+            (31, 'F', 'BIRCH HOUSE ROAD FLAT A TESTVILLE', 'ZZ1 1AC'),
+            (41, 'G', 'CEDAR FARM ROAD 2 TESTVILLE', 'ZZ1 1AD')
+            """
+        )
+    ).select("""
+        * REPLACE (ukam_address_id = 31 AS has_flat_indicator,
+                   IF(ukam_address_id = 41, ['2'], []) AS numeric_tokens)
+    """)
+    matches = UniqueTrigramStage().find_matches(duck_con, "tri", source, canonical)
+    assert matches.fetchall() == []
+
+
+@pytest.fixture
+def rescue_data(duck_con, locality_rows):
+    source = duck_con.sql(
+        locality_rows.format(
             rows="""VALUES
         (1, 's1', '10 EXAMPLE ROAD TESTVILLE', 'ZZ1 1AA'),
         (2, 's2', '11 EXAMPLE ROAD TESTVILLE', 'ZZ1 1AA'),
@@ -58,7 +140,7 @@ def rescue_data(duck_con, fictional_localities):
         )
     )
     canonical = duck_con.sql(
-        projection.format(
+        locality_rows.format(
             rows="""VALUES
         (101, '1001', '10 EXAMPLE ROAD TESTVILLE', 'ZZ1 1AB'),
         (102, '1001', '10 EXAMPLE ROAD TESTVILLE', 'ZZ1 1AB'),
@@ -89,7 +171,7 @@ def test_peeled_district_rescue_guards(duck_con, rescue_data):
         (2, "1002"),
         (3, "1003"),
         (5, "1005"),
-        (6, "1006"),
+        # Row 6 collides with a second entity after whitespace removal.
         (7, "1007"),
         (8, "1008"),
     ]
@@ -358,7 +440,7 @@ def test_exact_matching_applies_no_whitespace_fallback_by_default(duck_con):
     assert row["match_reason"] == MatchReason.EXACT_NO_WHITESPACE.value
 
 
-def test_exact_matching_applies_flat_retraction_with_heuristics(duck_con):
+def test_exact_matching_retains_flat_keyword(duck_con):
     df_messy = _address_relation_from_values(duck_con, FLAT_MESSY_ROW_SQL)
     df_canonical = _address_relation_from_values(duck_con, FLAT_CANONICAL_ROW_SQL)
 
@@ -368,12 +450,10 @@ def test_exact_matching_applies_flat_retraction_with_heuristics(duck_con):
         df_canonical_clean=df_canonical,
         stages=[ExactMatchStage()],
     )
-    row = results.fetchdf().iloc[0]
-    assert row["resolved_canonical_id"] == 1002
-    assert row["match_reason"] == MatchReason.EXACT_FLAT_RETRACTION.value
+    assert results.fetchdf()["resolved_canonical_id"].isna().all()
 
 
-def test_exact_matching_applies_fflat_retraction_with_heuristics(duck_con):
+def test_exact_matching_retains_fflat_keyword(duck_con):
     df_messy = _address_relation_from_values(duck_con, FLAT_MESSY_ROW_SQL).select(
         """
         * EXCLUDE (original_address_concat, clean_full_address),
@@ -391,26 +471,10 @@ def test_exact_matching_applies_fflat_retraction_with_heuristics(duck_con):
         stages=[ExactMatchStage()],
     )
 
-    row = results.fetchdf().iloc[0]
-    assert row["resolved_canonical_id"] == 1002
-    assert row["match_reason"] == MatchReason.EXACT_FLAT_RETRACTION.value
+    assert results.fetchdf()["resolved_canonical_id"].isna().all()
 
 
-def test_exact_matching_skips_flat_retraction_when_disabled(duck_con):
-    df_messy = _address_relation_from_values(duck_con, FLAT_MESSY_ROW_SQL)
-    df_canonical = _address_relation_from_values(duck_con, FLAT_CANONICAL_ROW_SQL)
-
-    results, _ = _run_matching(
-        con=duck_con,
-        df_messy_clean=df_messy,
-        df_canonical_clean=df_canonical,
-        stages=[ExactMatchStage(enable_flat_retraction=False)],
-    )
-    matched = results.fetchdf().dropna(subset=["resolved_canonical_id"])
-    assert matched.empty
-
-
-def test_exact_matching_flat_retraction_requires_unique_canonical_row(duck_con):
+def test_exact_matching_retains_flat_with_duplicate_candidates(duck_con):
     df_messy = _address_relation_from_values(duck_con, FLAT_MESSY_ROW_SQL)
     df_canonical = _address_relation_from_values(
         duck_con,
@@ -427,7 +491,7 @@ def test_exact_matching_flat_retraction_requires_unique_canonical_row(duck_con):
     assert matched.empty
 
 
-def test_exact_matching_flat_retraction_rejects_conflicting_sub_premise_location(
+def test_exact_matching_retains_flat_with_conflicting_sub_premise_location(
     duck_con,
 ):
     df_messy = _address_relation_from_values(duck_con, FLAT_MESSY_ROW_SQL).select(
@@ -1093,7 +1157,7 @@ def test_inward_postcode_levenshtein_cap_applies_to_exact_matches(duck_con):
         con=duck_con,
         df_messy_clean=df_messy,
         df_canonical_clean=canonical("AA1 1AC"),
-        stages=[ExactMatchStage(enable_flat_retraction=False)],
+        stages=[ExactMatchStage()],
     )
     assert no_match.fetchdf()["resolved_canonical_id"].isna().all()
 
@@ -1103,7 +1167,6 @@ def test_inward_postcode_levenshtein_cap_applies_to_exact_matches(duck_con):
         df_canonical_clean=canonical("AA1 1AC"),
         stages=[
             ExactMatchStage(
-                enable_flat_retraction=False,
                 inward_postcode_levenshtein=1,
             )
         ],
@@ -1118,7 +1181,6 @@ def test_inward_postcode_levenshtein_cap_applies_to_exact_matches(duck_con):
         df_canonical_clean=canonical("AA1 1CD"),
         stages=[
             ExactMatchStage(
-                enable_flat_retraction=False,
                 inward_postcode_levenshtein=2,
             )
         ],
@@ -1364,25 +1426,13 @@ def test_peeled_address_stripped_matching_is_enabled_by_default(duck_con):
         df_canonical_clean=df_canonical,
         stages=[ExactMatchStage(), PeeledAddressStage()],
     )
-    disabled_results, _ = _run_matching(
-        con=duck_con,
-        df_messy_clean=df_fuzzy,
-        df_canonical_clean=df_canonical,
-        stages=[
-            ExactMatchStage(),
-            PeeledAddressStage(enable_whitespace_punctuation_stripping=False),
-        ],
-    )
-
     default_row = default_results.fetchdf().iloc[0]
-    disabled_row = disabled_results.select("resolved_canonical_id").fetchall()[0][0]
 
     assert default_row["resolved_canonical_id"] == 1000
     assert default_row["match_reason"] == (
         "peeled_address_stripped: match after peeling and removing whitespace "
         "and punctuation"
     )
-    assert disabled_row is None
 
 
 @pytest.mark.parametrize(
@@ -1390,7 +1440,6 @@ def test_peeled_address_stripped_matching_is_enabled_by_default(duck_con):
     [
         ("exact", 0, "E8 1AA"),
         ("exact", 1, "E8 1AB"),
-        ("exact_flat", 0, "E8 1AA"),
         ("peeled", 0, "E8 1AA"),
         ("peeled", 1, "E8 1AB"),
     ],
@@ -1424,9 +1473,8 @@ def test_deterministic_stripping_preserves_numeric_boundaries(
                NULL::VARCHAR AS sub_premise_location, ukam_address_id
         FROM ({rows}) AS input(unique_id, address, ukam_address_id)
     """
-    prefix = "FLAT " if stage_kind == "exact_flat" else ""
     suffix = " TESTVILLE" if stage_kind == "peeled" else ""
-    source_address = f"{prefix}{source_number} TEST LANE{suffix}"
+    source_address = f"{source_number} TEST LANE{suffix}"
     messy = duck_con.sql(
         projection.format(
             rows=f"VALUES (1, '{source_address}', 90::BIGINT)", postcode="E8 1AA"
@@ -1448,3 +1496,53 @@ def test_deterministic_stripping_preserves_numeric_boundaries(
     assert results.select("resolved_canonical_id").fetchall()[0][0] == (
         1001 if include_exact_candidate else None
     )
+
+
+@pytest.mark.parametrize("stage", [ExactMatchStage, PeeledAddressStage])
+def test_compact_collision_blocks_literal_match(duck_con, rescue_data, stage):
+    source, canonical = rescue_data
+    source = source.filter("ukam_address_id = 6").select(
+        "* REPLACE ('ZZ1 1AB' AS postcode)"
+    )
+    assert not stage().find_matches(duck_con, "tie", source, canonical).fetchall()
+
+
+def test_peeled_suffix_guards(duck_con, locality_rows):
+    source = duck_con.sql(
+        locality_rows.format(
+            rows="""VALUES
+        (1, 'a', '14 TEST LANE WESTFIELD', 'ZZ1 1AA'),
+        (2, 'b', '15 TEST LANE FLAT', 'ZZ1 1AA'),
+        (3, 'c', '16 TEST LANE WESTFIELD', 'ZZ1 1AA')
+    """
+        )
+    )
+    canonical = duck_con.sql(
+        locality_rows.format(
+            rows="""VALUES
+        (10, 'x', '14 TESTLANE', 'ZZ1 1AA'),
+        (11, 'x', '14 TEST LANE', 'ZZ1 1AA'),
+        (20, 'y', '15 TEST LANE', 'ZZ1 1AA'),
+        (30, 'z', '16 TEST LANE', 'ZZ1 1AA'),
+        (31, 'q', '16 TEST LANE FLAT 2', 'ZZ1 1AA')
+    """
+        )
+    )
+    hits = PeeledAddressStage().find_matches(duck_con, "suffix", source, canonical)
+    result = hits.select("ukam_address_id, resolved_canonical_id, match_reason")
+    assert result.fetchall() == [(1, "x", MatchReason.PEELED_ADDRESS_SUFFIX.value)]
+
+
+@pytest.mark.parametrize("size, expected", [(3, 0), (4, 4)])
+def test_ending_changes_need_local_support(duck_con, locality_rows, size, expected):
+    def rows(ending):
+        query = f"""
+            SELECT i, i, '12 TEST ROAD {ending}', 'ZZ1 ' || i || 'AA'
+            FROM range({size}) t(i)
+        """
+        return duck_con.sql(locality_rows.format(rows=query))
+
+    hits = PeeledAddressStage().find_matches(
+        duck_con, "local", rows("WESTFIELD"), rows("EASTFIELD")
+    )
+    assert len(hits.fetchall()) == expected

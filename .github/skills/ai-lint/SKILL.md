@@ -19,7 +19,11 @@ do not restate them as findings.
 set -o pipefail
 uv run --locked --group linting ruff check uk_address_matcher tests benchmarking
 uv run --locked --group linting ruff format --check uk_address_matcher tests benchmarking
-uv run --locked --group model-training --group security pytest -o addopts="" --ignore=tests/labelling/test_browser_app.py
+if git diff --quiet "$BASE"...HEAD -- '*labelling*'; then
+    uv run --locked --group model-training --group security pytest -o addopts="" --ignore=tests/labelling
+else
+    RUN_LABELLING_BROWSER_TESTS=1 uv run --locked --group model-training --group security pytest -o addopts=""
+fi
 git diff --check "$BASE"...HEAD
 git diff --name-only -z --diff-filter=d "$BASE"...HEAD | xargs -0 -r uv run --locked --group security python dev_scripts/check_secrets.py --
 git diff --exit-code --name-only "$BASE"...HEAD -- benchmarking/.config.json
@@ -27,7 +31,8 @@ git log --no-merges --format=%s "$BASE"..HEAD | awk 'length > 72 || !/^(feat|fix
 ```
 
 Every command must exit 0; the last two print the offending path or commit
-subjects when they fail. The labelling workflow runs Chromium separately.
+subjects when they fail. Only labelling changes require Node.js
+and Playwright Chromium.
 
 ## 2. Judgement rules
 
