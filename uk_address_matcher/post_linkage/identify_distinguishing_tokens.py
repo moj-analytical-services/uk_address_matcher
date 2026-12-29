@@ -6,6 +6,9 @@ from duckdb import DuckDBPyConnection, DuckDBPyRelation
 
 from uk_address_matcher.cleaning.address_vocabulary import _ADDRESS_VOCABULARY as vocab
 from uk_address_matcher.cleaning.steps.token_parsing import _guarded_premise_name_sql
+from uk_address_matcher.post_linkage.distinguishing_features.context import (
+    contextual_evidence,
+)
 from uk_address_matcher.post_linkage.distinguishing_features.numeric_range import (
     NumericRangeRerankerConfig,
     build_numeric_range_candidate_pool,
@@ -1750,3 +1753,24 @@ def improve_predictions_using_distinguishing_tokens(
         df_addresses_to_search_within=df_addresses_to_search_within,
         _projection="full",
     )
+
+
+def _contextual_reranking_features(
+    con: DuckDBPyConnection,
+    shortlist: DuckDBPyRelation,
+    first_pass: DuckDBPyRelation,
+    *,
+    prediction_floor: float,
+) -> DuckDBPyRelation:
+    """Use frozen first-pass support, leaving unreported rows without support."""
+    candidates = con.sql(f"""
+        SELECT b.ukam_address_id_r AS input_id, b.unique_id_l AS property_id,
+            b.candidate_rank AS original_rank, b.match_weight AS weight,
+            b.address_concat_r AS source_text,
+            p.support
+        FROM ({shortlist.sql_query()}) b
+        LEFT JOIN ({first_pass.sql_query()}) p
+            ON b.ukam_address_id_r = p.id AND b.unique_id_l = p.emitted
+        WHERE b.candidate_rank <= 3
+    """)
+    return contextual_evidence(con, candidates, prediction_floor)
