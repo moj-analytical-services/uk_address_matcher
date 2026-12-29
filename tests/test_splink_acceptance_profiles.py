@@ -22,7 +22,6 @@ def test_public_api_is_focused_and_keyword_only() -> None:
     assert list(parameters) == [
         "acceptance_profile",
         "minimum_match_confidence",
-        "minimum_match_weight",
         "custom_splink_settings",
         "retain_intermediate_calculation_columns",
         "rerank_candidates",
@@ -100,7 +99,7 @@ def test_numericless_source_context_requires_cleaned_numeric_tokens() -> None:
     ("weight_floor", "expected_ids"),
     [(10, [2, 3, 4]), (10.7, [1, 2, 3, 4])],
 )
-def test_balanced_third_contender_uses_caller_thresholds(
+def test_balanced_third_contender_respects_weight_floor(
     weight_floor: float, expected_ids: list[int]
 ) -> None:
     with duckdb.connect() as con:
@@ -409,7 +408,8 @@ def test_learned_profiles_preserve_physical_winners_across_execution_modes() -> 
         limited, _ = run(SplinkStage(minimum_match_confidence=threshold))
         assert limited[1] == balanced[1]
         assert all(row[-1] is None or row[-1] >= threshold for row in limited)
-        rejected, _ = run(SplinkStage(minimum_match_confidence=1))
+        rejected, rejected_shortlist = run(SplinkStage(minimum_match_confidence=1))
+        assert rejected_shortlist == shortlist
         assert all(row[2] is None and row[-1] is None for row in rejected)
         assert run(SplinkStage(retain_intermediate_calculation_columns=True)) == (
             balanced,
@@ -425,9 +425,6 @@ def test_learned_profiles_preserve_physical_winners_across_execution_modes() -> 
         assert [row for row in precision if row[2] is not None] == [
             row for row in balanced if row in precision and row[2] is not None
         ]
-        strict, strict_shortlist = run(SplinkStage(minimum_match_weight=100))
-        assert strict_shortlist == shortlist
-        assert all(row[2] is None for row in strict)
 
 
 @pytest.mark.model_training

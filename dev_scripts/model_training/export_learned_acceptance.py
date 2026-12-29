@@ -82,7 +82,7 @@ def export_features(
                 con,
                 best,
                 source,
-                stage.minimum_match_weight,
+                stage._improve_threshold_match_weight,
                 profile="balanced",
             )
             cases = con.sql(f"""

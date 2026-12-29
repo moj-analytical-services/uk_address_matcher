@@ -67,7 +67,10 @@ The examples below use the fictional London datasets from `ukam_datasets`, which
         con=con,
     )
     with matcher.match() as result:
-        print(result.matches().limit(5).to_df().to_markdown(index=False))
+        rows = result.matches().select(
+            "address_id, canonical_address_id, match_reason, match_confidence"
+        )
+        print(rows.limit(5).to_df().to_markdown(index=False))
     con.close()
     ```
 
@@ -110,7 +113,10 @@ The examples below use the fictional London datasets from `ukam_datasets`, which
         print(f"  {f}")
     print()
     with matcher.match() as result:
-        print(result.matches().limit(5).to_df().to_markdown(index=False))
+        rows = result.matches().select(
+            "address_id, canonical_address_id, match_reason, match_confidence"
+        )
+        print(rows.limit(5).to_df().to_markdown(index=False))
     con.close()
     ```
 
@@ -127,13 +133,15 @@ The examples below use the fictional London datasets from `ukam_datasets`, which
 
 | Property / method | Returns |
 |-------------------|---------|
-| `.matches()` | Every input row, with `address_id`, `canonical_address_id`, both UKAM row keys, `match_reason`, and more. |
+| `.matches()` | Every input row, with `address_id`, `canonical_address_id`, both UKAM row keys, `match_reason` and the [confidence score](choosing_a_matching_threshold.md) for scored matches. |
 | `.matches(include_unmatched=False)` | Successful matches only. |
 | `.matches(include_unmatched=False, all_columns=True)` | Successful matches with additional diagnostics. |
 | `.match_metrics()` | Match-reason breakdown with counts and percentages. |
 | `.accuracy_analysis()` | Threshold-based accuracy analysis from labelled data (requires `ukam_label` in messy input). |
 | `.join_input_columns(canonical=..., messy=...)` | Match results with explicitly selected input fields and optional aliases. |
 | `.close()` | Release tables retained by this result, leaving the connection open. |
+
+In the examples above, only Splink matches have a `match_confidence` score. Exact matches and unmatched addresses have no score.
 
 `include_unmatched` selects rows; `all_columns` selects columns. Neither changes
 the underlying results, metrics or accuracy analysis. Unmatched rows have null
@@ -211,15 +219,18 @@ supported for matching, not for labelling-bundle export.
             ExactMatchStage(),
             PeeledAddressStage(),
             UniqueTrigramStage(),
-            SplinkStage(minimum_match_weight=20.0),
+            SplinkStage(minimum_match_confidence=0.95),
         ],
     )
     ```
 
-    Use `AddressMatcher.available_stages()` to discover registered stage classes. See [Choosing a matching threshold](choosing_a_matching_threshold.md) and [Optimising accuracy](optimising_accuracy.md) for further accuracy advice. The [API reference](api_reference.md) covers the main API docs.
+    Here, Splink only returns matches with a [confidence score](choosing_a_matching_threshold.md) of 0.95 or above. Use `SplinkStage()` for the default settings.
+
+    Use `AddressMatcher.available_stages()` to discover registered stages. See [Optimising accuracy](optimising_accuracy.md) and the [API reference](api_reference.md) for details.
 
 ## Using labelled data
 
 If you know the correct match for each address, add a `ukam_label` column to
-your messy data. It propagates through to results, enabling accuracy analysis
-with `MatchResult.accuracy_analysis()`.
+your messy data. Compare `canonical_address_id` with `ukam_label` to check the
+precision and recall of your chosen [confidence threshold](choosing_a_matching_threshold.md).
+`MatchResult.accuracy_analysis()` groups results by Splink weight, which uses a different scale.

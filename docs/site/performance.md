@@ -35,6 +35,8 @@ In this section, we set out `uk_address_matcher`'s accuracy against these labell
 The results and operating-point curves below are from the
 [v2.0.0.dev3 release validation](https://github.com/moj-analytical-services/uk_address_matcher/blob/build/ukam_2.0/docs/runtime/v2.0.0.dev3/report.md).
 
+MW10 and MW20 refer to the match weights used in that release. The scripts below use the current `SplinkStage()` defaults. For results on the 0 to 1 confidence scale, see [Choosing a matching threshold](choosing_a_matching_threshold.md#precision-and-recall).
+
 For each benchmark, note that we:
 
 - Filter out rows from the messy dataset where the labelled UPRN does not exist
@@ -96,7 +98,7 @@ result = AddressMatcher(
     stages=[
         ExactMatchStage(True),
         PeeledAddressStage(),
-        SplinkStage(acceptance_profile="balanced", minimum_match_weight=10),
+        SplinkStage(),
     ],
 ).match()
 result.accuracy_analysis(output_type="table", add_metrics=["f1"])
@@ -104,7 +106,7 @@ result.accuracy_analysis(output_type="table", add_metrics=["f1"])
 
 </details>
 
-It achieves:
+Results from v2.0.0.dev3
 
 - MW10: **99.80% precision and 99.69% recall**
 - MW20: **99.86% precision and 98.79% recall**
@@ -172,7 +174,7 @@ result = AddressMatcher(
     stages=[
         ExactMatchStage(True),
         PeeledAddressStage(),
-        SplinkStage(acceptance_profile="balanced", minimum_match_weight=10),
+        SplinkStage(),
     ],
 ).match()
 result.accuracy_analysis(output_type="table", add_metrics=["f1"])
@@ -180,7 +182,7 @@ result.accuracy_analysis(output_type="table", add_metrics=["f1"])
 
 </details>
 
-It achieves:
+Results from v2.0.0.dev3
 
 - MW10: **99.65% precision and 86.70% recall**
 - MW20: **99.89% precision and 66.89% recall**
@@ -268,7 +270,7 @@ result = AddressMatcher(
     stages=[
         ExactMatchStage(True),
         PeeledAddressStage(),
-        SplinkStage(acceptance_profile="balanced", minimum_match_weight=10),
+        SplinkStage(),
     ],
 ).match()
 result.accuracy_analysis(output_type="table", add_metrics=["f1"])
@@ -276,7 +278,7 @@ result.accuracy_analysis(output_type="table", add_metrics=["f1"])
 
 </details>
 
-It achieves:
+Results from v2.0.0.dev3
 
 - MW10: **96.63% precision and 88.38% recall**
 - MW20: **97.68% precision and 81.79% recall**
@@ -343,7 +345,7 @@ result = AddressMatcher(
     stages=[
         ExactMatchStage(True),
         PeeledAddressStage(),
-        SplinkStage(acceptance_profile="balanced", minimum_match_weight=10),
+        SplinkStage(),
     ],
 ).match()
 result.accuracy_analysis(output_type="table", add_metrics=["f1"])
@@ -351,7 +353,7 @@ result.accuracy_analysis(output_type="table", add_metrics=["f1"])
 
 </details>
 
-It achieves:
+Results from v2.0.0.dev3
 
 - MW10: **99.38% precision and 98.35% recall**
 - MW20: **99.60% precision and 96.46% recall**
@@ -418,7 +420,7 @@ result = AddressMatcher(
     stages=[
         ExactMatchStage(True),
         PeeledAddressStage(),
-        SplinkStage(acceptance_profile="balanced", minimum_match_weight=10),
+        SplinkStage(),
     ],
 ).match()
 result.accuracy_analysis(output_type="table", add_metrics=["f1"])
@@ -426,7 +428,7 @@ result.accuracy_analysis(output_type="table", add_metrics=["f1"])
 
 </details>
 
-It achieves:
+Results from v2.0.0.dev3
 
 - MW10: **99.30% precision and 98.43% recall**
 - MW20: **99.51% precision and 97.54% recall**

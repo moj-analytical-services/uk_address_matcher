@@ -88,9 +88,9 @@ con.close()
 
 Selected output columns:
 
-| address_id | canonical_address_id | original_address_concat | original_address_concat_canonical | match_reason | match_weight | distinguishability |
-|----------|------------------------|-------------------------|-----------------------------------|--------------|--------------|--------------------|
-| m_1 | c_2 | Flat A Example Court, 10 Demo Road, Townton | Flat A, 10 Demo Road, Townton | splink: probabilistic match | 13.5885 | 11.5033 |
+| address_id | canonical_address_id | original_address_concat | original_address_concat_canonical | match_reason | match_confidence |
+|----------|------------------------|-------------------------|-----------------------------------|--------------|-----------------:|
+| m_1 | c_2 | Flat A Example Court, 10 Demo Road, Townton | Flat A, 10 Demo Road, Townton | splink: probabilistic match | 0.9938 |
 
 Default results also include both per-run UKAM row keys. Use
 `matches(include_unmatched=False)` for successful matches only. See

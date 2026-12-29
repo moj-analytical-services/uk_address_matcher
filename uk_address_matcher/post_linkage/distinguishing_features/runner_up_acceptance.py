@@ -57,11 +57,11 @@ def _accept_shortlist(
     con: duckdb.DuckDBPyConnection,
     shortlist: duckdb.DuckDBPyRelation,
     source: duckdb.DuckDBPyRelation,
-    minimum_match_weight: float,
+    weight_floor: float,
     *,
     profile: str | None,
 ) -> duckdb.DuckDBPyRelation:
-    ordinary_filter = _acceptance_filter_sql(profile, minimum_match_weight)
+    ordinary_filter = _acceptance_filter_sql(profile, weight_floor)
     third_weight = "NULL"
     if profile == "balanced":
         third_weight = """
@@ -76,7 +76,7 @@ def _accept_shortlist(
                 UPPER(REPLACE(NULLIF(best.postcode_l, ''), ' ', '')) AS candidate_key,
                 {third_weight} AS third_weight,
                 CASE WHEN source.is_numericless AND best.candidate_rank = 1
-                          AND third_weight >= {minimum_match_weight}
+                          AND third_weight >= {weight_floor}
                      THEN best.distinguishability - 0.5 * LOG2(
                          1 + POW(2, third_weight -
                              (best.match_weight - best.distinguishability))
@@ -169,15 +169,15 @@ def _contextual_eligibility(
     con: duckdb.DuckDBPyConnection,
     shortlist: duckdb.DuckDBPyRelation,
     source: duckdb.DuckDBPyRelation,
-    minimum_match_weight: float,
+    weight_floor: float,
 ) -> duckdb.DuckDBPyRelation:
     """Apply the weight floor and premise checks to both candidates."""
     alternate = shortlist.project(
         "* REPLACE (IF(candidate_rank = 2, 1, 2) AS candidate_rank)"
     )
-    allowed = _accept_shortlist(
-        con, shortlist, source, minimum_match_weight, profile=None
-    ).union(_accept_shortlist(con, alternate, source, minimum_match_weight, profile=None))
+    allowed = _accept_shortlist(con, shortlist, source, weight_floor, profile=None).union(
+        _accept_shortlist(con, alternate, source, weight_floor, profile=None)
+    )
     return con.sql(f"""
         SELECT b.ukam_address_id_r AS input_id, b.candidate_rank AS original_rank,
             a.unique_id_l IS NOT NULL AS allowed

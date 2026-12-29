@@ -1,16 +1,27 @@
 # Choosing a matching threshold
 
-Start with **balanced** to match more addresses. Choose **precision** if a wrong match costs more than leaving an address unmatched.
+## What does match confidence mean?
 
-With the bundled Splink model and reranking enabled, `match_confidence` ranges from 0 to 1. Higher scores indicate stronger support for the chosen match.
+`match_confidence` is a score from 0 to 1 for the property Splink has chosen. A higher score means the evidence points more strongly to that property. A close alternative can lower the score even when the address looks like a good match.
+
+With the default Splink model and reranking enabled, you can set the lowest score you will accept.
 
 ```python
 from uk_address_matcher import SplinkStage
 
-stage = SplinkStage(acceptance_profile="balanced", minimum_match_confidence=0.95)
+stage = SplinkStage(minimum_match_confidence=0.95)
 ```
 
-This keeps Splink matches scoring 0.95 or above. The minimum can remove a match but cannot change the winner or affect earlier stages. Omit it to use the profile alone.
+This keeps Splink matches scoring **0.95 or above**. A lower score leaves the address unmatched. The threshold never changes the chosen property or affects matches made by earlier stages.
+
+## Balanced and precision modes
+
+Splink offers two ways to decide which matches to keep. You can use either without setting a minimum confidence.
+
+- **Balanced** is the default. Use `SplinkStage()` when you want to match more addresses and can review uncertain results.
+- **Precision** keeps a stricter subset of the same matches. Use `SplinkStage(acceptance_profile="precision")` when a wrong match costs more than leaving an address unmatched.
+
+In either mode, `minimum_match_confidence` filters the matches that the mode accepts.
 
 ## Precision and recall
 
@@ -18,7 +29,7 @@ This keeps Splink matches scoring 0.95 or above. The minimum can remove a match 
 
 We replayed Splink shortlists for 133,971 labelled residential addresses in Aberdeenshire, Cornwall and Rhondda. For each council, we fitted and calibrated the contextual model on the other two.
 
-| Minimum | Balanced<br>Precision | Balanced<br>Recall | Precision mode<br>Precision | Precision mode<br>Recall |
+| Minimum confidence | Balanced<br>Precision | Balanced<br>Recall | Precision mode<br>Precision | Precision mode<br>Recall |
 |---|---:|---:|---:|---:|
 | None | 98.68% | 97.24% | 99.50% | 94.15% |
 | 0.80 | 99.16% | 96.26% | 99.50% | 94.14% |
@@ -29,4 +40,4 @@ We replayed Splink shortlists for 133,971 labelled residential addresses in Aber
 | 0.98 | 99.67% | 88.71% | 99.67% | 88.71% |
 | 0.99 | 99.78% | 80.15% | 99.78% | 80.15% |
 
-Raising the balanced minimum from 0.95 to 0.99 gained 0.23 percentage points of precision but lost 13.19 points of recall. Check the trade-off on [a labelled sample of your own data](get_started.md#using-labelled-data).
+In balanced mode, raising the minimum confidence from 0.95 to 0.99 gained 0.23 percentage points of precision but lost 13.19 points of recall. Check the trade-off on [a labelled sample of your own data](get_started.md#using-labelled-data).

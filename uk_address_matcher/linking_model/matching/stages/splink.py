@@ -68,18 +68,14 @@ def _materialise_splink_table(
 class SplinkStage(MatchingStage):
     """Probabilistic matching stage built on Splink.
 
-    With the bundled model and reranking, higher ``match_confidence``
-    indicates stronger support for the selected property.
+    With the bundled model and reranking, ``match_confidence`` ranges from
+    0 to 1. Higher scores mean stronger support for the chosen property.
 
     Args:
-        acceptance_profile: Sets the cut-off for accepting the top candidate
-            after reranking. ``"balanced"`` is tuned for F1 (balancing precision
-            and recall); ``"precision"`` prioritises fewer false matches. With
-            the bundled model and reranking enabled, precision reports a subset
-            of balanced matches.
+        acceptance_profile: ``"balanced"`` (default) aims to match more addresses.
+            ``"precision"`` applies stricter checks to reduce incorrect matches.
         minimum_match_confidence: Optional inclusive minimum from 0 to 1
             applied after the profile. Requires the bundled model and reranking.
-        minimum_match_weight: Minimum ``match_weight`` required after reranking.
         custom_splink_settings: Optional custom Splink settings. Character
             retrieval is disabled so the custom blocking rules are respected.
             Use ``None`` for the bundled model.
@@ -91,7 +87,6 @@ class SplinkStage(MatchingStage):
 
     acceptance_profile: Literal["balanced", "precision"] = "balanced"
     minimum_match_confidence: float | None = None
-    minimum_match_weight: float = -20.0
     custom_splink_settings: SettingsCreator | None = field(default=None, repr=False)
     retain_intermediate_calculation_columns: bool = False
     rerank_candidates: bool = True
@@ -354,7 +349,7 @@ class SplinkStage(MatchingStage):
                 con,
                 best,
                 source_context,
-                self.minimum_match_weight,
+                self._improve_threshold_match_weight,
                 profile="balanced" if self._uses_confidence else self.acceptance_profile,
             )
             if self._uses_confidence:
@@ -376,7 +371,7 @@ class SplinkStage(MatchingStage):
                     con,
                     best,
                     source_context,
-                    self.minimum_match_weight,
+                    self._improve_threshold_match_weight,
                 )
                 accepted = _apply_contextual_acceptance(
                     con,

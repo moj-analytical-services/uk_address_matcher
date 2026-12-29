@@ -546,10 +546,7 @@ def test_splink_stage_materialises_adjusted_scores_for_acceptance(
                 ('m1', 'FLAT 2B SILVER WOOD COTTAGE PINE LANE', 'AB1 2CD')
             ) AS addresses(unique_id, address_concat, postcode)
         """)
-        stage = SplinkStage(
-            minimum_match_weight=-50,
-            retain_intermediate_calculation_columns=retain_diagnostics,
-        )
+        stage = SplinkStage(retain_intermediate_calculation_columns=retain_diagnostics)
         stage._use_relation_marker_reranker = relation_markers
         matched = AddressMatcher(
             canonical_addresses=canonical,
@@ -664,10 +661,7 @@ def test_numericless_flag_is_internal_to_cleaned_messy_data() -> None:
                 is_numericless
             )
         """)
-        stage = SplinkStage(
-            minimum_match_weight=-50,
-            retain_intermediate_calculation_columns=True,
-        )
+        stage = SplinkStage(retain_intermediate_calculation_columns=True)
         stage._include_full_postcode_block = True
         stage._include_outside_postcode_block = False
         matcher = AddressMatcher(

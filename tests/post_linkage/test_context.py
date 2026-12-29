@@ -227,7 +227,7 @@ def test_context_reports_keep_the_selected_alias_and_respect_abstentions() -> No
             prediction_floor=stage._predict_threshold_match_weight,
         )
         eligibility = _contextual_eligibility(
-            con, shortlist, source, stage.minimum_match_weight
+            con, shortlist, source, stage._improve_threshold_match_weight
         )
         scored = con.sql(f"""
             SELECT f.*, g.allowed, CASE
