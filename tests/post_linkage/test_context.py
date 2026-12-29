@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import duckdb
+import pytest
 
 from uk_address_matcher.post_linkage.identify_distinguishing_tokens import (
+    _contextual_decisions,
     _contextual_reranking_features,
 )
 
@@ -123,3 +125,45 @@ def test_repeated_and_contradictory_votes_do_not_supply_a_fiftieth_property() ->
     assert rows[-1]["input_id"] == 53
     assert rows[-1]["postcode_agrees"] is None
     assert not rows[-1]["use_postcode_model"]
+
+
+def test_reporting_chooses_once_then_applies_each_policy() -> None:
+    with duckdb.connect() as con:
+        scored = con.sql("""
+            SELECT * FROM (VALUES
+                (1, 1,  8, 0.95, 0, true,  0.80),
+                (1, 2,  7, 0.95, 0, true,  0.93),
+                (2, 1,  8, 0.95, 0, true,  0.50),
+                (2, 2,  7, 0.95, 0, true,  0.50),
+                (3, 1,  8, 0.95, 1, true,  0.93999),
+                (4, 1, -3, NULL, 0, true,  0.940),
+                (4, 2, -4, NULL, 0, true,  0.99),
+                (5, 1, 20, 0.98, 0, false, 0.99),
+                (5, 2, -4, 0.98, 0, true,  0.99),
+                (6, 1, 20, 0.98, 0, true,  0.49999)
+            ) t(input_id, original_rank, weight, support, rival_count, allowed,
+                selection_score)
+        """)
+        decisions = _contextual_decisions(con, scored).order("input_id")
+        assert decisions.project(
+            "input_id, winning_rank, report_balanced, report_precision"
+        ).fetchall() == [
+            (1, 2, True, False),
+            (2, 1, True, True),
+            (3, 1, True, False),
+            (4, 1, True, True),
+            (5, None, False, False),
+            (6, 1, False, False),
+        ]
+
+
+@pytest.mark.parametrize("score", ["NULL::DOUBLE", "'NaN'::DOUBLE", "-0.01", "1.01"])
+def test_invalid_context_score_cannot_trigger_fallback(score: str) -> None:
+    with duckdb.connect() as con:
+        scored = con.sql(f"""
+            SELECT 1 AS input_id, 1 AS original_rank, 9 AS weight,
+                0.99 AS support, 0 AS rival_count, true AS allowed,
+                {score} AS selection_score
+        """)
+        with pytest.raises(duckdb.Error, match="invalid contextual score"):
+            _contextual_decisions(con, scored).fetchall()
