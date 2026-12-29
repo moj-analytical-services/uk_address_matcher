@@ -17,18 +17,14 @@ def _relation(con: duckdb.DuckDBPyConnection, records: list[dict[str, str]]):
 
 
 def test_labelling_manifest_uses_new_acceptance_names() -> None:
-    stage = SplinkStage(
-        acceptance_profile="balanced",
-        minimum_match_weight=10,
-        minimum_distinguishability=1,
-        rerank_candidates=False,
-    )
+    stage = SplinkStage(acceptance_profile="precision", minimum_match_confidence=0.95)
     configuration = _splink_configuration(type("Result", (), {"_splink_stage": stage})())
 
-    assert configuration["acceptance_profile"] == "balanced"
-    assert configuration["minimum_match_weight"] == 10
-    assert configuration["minimum_distinguishability"] == 1
-    assert configuration["rerank_candidates"] is False
+    assert configuration["acceptance_profile"] == "precision"
+    assert configuration["minimum_match_confidence"] == 0.95
+    assert "minimum_match_weight" not in configuration
+    assert "minimum_distinguishability" not in configuration
+    assert configuration["rerank_candidates"] is True
     assert "numericless_acceptance" not in configuration
     assert "final_match_weight_threshold" not in configuration
     assert "final_distinguishability_threshold" not in configuration
@@ -199,10 +195,7 @@ def test_exports_reranked_splink_candidates(tmp_path):
         ],
     )
 
-    splink_stage = SplinkStage(
-        minimum_match_weight=-50,
-        minimum_distinguishability=None,
-    )
+    splink_stage = SplinkStage()
     splink_stage._predict_threshold_match_weight = -50
     splink_stage._improve_threshold_match_weight = -50
     splink_stage._use_relation_marker_reranker = True

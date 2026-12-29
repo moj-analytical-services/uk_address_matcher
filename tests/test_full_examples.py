@@ -64,12 +64,7 @@ def test_example_analysis_outputs_render_on_dummy_data():
         canonical_addresses=canonical_rel,
         addresses_to_match=messy_rel,
         con=con,
-        stages=[
-            ExactMatchStage(),
-            SplinkStage(
-                minimum_match_weight=10,
-            ),
-        ],
+        stages=[ExactMatchStage(), SplinkStage()],
     )
 
     match_result = matcher.match()
