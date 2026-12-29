@@ -148,33 +148,13 @@ precision-recall chart before treating it as standard policy.
 
 ## Optimising match stages
 
-`uk_address_matcher` uses an 'ensemble' methodology, whereby it sequentially applies a number of  matching strategies called 'stages'.
+[How matching works](how_matching_works.md) shows what each stage checks. A match
+is final, so try the optional stages on labelled data before putting them ahead
+of Splink. Check how many extra correct matches you gain and how often an
+earlier stage overrides a correct Splink match.
 
-Stages run in order. Once a record is matched by one stage, later stages do not revisit it.  The results contain a column indicating which stage produced the match.
-
-As a result they are intended to be ordered from highest precision to lowest precision.  For example, the first stage is usually the `ExactMatchStage`, since it makes sense to find all exact matches (full address string and postcode) prior to applying any more sophisticated/fuzzy matching strategies.
-
-
-### Matching stages
-
-The available stages are as follows:
-
-| Stage | Type | What it is good at | Accuracy implication |
-|---|---|---|---|
-| `ExactMatchStage` | Deterministic | Cleaned address text is already the same on both sides | Very high precision, should usually run first |
-| `PeeledAddressStage` | Deterministic | One side has extra trailing locality words such as `LONDON` or `HACKNEY` | High precision, useful before probabilistic matching |
-| `UniqueTrigramStage` | Deterministic | A distinctive phrase identifies one canonical address within the postcode | High precision, removes clear fuzzy cases before Splink |
-| `SplinkStage` | Scored | Typos, abbreviations, partial matches, and other fuzzy cases | Precision and recall depend on threshold choice |
-
-
-##### Summary recommendation
-
-You almost always want to use the `ExactMatchStage`.  The `PeeledAddressStage` and `UniqueTrigramStage` produce high, but not perfect precision (i.e. there's a chance of a small number of false positives).
-
-You almost always want to use the `SplinkStage` last, to attempt to find any matches missed by the previous stages.  In some cases, it may produce higher accuracy than the `PeeledAddressStage` and `UniqueTrigramStage`, which is why you do not always want to use these stages.
-
-
-
+This example runs all four stages and applies a confidence minimum to Splink
+matches only.
 
 ```python
 from uk_address_matcher import (
@@ -193,7 +173,7 @@ matcher = AddressMatcher(
         ExactMatchStage(),
         PeeledAddressStage(),
         UniqueTrigramStage(),
-        SplinkStage(),
+        SplinkStage(minimum_match_confidence=0.95),
     ],
 )
 ```
