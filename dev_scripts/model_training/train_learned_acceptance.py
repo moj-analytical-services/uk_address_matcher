@@ -14,7 +14,7 @@ from sklearn.ensemble import HistGradientBoostingClassifier
 from uk_address_matcher.sql_pipeline.helpers import _quote_identifier
 
 
-def _model_sql(model: HistGradientBoostingClassifier) -> str:
+def _logit_sql(model: HistGradientBoostingClassifier) -> str:
     def tree_sql(nodes: np.ndarray, index: int) -> str:
         node = nodes[index]
         if node["is_leaf"]:
@@ -36,11 +36,14 @@ def _model_sql(model: HistGradientBoostingClassifier) -> str:
         f"+ {tree_sql(predictors[0].nodes, 0)}::double"
         for predictors in model._predictors
     )
-    # The fitted target is a wrong winner; this is the probability of class zero.
     baseline = float(model._baseline_prediction[0, 0])
+    return f"{baseline}::double\n{terms}"
+
+
+def _model_sql(model: HistGradientBoostingClassifier) -> str:
+    # The fitted target is a wrong winner; this is the probability of class zero.
     return (
-        f"SELECT id,\n1.0/(1.0+exp({baseline}::double\n{terms}))"
-        " AS support FROM ukam_features;\n"
+        f"SELECT id,\n1.0/(1.0+exp({_logit_sql(model)})) AS support FROM ukam_features;\n"
     )
 
 
