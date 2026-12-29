@@ -178,33 +178,11 @@ matcher = AddressMatcher(
 )
 ```
 
-## Tuning the Splink stage
-
-For guidance on choosing Splink thresholds, see [here](choosing_a_matching_threshold.md).
-
 ### Balanced vs precision modes
 
-Choose a profile based on which is more costly for your data: leaving an
-address unmatched or reporting it against the wrong property.
+The example above uses the default balanced mode. To reduce incorrect matches, use `SplinkStage(acceptance_profile="precision")`. You can also set `minimum_match_confidence` in either mode.
 
-- **Balanced** (`"balanced"`, the default) matches more addresses. Start here
-  if you want broad coverage and can review questionable matches.
-- **Precision** (`"precision"`) aims to return fewer wrong matches. Choose it
-  when a wrong match is more costly, and expect more addresses to be left
-  unmatched.
-
-```python
-SplinkStage(acceptance_profile="precision")
-```
-
-With the bundled model, precision can leave an address unmatched that
-balanced would match, but it never substitutes a different property.
-Matches already made by earlier stages are unaffected.
-
-Balanced can also accept a previously rejected first choice when an extra
-organisation name precedes a complete, unique commercial or worship address
-at the same postcode. This requires OS classification data and a strong lead
-over the runner-up. It does not change the candidate ranking or match weight.
+See [Choosing a matching threshold](choosing_a_matching_threshold.md) to compare precision and recall at different confidence scores.
 
 ## Stage API docs
 

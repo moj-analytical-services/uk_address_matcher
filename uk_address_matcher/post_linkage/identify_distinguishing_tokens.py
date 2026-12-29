@@ -394,7 +394,7 @@ def _improve_predictions_using_distinguishing_tokens(
         range_projection = ""
         range_adjustment_sql = ""
         token_adjustment_alias = "mw_adjustment"
-        range_source_column_names: list[str] = []
+        range_source_column_names: tuple[str, ...] = ()
         if numeric_range_reranker is not None:
             reranked = build_numeric_range_candidate_pool(
                 con,
@@ -404,35 +404,13 @@ def _improve_predictions_using_distinguishing_tokens(
                 numeric_candidate_slots=(numeric_range_reranker.numeric_candidate_slots),
                 numeric_search_depth=numeric_range_reranker.numeric_search_depth,
             )
-            range_intermediate_columns = """
-                candidate.legacy_numeric_bits,
-                candidate.numeric_range_relationship,
-                candidate.numeric_range_guard_passed,
-                candidate.numeric_range_guard_reason,
-                candidate.numeric_range_base_bits,
-                candidate.numeric_range_tf_bits,
-                candidate.numeric_range_adjustment,
-            """
-            range_projection = """
-            legacy_numeric_bits,
-            numeric_range_relationship,
-            numeric_range_guard_passed,
-            numeric_range_guard_reason,
-            numeric_range_base_bits,
-            numeric_range_tf_bits,
-            numeric_range_adjustment,
-            """
+            range_source_column_names = numeric_range_reranker.audit_columns
+            range_intermediate_columns = "".join(
+                f"candidate.{name}, " for name in range_source_column_names
+            )
+            range_projection = ", ".join(range_source_column_names) + ","
             range_adjustment_sql = " + numeric_range_adjustment"
             token_adjustment_alias = "distinguishing_token_adjustment"
-            range_source_column_names = [
-                "legacy_numeric_bits",
-                "numeric_range_relationship",
-                "numeric_range_guard_passed",
-                "numeric_range_guard_reason",
-                "numeric_range_base_bits",
-                "numeric_range_tf_bits",
-                "numeric_range_adjustment",
-            ]
         else:
             con.sql(f"""
                 SELECT *
@@ -1758,3 +1736,63 @@ def improve_predictions_using_distinguishing_tokens(
         df_addresses_to_search_within=df_addresses_to_search_within,
         _projection="full",
     )
+
+
+def _relative_support_replay(
+    con: DuckDBPyConnection, candidates: DuckDBPyRelation, model_sql: str
+) -> DuckDBPyRelation:
+    """Replay a fitted lexical model on distinct pairs using its own retrieval gaps."""
+    return con.sql(f"""
+        WITH candidate_evidence AS NOT MATERIALIZED ({candidates.sql_query()}),
+        eligible AS (
+            SELECT pair_id,
+                coalesce(max(lexical_score) FILTER (candidate_rank = 1)
+                    OVER rival, -1) AS rival_score,
+                coalesce(max(leader_edge) FILTER (candidate_rank = 1)
+                    OVER rival, -1) AS rival_edge,
+                coalesce(max(trigram_fit) FILTER (candidate_rank = 1)
+                    OVER rival, -1) AS rival_trigram,
+                trigram_fit - coalesce(max(trigram_fit) OVER rival, -1) AS trigram_gap,
+                coverage - coalesce(max(coverage) OVER rival, -1) AS coverage_gap,
+                premise_fit - coalesce(max(premise_fit) OVER rival, -1) AS premise_gap
+            FROM candidate_evidence
+            WINDOW rival AS (
+                PARTITION BY uprn ORDER BY description_key
+                ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP
+            )
+            QUALIFY candidate_rank <= 2 OR lexical_gap <= 0.35
+        ), predictions AS (
+            SELECT source_key, uprn, candidate_rank, marked, ({model_sql}) AS raw_score
+            FROM candidate_evidence JOIN eligible USING (pair_id)
+        ), scored AS MATERIALIZED (
+            SELECT DISTINCT source_key, uprn, candidate_rank, marked,
+                CASE WHEN isfinite(raw_score) AND raw_score BETWEEN 0 AND 1
+                     THEN least(0.9999, greatest(0.0001, raw_score))
+                     ELSE error('Invalid support in lexical replay') END AS support
+            FROM predictions
+        ), claims AS (
+            SELECT *, support / (0.08 + sum(support) OVER (PARTITION BY source_key)
+                - support) AS claim
+            FROM scored
+        ), discounted AS (
+            SELECT *, support * (0.05 + 0.95 /
+                (1 + sum(claim) OVER (PARTITION BY uprn) - claim)) AS available
+            FROM claims
+        ), relative AS (
+            SELECT *, available / (0.08 + sum(available) OVER (PARTITION BY source_key))
+                AS share
+            FROM discounted
+        ), winners AS (
+            SELECT source_key, uprn, marked,
+                CASE WHEN marked THEN 0.5 * (support + share)
+                     ELSE 0.25 * support + 0.75 * share END AS score
+            FROM relative
+            QUALIFY row_number() OVER (
+                PARTITION BY source_key ORDER BY score DESC, candidate_rank, uprn
+            ) = 1
+        )
+        SELECT source_key, uprn, score,
+            score >= IF(marked, 0.500, 0.515) AS balanced,
+            score >= IF(marked, 0.912, 0.891) AS precision_mode
+        FROM winners
+    """)
