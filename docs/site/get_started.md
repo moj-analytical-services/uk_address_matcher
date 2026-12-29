@@ -41,6 +41,8 @@ or a prepared-folder path; this does not add canonical dictionary input.
 
 ## Choose whether to pre-process your canonical dataset
 
+See [Configuring the matcher](configuring_the_matcher.md) for help choosing a run mode and deciding which Splink matches to accept.
+
 If you're linking to a small canonical dataset (of say, less than 500,000 rows), then it's simplest to process the data on-the-fly.
 
 If you're linking to a large canonical dataset (for example, national-scale NGD), then we recommend a one-time pre-processing step. It computes reusable datasets (indices and feature tables) once, so subsequent matching runs are fast.
