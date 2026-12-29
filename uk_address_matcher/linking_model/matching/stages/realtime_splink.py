@@ -43,25 +43,28 @@ def _prediction_sql(retained: tuple[str, ...], rerank: bool) -> str:
     predictions = ", ".join(
         f"{step['output_table_name']} AS ({step['sql']})" for step in steps
     )
-    # A single join preserves per-input blocking even when several requests share
-    # a candidate. Use the model's cross-postcode numeric contradiction guard.
+    # Let DuckDB hash each blocking key. The postcode block owns overlaps,
+    # including repeated hits on the same property through different tokens.
     rule = next(
         rule["blocking_rule"]
         for rule in model["blocking_rules_to_generate_predictions"]
         if rule.get("arrays_to_explode") == ["exploding_unique_ids"]
-    )
-    equality = "l.exploding_unique_ids = r.exploding_unique_ids"
-    if not rule.startswith(equality):
-        raise ValueError("Unsupported realtime array blocking rule.")
-    signature = rule.replace(
-        equality, "list_contains(r.exploding_unique_ids, l.unique_id)"
-    )
+    ).replace("l.exploding_unique_ids", "l.unique_id")
     return f"""
-        WITH __splink__df_blocked AS (
-            SELECT {columns}, IF(l.postcode = r.postcode, '0', '1') AS match_key
-            FROM (SELECT *, 'c_' AS source_dataset FROM ({{canonical}})) AS l
-            JOIN (SELECT *, 'm_' AS source_dataset FROM ({{messy}})) AS r
-            ON l.postcode = r.postcode OR ({signature})
+        WITH canonical_rows AS (
+            SELECT *, 'c_' AS source_dataset FROM ({{canonical}})
+        ), requests AS (
+            SELECT *, 'm_' AS source_dataset FROM ({{messy}})
+        ), __splink__df_blocked AS (
+            SELECT {columns}, '0' AS match_key
+            FROM canonical_rows l JOIN requests r ON l.postcode = r.postcode
+            UNION ALL
+            SELECT {columns}, '1' AS match_key
+            FROM canonical_rows l JOIN (
+                SELECT * REPLACE (unnest(list_distinct(exploding_unique_ids))
+                                  AS exploding_unique_ids)
+                FROM requests
+            ) r ON ({rule}) AND (l.postcode = r.postcode) IS NOT TRUE
         ),
         __splink__df_comparison_vectors AS ({vectors}),
         {predictions}

@@ -10,25 +10,13 @@ from typing import TYPE_CHECKING
 import duckdb
 from duckdb import ColumnExpression, ConstantExpression
 
-from uk_address_matcher.address_matcher import AddressMatcher
+from uk_address_matcher.address_matcher import AddressMatcher, _default_stages
 from uk_address_matcher.cleaning.chunking_strategies import (
+    clean_data_pre_term_frequencies,
     prepare_data_for_matching,
 )
 from uk_address_matcher.cleaning.materialisation import _materialise_relation
-from uk_address_matcher.cleaning.pipelines import (
-    QUEUE_CLEAN_FULL_ADDRESS,
-    QUEUE_PRE_TF,
-    _ensure_postcode_column,
-)
-from uk_address_matcher.cleaning.steps.inverted_index import (
-    _messy_lookup_strategies,
-    _token_array_expression,
-)
-from uk_address_matcher.cleaning.steps.token_parsing import (
-    _parse_out_numbers,
-    _parse_out_sub_premise,
-    _parse_out_sub_premise_location,
-)
+from uk_address_matcher.cleaning.steps.inverted_index import _messy_lookup_strategies
 from uk_address_matcher.cleaning.steps.unseen_tokens import _VOCABULARY_TOKENS_SQL
 from uk_address_matcher.helpers.canonical_inputs import (
     _normalise_and_validate_address_input,
@@ -52,15 +40,13 @@ from uk_address_matcher.prepare_canonical import (
     _sha256_file,
     _write_parquet_artefact,
     load_prepared_canonical_data,
-    prepare_canonical_folder,
 )
 from uk_address_matcher.sql_pipeline.helpers import _register_relation, _uid
-from uk_address_matcher.sql_pipeline.runner import _request_aliases, create_sql_pipeline
+from uk_address_matcher.sql_pipeline.runner import _request_aliases
 
 if TYPE_CHECKING:
     from contextlib import ExitStack
 
-    from uk_address_matcher._typing import PrepareCanonicalInput
     from uk_address_matcher.linking_model.address_record import AddressRecord
     from uk_address_matcher.linking_model.matching.stages import MatchingStage
     from uk_address_matcher.logging.progress import ShowProgress
@@ -113,36 +99,13 @@ def prepare_realtime_index(folder: str | Path, *, con: duckdb.DuckDBPyConnection
         Path(tmp).rename(target)
 
 
-def prepare_canonical_folder_for_realtime(
-    data: PrepareCanonicalInput,
-    output_folder: str | Path,
-    *,
-    con: duckdb.DuckDBPyConnection,
-    num_of_chunks: int = 10,
-    output_chunk_count: int = 1,
-    overwrite: bool = False,
-    show_progress: ShowProgress = "auto",
-) -> None:
-    """Prepare a local low-mode snapshot and its optional Parquet lookups."""
-    root = _local_folder(output_folder)
-    prepare_canonical_folder(
-        data,
-        root,
-        con=con,
-        cleaning_num_chunks=num_of_chunks,
-        output_chunk_count=output_chunk_count,
-        preparation_mode="low",
-        overwrite=overwrite,
-        show_progress=show_progress,
-    )
-    prepare_realtime_index(root, con=con)
-
-
-def _matches_any(column: str, values: list):
+def _probe(column: str, keys: duckdb.DuckDBPyRelation):
+    """Use literals to prune Parquet row groups for small lookups only."""
     key = ColumnExpression(column)
+    values = [row[0] for row in keys.distinct().fetchall()]
     literals = [ConstantExpression(v) for v in values if v is not None]
-    expr = key.isin(*literals) if literals else ConstantExpression(False)
-    return expr | key.isnull() if None in values else expr
+    match = key.isin(*literals) if literals else ConstantExpression(False)
+    return match | key.isnull() if None in values else match
 
 
 def _realtime_stage(stage: MatchingStage, prepare_scoring: bool = False) -> MatchingStage:
@@ -167,22 +130,14 @@ def _realtime_stage(stage: MatchingStage, prepare_scoring: bool = False) -> Matc
 
 
 class RealTimeAddressMatcher(AddressMatcher):
-    """Match small requests using full postcode and bigram/trigram postings.
+    """Match up to 100 records per call against one immutable local snapshot.
 
-    Reuse one matcher per connection and close each result. Supply fresh input
-    to match() for each subsequent request. A prepared folder is immutable for
-    the lifetime of this matcher. Hybrid retrieval, local context
-    and live linker inspection are unavailable.
+    Uses postcode and signature retrieval without hybrid or local context.
+    Uses the batch defaults for exact matching, Splink, reranking and
+    learned acceptance. Close results after use and pass new inputs to match().
 
-    Defaults run exact matching, then Splink, reranking and learned
-    acceptance with a minimum match weight of 12. Use a SplinkStage with
-    rerank_candidates=False to use rule-based acceptance on raw scores.
-    Experimental prepare_scoring=True compiles the scoring stages on first use
-    with DuckDB 1.5.6. Give this worker its own in-memory database and use
-    autocommit. Preparation temporarily changes database optimiser settings.
-    Reuse it sequentially and call close() before closing the connection.
-    For postcode-only retrieval without scoring, pass
-    `stages=[ExactMatchStage(), UniqueTrigramStage()]`.
+    Experimental prepare_scoring=True needs a dedicated DuckDB 1.5.6 database
+    in autocommit mode. Reuse sequentially and close before disconnecting.
     """
 
     def __init__(
@@ -201,10 +156,7 @@ class RealTimeAddressMatcher(AddressMatcher):
             raise ValueError("Experimental prepared scoring requires DuckDB 1.5.6.")
         root = _local_folder(canonical_addresses)
         if stages is None:
-            stages = [
-                ExactMatchStage(),
-                SplinkStage(minimum_match_weight=12),
-            ]
+            stages = _default_stages()
         super().__init__(
             root,
             addresses_to_match,
@@ -223,8 +175,8 @@ class RealTimeAddressMatcher(AddressMatcher):
             _include_postcode_features=False,
         )
         self._addresses = prepared.addresses
-        self._scored = any(isinstance(stage, SplinkStage) for stage in self.stages)
-        if not self._scored:
+        self._scorers = [s for s in self.stages if isinstance(s, SplinkStage)]
+        if not self._scorers:
             return
         self._tf_table = prepared.term_frequencies
         self._postings = prepared.inverted_index
@@ -236,13 +188,12 @@ class RealTimeAddressMatcher(AddressMatcher):
             self._tf_table = con.read_parquet(str(lookup / "frequencies.parquet"))
             self._locations = con.read_parquet(str(lookup / "locations.parquet"))
         self._canonical_count = self._addresses.count("*").fetchall()[0][0]
-        for stage in self.stages:
-            if isinstance(stage, SplinkStage):
-                stage._local_keys_enabled = False
+        for stage in self._scorers:
+            stage._local_keys_enabled = False
 
     def close(self) -> None:
         """Release prepared scoring plans without closing the caller's connection."""
-        for stage in self.stages:
+        for stage in self._scorers:
             if isinstance(stage, _PreparedRealTimeSplinkStage):
                 stage.close()
 
@@ -270,95 +221,58 @@ class RealTimeAddressMatcher(AddressMatcher):
             return super().match()
 
     def _resolve_canonical_data(self, workspace: ExitStack | None = None) -> None:
-        # The snapshot was opened at construction. Resolve the candidate slice
-        # only once the request has been cleaned.
         self._canonical_clean = None
 
     def _resolve_messy_data(self, *, show_progress: ShowProgress | None = None) -> None:
+        if self._raw_messy.limit(101).count("*").fetchall()[0][0] > 100:
+            raise ValueError(
+                "RealTimeAddressMatcher accepts up to 100 records per call. "
+                "Use AddressMatcher for larger batches."
+            )
         con = self.con
-        raw = _ensure_postcode_column(
-            _normalise_and_validate_address_input(self._raw_messy, dataset="messy")
-        )
-        replace = "EXCLUDE (ukam_address_id)" if "ukam_address_id" in raw.columns else ""
-        numbered = raw.project(
-            f"row_number() over ()::INTEGER AS ukam_address_id, * {replace}"
-        )
         source = f"__ukam__tmp_realtime_input_{_uid()}"
-        _register_relation(con, source, numbered)
-        numbered = con.table(source)
-        if not numbered.limit(1).fetchall():
-            raise ValueError("Supplied address table has no records.")
-        stages = (
-            QUEUE_PRE_TF
-            if self._scored
-            else [
-                *QUEUE_CLEAN_FULL_ADDRESS,
-                _parse_out_sub_premise,
-                _parse_out_sub_premise_location,
-                _parse_out_numbers,
-            ]
-        )
-        pipeline = create_sql_pipeline(con, numbered, stages)
-        name = f"__ukam_realtime_clean_{_uid()}"
-        if self.debug_options is not None:
-            sql = pipeline.run(self.debug_options).sql_query()
-        else:
-            sql = pipeline.generate_cte_pipeline_sql()
-        con.execute(f"CREATE TEMP TABLE {name} AS {sql}").fetchall()
-        cleaned = con.table(name)
-        postcodes = cleaned.project("postcode").filter("postcode IS NOT NULL").distinct()
-        codes = [row[0] for row in postcodes.fetchall()]
-        addresses = self._addresses
-        if self._scored:
-            self._messy_clean = self._add_signatures(cleaned)
-            candidates = self._messy_clean.project(
-                "unnest(exploding_unique_ids) AS id"
-            ).distinct()
-            ids = [row[0] for row in candidates.fetchall()]
-            id_filter = _matches_any("unique_id", ids)
-            locations = self._locations.filter(id_filter).project("postcode").distinct()
-            # Postcode locates row groups. Keep only the actual hits outside
-            # the input postcodes, including any variants with a null postcode.
-            addresses = addresses.filter(_matches_any("postcode", codes) | id_filter)
-            codes = list(set(codes).union(row[0] for row in locations.fetchall()))
-        else:
-            self._messy_clean = cleaned
-        self._canonical_clean = _materialise_relation(
+        _register_relation(con, source, self._raw_messy)
+        raw = _normalise_and_validate_address_input(con.table(source), dataset="messy")
+        cleaned = clean_data_pre_term_frequencies(
+            raw,
             con,
-            addresses.filter(_matches_any("postcode", codes)),
-            f"__ukam_realtime_candidates_{_uid()}",
-            temporary=True,
+            num_of_chunks=self.cleaning_num_chunks,
+            debug_options=self.debug_options,
+            show_progress="off",
+        )
+        self._messy_clean = self._add_signatures(cleaned) if self._scorers else cleaned
+        addresses = self._addresses
+        codes = self._messy_clean.project("postcode").filter("postcode IS NOT NULL")
+        if self._scorers:
+            ids = self._messy_clean.project("unnest(exploding_unique_ids) AS id")
+            hits = _probe("unique_id", ids)
+            # Locate row groups for off-postcode hits, retaining only the actual
+            # properties there. A variant may have a null postcode.
+            addresses = addresses.filter(_probe("postcode", codes) | hits)
+            codes = codes.union(self._locations.filter(hits).project("postcode"))
+        candidates = addresses.filter(_probe("postcode", codes))
+        self._canonical_clean = _materialise_relation(
+            con, candidates, f"__ukam_realtime_candidates_{_uid()}", temporary=True
         )
 
     def _add_signatures(
         self, cleaned: duckdb.DuckDBPyRelation
     ) -> duckdb.DuckDBPyRelation:
-        token_column = (
-            "clean_full_address_tokens"
-            if "clean_full_address_tokens" in cleaned.columns
-            else "clean_full_address"
+        keys = ", ".join(
+            s.source_key_generator.keys_sql_expr
+            for s in _messy_lookup_strategies(self._profile)
         )
-        tokens = _token_array_expression(token_column)
-        strategies = _messy_lookup_strategies(self._profile)
-        keys = ", ".join(s.source_key_generator.keys_sql_expr for s in strategies)
-        requests = (
-            cleaned.project(f"{tokens} AS __tokens")
-            .project(f"unnest(list_concat({keys})) AS key")
-            .distinct()
-        )
-        postings = self._postings.filter(
-            _matches_any("key", [row[0] for row in requests.fetchall()])
+        requests = cleaned.project("clean_full_address_tokens AS __tokens").project(
+            f"unnest(list_concat({keys})) AS key"
         )
         words = cleaned.project(
             "unnest(list_concat(address_without_numbers_tokenised, "
             f"{_VOCABULARY_TOKENS_SQL})) AS token"
-        ).distinct()
-        frequencies = self._tf_table.filter(
-            _matches_any("token", [row[0] for row in words.fetchall()])
         )
-        for stage in self.stages:
-            if isinstance(stage, SplinkStage):
-                stage._unseen_vocabulary = frequencies
+        postings = self._postings.filter(_probe("key", requests))
+        frequencies = self._tf_table.filter(_probe("token", words))
+        for stage in self._scorers:
+            stage._unseen_vocabulary = frequencies
         return prepare_data_for_matching(
             cleaned,
             self.con,

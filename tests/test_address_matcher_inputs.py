@@ -176,7 +176,6 @@ def test_root_api_exports():
         "AddressRecord",
         "MatchResult",
         "prepare_canonical_folder",
-        "prepare_canonical_folder_for_realtime",
         "prepare_realtime_index",
         "RealTimeAddressMatcher",
         "ExactMatchStage",

@@ -17,7 +17,6 @@ from uk_address_matcher.prepare_canonical import (
 )
 from uk_address_matcher.realtime import (
     RealTimeAddressMatcher,
-    prepare_canonical_folder_for_realtime,
     prepare_realtime_index,
 )
 
@@ -26,7 +25,6 @@ __all__ = [
     "AddressMatcher",
     "RealTimeAddressMatcher",
     "prepare_realtime_index",
-    "prepare_canonical_folder_for_realtime",
     "AddressRecord",
     "MatchResult",
     "prepare_canonical_folder",

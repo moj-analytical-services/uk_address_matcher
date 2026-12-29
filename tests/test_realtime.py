@@ -12,7 +12,7 @@ from uk_address_matcher import (
     RealTimeAddressMatcher,
     SplinkStage,
     UniqueTrigramStage,
-    prepare_canonical_folder_for_realtime,
+    prepare_canonical_folder,
     prepare_realtime_index,
 )
 from uk_address_matcher.sql_pipeline.runner import _CON_RELATION_ALIAS_CACHE
@@ -31,14 +31,16 @@ def prepared(tmp_path_factory):
                 (301, '4 Secret Terrace', 'DE3 4FG', false)
             ) t(unique_id, address_concat, postcode, permitted)
         """)
-        prepare_canonical_folder_for_realtime(
+        prepare_canonical_folder(
             raw,
             root,
             con=con,
-            num_of_chunks=1,
+            cleaning_num_chunks=1,
+            preparation_mode="low",
             output_chunk_count=2,
             show_progress="off",
         )
+        prepare_realtime_index(root, con=con)
     assert not list(root.rglob("*.duckdb"))
     return root
 
@@ -47,51 +49,57 @@ def _request(text, postcode=None, uid="query"):
     return {"address_id": uid, "address_concat": text, "postcode": postcode}
 
 
+def _ids(result):
+    rows = result.matches().order("ukam_address_id")
+    return [row[0] for row in rows.project("canonical_address_id").fetchall()]
+
+
 def test_quick_stages_filter_and_reuse(prepared, duck_con):
     before = _CON_RELATION_ALIAS_CACHE.get(id(duck_con), {}).copy()
-    matcher = RealTimeAddressMatcher(
+    worker = RealTimeAddressMatcher(
         prepared,
         [_request("1 bright orchard lane AB1 2CD")],
         con=duck_con,
         stages=[ExactMatchStage(), UniqueTrigramStage()],
         canonical_address_filter="permitted",
     )
-    with matcher.match() as first:
-        with matcher.match([_request("4 secret terrace", "DE3 4FG")]) as second:
-            assert second.matches().project("canonical_address_id").fetchall() == [
-                (None,)
-            ]
-        assert first.matches().project("canonical_address_id").fetchall() == [(101,)]
-    with matcher.match([_request("30 Violet Palace Walk", "XY2 3ZZ")]) as third:
-        assert third.matches().project("canonical_address_id").fetchall() == [(201,)]
+    excluded = [_request("4 Secret Terrace", "DE3 4FG")]
+    with worker.match() as first:
+        with worker.match(excluded) as second:
+            assert _ids(second) == [None]
+        assert _ids(first) == [101]
+    with duckdb.connect() as source:
+        foreign = source.sql("""
+            SELECT 42 AS address_id, '30 Violet Palace Walk Fableton' AS address_concat,
+                   'XY2 3ZZ' AS postcode
+        """)
+        with worker.match(foreign) as result:
+            assert _ids(result) == [201]
+            assert result._stage_diagnostics[-1]["matched_this_stage"] == 1
+        with pytest.raises(ValueError, match="no records"):
+            worker.match(foreign.limit(0))
     assert not duck_con.execute("SHOW TABLES").fetchall()
     assert _CON_RELATION_ALIAS_CACHE.get(id(duck_con), {}) == before
 
 
-def test_scoring_no_postcode_and_no_cross_request_pairs(prepared, duck_con):
+def test_no_cross_request_pairs_or_leaked_tables(prepared, duck_con):
     inputs = [
         _request("30 Violet Palace Walk"),
         _request("Zyxwv"),
         _request("4 Secret Terrace", "DE3 4FG"),
     ]
-    matcher = RealTimeAddressMatcher(
-        prepared,
-        inputs,
-        con=duck_con,
-        canonical_address_filter="permitted",
-        stages=[SplinkStage(rerank_candidates=False)],
+    worker = RealTimeAddressMatcher(
+        prepared, inputs, con=duck_con, canonical_address_filter="permitted"
     )
-    with matcher.match() as result:
-        rows = (
-            result.matches()
-            .project("ukam_address_id, canonical_address_id")
-            .order("ukam_address_id")
-            .fetchall()
+    with worker.match() as result:
+        assert _ids(result) == [201, None, None]
+        assert worker._canonical_clean.project("unique_id").fetchall() == [(201,)]
+        assert worker.stages[-1].rerank_candidates
+        assert (
+            worker.stages[-1].minimum_match_weight == SplinkStage().minimum_match_weight
         )
-        assert rows == [(1, 201), (2, None), (3, None)]
-        assert matcher._canonical_clean.project("unique_id").fetchall() == [(201,)]
-    with matcher.match([_request("Zyxwv")]) as result:
-        assert result.matches().project("canonical_address_id").fetchall() == [(None,)]
+    with worker.match([inputs[1]]) as result:
+        assert _ids(result) == [None]
     assert {t for (t,) in duck_con.execute("SHOW TABLES").fetchall()} <= {
         "__ukam_index_meta"
     }
@@ -120,19 +128,18 @@ def test_prediction_weights_match_stock_splink(prepared, duck_con, rerank):
 
     with stock.match() as result:
         expected = scores(stage)
-        winner = result.matches().project("canonical_address_id").fetchall()
+        winner = _ids(result)
     assert len(expected) >= 2
     matcher = RealTimeAddressMatcher(prepared, request, con=duck_con, stages=[stage])
     with matcher.match() as result:
         actual = scores(matcher.stages[0])
         if rerank:
-            assert winner == [(101,)]
-            assert result.matches().project("canonical_address_id").fetchall() == winner
+            assert winner == [101]
+            assert _ids(result) == winner
             improved = duck_con.table(matcher.stages[0].improved_predictions_table)
             assert "learned_reranker_adjustment" in improved.columns
             assert matcher.stages[0].linker is None
-        for key, score in expected.items():
-            assert actual[key] == pytest.approx(score, abs=1e-8)
+        assert actual == pytest.approx(expected, abs=1e-8)
 
 
 def test_rebuilt_manifest_does_not_use_stale_lookup(prepared, duck_con, tmp_path):
@@ -145,13 +152,29 @@ def test_rebuilt_manifest_does_not_use_stale_lookup(prepared, duck_con, tmp_path
     next(root.rglob("postings.parquet")).unlink()
     query = [_request("30 Violet Palace Walk")]
     with RealTimeAddressMatcher(root, query, con=duck_con).match() as result:
-        assert result.matches().project("canonical_address_id").fetchall() == [(201,)]
+        assert _ids(result) == [201]
     prepare_realtime_index(root, con=duck_con)
     prepare_realtime_index(root, con=duck_con)
     assert len(list(root.rglob("postings.parquet"))) == 1
 
 
-def test_unsupported_stage_is_explicit(prepared, duck_con):
+def test_size_limit_applies_to_each_request(prepared, duck_con):
+    rows = duck_con.sql("""
+        SELECT i AS address_id, '30 Violet Palace Walk' AS address_concat,
+               'XY2 3ZZ' AS postcode FROM range(101) t(i)
+    """)
+    worker = RealTimeAddressMatcher(
+        prepared, rows, con=duck_con, stages=[ExactMatchStage()]
+    )
+    with pytest.raises(ValueError, match="100 records"):
+        worker.match()
+    with worker.match(rows.limit(100)) as result:
+        assert _ids(result) == [201] * 100
+    with pytest.raises(ValueError, match="100 records"):
+        worker.match([_request("example", uid=i) for i in range(101)])
+
+
+def test_supported_stages(prepared, duck_con):
     with pytest.raises(ValueError, match="no intermediate columns"):
         RealTimeAddressMatcher(
             prepared,
@@ -159,55 +182,12 @@ def test_unsupported_stage_is_explicit(prepared, duck_con):
             con=duck_con,
             stages=[SplinkStage(retain_intermediate_calculation_columns=True)],
         )
-
-
-def test_stage_discovery_does_not_expose_private_implementation():
     assert set(RealTimeAddressMatcher.available_stages()) == {
         ExactMatchStage,
         UniqueTrigramStage,
         SplinkStage,
     }
     assert "_RealTimeSplinkStage" not in str(AddressMatcher.available_stages())
-
-
-def test_quick_trigram_and_foreign_input(prepared, duck_con):
-    with duckdb.connect() as source:
-        request = source.sql("""
-            SELECT 42 AS address_id, '30 Violet Palace Walk Fableton' AS address_concat,
-                   'XY2 3ZZ' AS postcode
-        """)
-        matcher = RealTimeAddressMatcher(
-            prepared,
-            request,
-            con=duck_con,
-            stages=[ExactMatchStage(), UniqueTrigramStage()],
-        )
-        with matcher.match() as result:
-            assert result.matches().project("canonical_address_id").fetchall() == [(201,)]
-            assert result._stage_diagnostics[-1]["matched_this_stage"] == 1
-    with pytest.raises(ValueError, match="no records"):
-        matcher.match(
-            duck_con.sql("SELECT 42 AS address_id, 'x' AS address_concat LIMIT 0")
-        )
-    assert not duck_con.execute("SHOW TABLES").fetchall()
-
-
-def test_default_reranks_and_releases_request_tables(prepared, duck_con):
-    worker = RealTimeAddressMatcher(
-        prepared, [_request("30 Violet Palace Walk")], con=duck_con
-    )
-    assert worker.stages[-1].rerank_candidates
-    for request, expected in [
-        (_request("30 Violet Palace Walk"), 201),
-        (_request("Zyxwv"), None),
-    ]:
-        with worker.match([request]) as result:
-            assert result.matches().project("canonical_address_id").fetchall() == [
-                (expected,)
-            ]
-        assert {t for (t,) in duck_con.execute("show tables").fetchall()} <= {
-            "__ukam_index_meta"
-        }
 
 
 @pytest.mark.skipif(duckdb.__version__ != "1.5.6", reason="Prepared worker preview")
@@ -218,7 +198,7 @@ def test_prepared_scoring_alternates_inputs_and_releases_plans(
     first = _request("30 Violet Palace Walk", uid="first")
     missing = _request("Zyxwv", uid="missing")
     other = _request("1 Bright Orchard Lane", "AB1 2CD", uid="other")
-    requests = [[missing], [first], [missing], [other, first], [first]]
+    requests = [[missing], [first], [other, first]]
     options = dict(con=duck_con, stages=[SplinkStage(rerank_candidates=rerank)])
     control = RealTimeAddressMatcher(prepared, requests[0], **options)
     worker = RealTimeAddressMatcher(
@@ -243,12 +223,12 @@ def test_prepared_scoring_alternates_inputs_and_releases_plans(
         """).fetchall()
 
     expected = []
-    for request in requests[:4]:
+    for request in requests:
         with control.match(request) as result:
             expected.append(rows(result))
     assert expected[1][0][1] == 201
     duck_con.execute("SET disabled_optimizers='join_order'")
-    with worker.match(requests[0]) as empty:
+    with worker.match() as empty:
         assert rows(empty) == expected[0]
     active = plans()
     assert active
@@ -256,9 +236,9 @@ def test_prepared_scoring_alternates_inputs_and_releases_plans(
         "join_order",
     )
     with worker.match(requests[1]) as live:
-        for request, want in zip(requests[2:], [*expected[2:], expected[1]], strict=True):
-            with worker.match(request) as result:
-                assert rows(result) == want
+        for i in (0, 2, 1):
+            with worker.match(requests[i]) as result:
+                assert rows(result) == expected[i]
                 assert plans() == active
         assert rows(live) == expected[1]
         assert duck_con.table(live._splink_stage.predictions_table).fetchall()
