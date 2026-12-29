@@ -1,0 +1,12 @@
+{
+  "candidate_support": {
+    "intercept": -0.2582516604,
+    "slope": 1.1756923116,
+    "sql_crc32": 1569633103
+  },
+  "contextual_selection": {
+    "intercept": 0.4991232871,
+    "slope": 0.9060746527,
+    "sql_crc32": 79051821
+  }
+}

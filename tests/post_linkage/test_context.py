@@ -10,13 +10,13 @@ from uk_address_matcher.linking_model.matching.stages.splink import (
 from uk_address_matcher.post_linkage.analyse_results import (
     best_matches_with_distinguishability,
 )
-from uk_address_matcher.post_linkage.distinguishing_features.runner_up_acceptance import (
+from uk_address_matcher.post_linkage.distinguishing_features.acceptance import (
     _accept_shortlist,
-    _contextual_eligibility,
-)
-from uk_address_matcher.post_linkage.identify_distinguishing_tokens import (
     _contextual_decisions,
+    _contextual_eligibility,
     _contextual_reports,
+)
+from uk_address_matcher.post_linkage.distinguishing_features.context import (
     _contextual_reranking_features,
 )
 from uk_address_matcher.post_linkage.match_result.result import MatchResult

@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import json
+import zlib
+from importlib.resources import files
+
 import duckdb
 import numpy as np
 import pandas as pd
 import pytest
 
+from dev_scripts.model_training.calibrate import fit_calibration
 from dev_scripts.model_training.train_context import (
     FEATURES,
     held_out_sql,
@@ -41,3 +46,26 @@ def test_held_out_missing_postcode_and_legacy_score_direction() -> None:
             atol=1e-12,
             rtol=0,
         )
+
+
+def test_calibration_matches_bundled_models() -> None:
+    folder = files("uk_address_matcher.data").joinpath("learned_acceptance")
+    fitted = json.loads(folder.joinpath("calibration.json").read_text(encoding="utf-8"))
+    for name in ("candidate_support", "contextual_selection"):
+        sql = folder.joinpath(f"{name}.sql").read_text(encoding="utf-8").strip()
+        assert fitted[name]["sql_crc32"] == zlib.crc32(sql.encode())
+
+
+def test_calibration_distinguishes_a_close_rival_from_no_rival() -> None:
+    # At unit slope the odds are 3:1 against neither and 3:3 against a rival
+    # with odds of 2:1 plus the possibility of neither.
+    rows = pd.DataFrame(
+        {
+            "score": [0.75] * 8,
+            "rival_score": [np.nan] * 4 + [2 / 3] * 4,
+            "target": [1, 1, 1, 0, 1, 1, 0, 0],
+        }
+    )
+    assert fit_calibration(rows) == pytest.approx((0, 1), abs=1e-5)
+    with pytest.raises(ValueError, match="ordered"):
+        fit_calibration(rows.assign(rival_score=0.9))

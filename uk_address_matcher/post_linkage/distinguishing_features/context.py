@@ -163,3 +163,26 @@ def contextual_evidence(
         FROM evidence a LEFT JOIN evidence b
             ON a.input_id = b.input_id AND a.original_rank <> b.original_rank
     """)
+
+
+def _contextual_reranking_features(
+    con: DuckDBPyConnection,
+    shortlist: DuckDBPyRelation,
+    first_pass: DuckDBPyRelation,
+    *,
+    prediction_floor: float,
+) -> DuckDBPyRelation:
+    """Use frozen first-pass support, leaving unreported rows without support."""
+    candidates = con.sql(f"""
+        SELECT b.ukam_address_id_r AS input_id, b.unique_id_l AS property_id,
+            b.candidate_rank AS original_rank, b.match_weight AS weight,
+            b.address_concat_r AS source_text, b.clean_full_address_l AS candidate_text,
+            split_part(b.postcode_r, ' ', 1) AS district,
+            nullif(b.postcode_r, '') = nullif(b.postcode_l, '') AS postcode_match,
+            p.support
+        FROM ({shortlist.sql_query()}) b
+        LEFT JOIN ({first_pass.sql_query()}) p
+            ON b.ukam_address_id_r = p.id AND b.unique_id_l = p.emitted
+        WHERE b.candidate_rank <= 3
+    """)
+    return contextual_evidence(con, candidates, prediction_floor)
