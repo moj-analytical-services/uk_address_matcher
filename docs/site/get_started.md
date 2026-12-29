@@ -211,10 +211,7 @@ supported for matching, not for labelling-bundle export.
             ExactMatchStage(),
             PeeledAddressStage(),
             UniqueTrigramStage(),
-            SplinkStage(
-                minimum_match_weight=20.0,
-                minimum_distinguishability=5.0,
-            ),
+            SplinkStage(minimum_match_weight=20.0),
         ],
     )
     ```

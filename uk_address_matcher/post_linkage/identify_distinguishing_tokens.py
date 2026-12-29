@@ -398,7 +398,7 @@ def _improve_predictions_using_distinguishing_tokens(
         range_projection = ""
         range_adjustment_sql = ""
         token_adjustment_alias = "mw_adjustment"
-        range_source_column_names: list[str] = []
+        range_source_column_names: tuple[str, ...] = ()
         if numeric_range_reranker is not None:
             reranked = build_numeric_range_candidate_pool(
                 con,
@@ -408,35 +408,13 @@ def _improve_predictions_using_distinguishing_tokens(
                 numeric_candidate_slots=(numeric_range_reranker.numeric_candidate_slots),
                 numeric_search_depth=numeric_range_reranker.numeric_search_depth,
             )
-            range_intermediate_columns = """
-                candidate.legacy_numeric_bits,
-                candidate.numeric_range_relationship,
-                candidate.numeric_range_guard_passed,
-                candidate.numeric_range_guard_reason,
-                candidate.numeric_range_base_bits,
-                candidate.numeric_range_tf_bits,
-                candidate.numeric_range_adjustment,
-            """
-            range_projection = """
-            legacy_numeric_bits,
-            numeric_range_relationship,
-            numeric_range_guard_passed,
-            numeric_range_guard_reason,
-            numeric_range_base_bits,
-            numeric_range_tf_bits,
-            numeric_range_adjustment,
-            """
+            range_source_column_names = numeric_range_reranker.audit_columns
+            range_intermediate_columns = "".join(
+                f"candidate.{name}, " for name in range_source_column_names
+            )
+            range_projection = ", ".join(range_source_column_names) + ","
             range_adjustment_sql = " + numeric_range_adjustment"
             token_adjustment_alias = "distinguishing_token_adjustment"
-            range_source_column_names = [
-                "legacy_numeric_bits",
-                "numeric_range_relationship",
-                "numeric_range_guard_passed",
-                "numeric_range_guard_reason",
-                "numeric_range_base_bits",
-                "numeric_range_tf_bits",
-                "numeric_range_adjustment",
-            ]
         else:
             con.sql(f"""
                 SELECT *

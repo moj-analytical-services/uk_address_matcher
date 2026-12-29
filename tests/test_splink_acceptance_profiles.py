@@ -9,7 +9,6 @@ import pytest
 from uk_address_matcher import AddressMatcher, SplinkStage, prepare_canonical_folder
 from uk_address_matcher.post_linkage.distinguishing_features.runner_up_acceptance import (
     _accept_shortlist,
-    _acceptance_conditions,
     _acceptance_filter_sql,
     _acceptance_sql,
     _learned_reports_with_support,
@@ -27,7 +26,6 @@ def test_public_api_is_focused_and_keyword_only() -> None:
         "custom_splink_settings",
         "retain_intermediate_calculation_columns",
         "rerank_candidates",
-        "minimum_distinguishability",
     ]
     assert all(
         parameter.kind is Parameter.KEYWORD_ONLY for parameter in parameters.values()
@@ -35,18 +33,15 @@ def test_public_api_is_focused_and_keyword_only() -> None:
 
 
 @pytest.mark.parametrize(
-    ("profile", "weight", "lead", "expected"),
+    ("profile", "weight", "expected"),
     [
-        ("balanced", 8, None, [1, 2, 4, 5, 6, 7, 8, 9, 10, 11]),
-        ("balanced", 8, 1, [1, 5, 6, 7, 8, 9, 10, 11]),
-        ("precision", 8, 0.1, [5, 6, 7, 9, 10, 11]),
-        ("precision", 10, 12, [5]),
+        ("balanced", 8, [1, 2, 5, 6, 7, 8, 9, 10, 11, 13]),
+        ("precision", 8, [5, 6, 7, 9, 10, 11]),
+        ("precision", 10, [5, 9, 10]),
     ],
 )
-def test_acceptance_boundaries(
-    profile: str, weight: float, lead: float | None, expected: list[int]
-) -> None:
-    condition = _acceptance_filter_sql(_acceptance_conditions(profile, weight, lead))
+def test_acceptance_boundaries(profile: str, weight: float, expected: list[int]) -> None:
+    condition = _acceptance_filter_sql(profile, weight)
     with duckdb.connect() as con:
         rows = con.sql(
             f"""
@@ -64,8 +59,10 @@ def test_acceptance_boundaries(
                     (9, 20.0, 11.0, FALSE),
                     (10, 10.0, 11.65, TRUE),
                     (11, 8.0, NULL, TRUE),
-                    (12, 7.9, NULL, TRUE)
-            ) AS candidates(case_id, match_weight, distinguishability, is_numericless)
+                    (12, 7.9, NULL, TRUE),
+                    (13, 12.0, 0.1, FALSE),
+                    (14, 12.0, 0.099, FALSE)
+            ) AS candidates(case_id, match_weight, acceptance_gap, is_numericless)
             WHERE {condition}
             ORDER BY case_id
             """
@@ -100,11 +97,11 @@ def test_numericless_source_context_requires_cleaned_numeric_tokens() -> None:
 
 
 @pytest.mark.parametrize(
-    ("weight_floor", "lead", "expected_ids"),
-    [(10, None, [2, 3, 4]), (10.7, None, [1, 2, 3, 4]), (10, 0.25, [4])],
+    ("weight_floor", "expected_ids"),
+    [(10, [2, 3, 4]), (10.7, [1, 2, 3, 4])],
 )
 def test_balanced_third_contender_uses_caller_thresholds(
-    weight_floor: float, lead: float | None, expected_ids: list[int]
+    weight_floor: float, expected_ids: list[int]
 ) -> None:
     with duckdb.connect() as con:
         source = con.sql("""
@@ -130,8 +127,8 @@ def test_balanced_third_contender_uses_caller_thresholds(
             con,
             shortlist,
             _source_context(con, source),
-            _acceptance_conditions("balanced", weight_floor, lead),
-            third_contender_floor=weight_floor,
+            weight_floor,
+            profile="balanced",
         )
 
         assert winners.order("ukam_address_id_r").project(
@@ -206,7 +203,8 @@ def test_premise_conflict_vetoes_winner_without_promoting_rival(
             con,
             con.table("shortlist"),
             _source_context(con, source),
-            _acceptance_conditions("balanced", 8, 0.1),
+            8,
+            profile="balanced",
         )
 
         assert winners.project("unique_id_l").fetchall() == [(uid,) for uid in accepted]
@@ -222,13 +220,6 @@ def test_acceptance_profile_is_validated(profile: str) -> None:
 def test_invalid_confidence_minimum(value: float) -> None:
     with pytest.raises(ValueError, match="minimum_match_confidence"):
         SplinkStage(minimum_match_confidence=value)
-
-
-def test_weight_gap_is_only_configurable_without_confidence() -> None:
-    with pytest.raises(ValueError, match="minimum_match_confidence"):
-        SplinkStage(minimum_distinguishability=1)
-    legacy = SplinkStage(rerank_candidates=False, minimum_distinguishability=1)
-    assert legacy.minimum_distinguishability == 1
 
 
 def test_confidence_needs_a_calibrated_model() -> None:
@@ -308,17 +299,20 @@ def test_learned_acceptance_support_and_pair_integrity() -> None:
             con,
             shortlist,
             source,
-            _acceptance_conditions("balanced", -20, 1.5),
-            third_contender_floor=-20,
+            -20,
+            profile="balanced",
         )
-        legacy_precision = _accept_shortlist(
-            con, shortlist, source, _acceptance_conditions("precision", -20, 0.1)
-        )
-        assert legacy_precision.project("ukam_address_id_l").fetchall() == [(21,)]
+        precision = _accept_shortlist(con, shortlist, source, -20, profile="precision")
+        assert precision.project("ukam_address_id_l").fetchall() == [(21,)]
         reports = _learned_reports_with_support(con, accepted, best, adjusted, raw).order(
             "ukam_address_id_r"
         )
-        assert reports.project("ukam_address_id_l").fetchall() == [(11,), (21,), (31,)]
+        assert reports.project("ukam_address_id_l").fetchall() == [
+            (11,),
+            (21,),
+            (31,),
+            (41,),
+        ]
         assert reports.project("first_pass_support").fetchall() == [
             scores[i - 1] for (i,) in reports.project("ukam_address_id_r").fetchall()
         ]

@@ -193,10 +193,7 @@ matcher = AddressMatcher(
         ExactMatchStage(),
         PeeledAddressStage(),
         UniqueTrigramStage(),
-        SplinkStage(
-            minimum_match_weight=2.0,
-            minimum_distinguishability=1.0,
-        ),
+        SplinkStage(minimum_match_weight=2.0),
     ],
 )
 ```

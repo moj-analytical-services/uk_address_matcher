@@ -548,7 +548,6 @@ def test_splink_stage_materialises_adjusted_scores_for_acceptance(
         """)
         stage = SplinkStage(
             minimum_match_weight=-50,
-            minimum_distinguishability=None,
             retain_intermediate_calculation_columns=retain_diagnostics,
         )
         stage._use_relation_marker_reranker = relation_markers
@@ -587,17 +586,18 @@ def test_splink_stage_materialises_adjusted_scores_for_acceptance(
 
 
 @pytest.mark.parametrize(
-    "classification,profile,expected",
+    "classification,profile,first_pass_ids,expected",
     [
-        ("CC04", "balanced", "a"),
-        ("RD02", "balanced", None),
-        (None, "balanced", None),
-        ("CC04", "precision", None),
+        ("CC04", "balanced", ["a"], "a"),
+        ("RD02", "balanced", [], "a"),
+        (None, "balanced", [], "a"),
+        ("CC04", "precision", ["a"], None),
     ],
 )
 def test_premises_recovery_preserves_the_original_winner(
     classification: str | None,
     profile: Literal["balanced", "precision"],
+    first_pass_ids: list[str],
     expected: str | None,
 ) -> None:
     with duckdb.connect() as con:
@@ -627,6 +627,15 @@ def test_premises_recovery_preserves_the_original_winner(
             assert stage.best_matches_table is not None
             best = con.table(stage.best_matches_table).filter("candidate_rank = 1")
             assert best.project("unique_id_l").fetchall() == [("a",)]
+
+            # Premises recovery runs before contextual review can pick the same winner.
+            [(reports,)] = con.sql("""
+                SELECT table_name FROM duckdb_tables()
+                WHERE starts_with(table_name, '__ukam__splink__first_pass__')
+            """).fetchall()
+            assert con.table(reports).project("unique_id_l").fetchall() == [
+                (uid,) for uid in first_pass_ids
+            ]
             assert result.matches().project("canonical_address_id").fetchall() == [
                 (expected,)
             ]
@@ -657,7 +666,6 @@ def test_numericless_flag_is_internal_to_cleaned_messy_data() -> None:
         """)
         stage = SplinkStage(
             minimum_match_weight=-50,
-            minimum_distinguishability=None,
             retain_intermediate_calculation_columns=True,
         )
         stage._include_full_postcode_block = True

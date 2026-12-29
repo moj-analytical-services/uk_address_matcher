@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 from uk_address_matcher.sql_pipeline.helpers import _uid
 
@@ -11,6 +11,21 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class NumericRangeRerankerConfig:
+    input_columns: ClassVar[tuple[str, ...]] = (
+        "numeric_range",
+        "numeric_tokens",
+        "flat_identity",
+    )
+    audit_columns: ClassVar[tuple[str, ...]] = (
+        "legacy_numeric_bits",
+        "numeric_range_relationship",
+        "numeric_range_guard_passed",
+        "numeric_range_guard_reason",
+        "numeric_range_base_bits",
+        "numeric_range_tf_bits",
+        "numeric_range_adjustment",
+    )
+
     maximum_adjustment_bits: float = 20.0
     minimum_non_numeric_bits: float = -100.0
     endpoint_match_bits: float = 6.0
@@ -22,12 +37,11 @@ class NumericRangeRerankerConfig:
 
 
 _RANGE_STRUCT_COLUMNS = {
-    "numeric_range_l",
-    "numeric_range_r",
-    "numeric_tokens_l",
-    "numeric_tokens_r",
-    "flat_identity_l",
-    "flat_identity_r",
+    *(
+        f"{name}_{side}"
+        for name in NumericRangeRerankerConfig.input_columns
+        for side in "lr"
+    ),
     "legacy_numeric_bits",
 }
 _PAIR_KEY_COLUMNS = {
