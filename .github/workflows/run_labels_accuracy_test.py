@@ -78,15 +78,10 @@ def run_labels_accuracy() -> int:
         canonical_clean_rel = prepare_data_for_matching(canonical_rel, con=con)
 
         settings = get_settings_for_training()
-        splink_stage = SplinkStage(
-            minimum_match_weight=-10,
-            minimum_distinguishability=None,
-            retain_intermediate_calculation_columns=False,
-            custom_splink_settings=settings,
-        )
+        splink_stage = SplinkStage(custom_splink_settings=settings)
         splink_stage._improve_threshold_match_weight = -10
         splink_stage._improve_top_n_matches = 3
-        match_candidates_rel = _run_matching(
+        match_candidates_rel, _ = _run_matching(
             con=con,
             df_messy_clean=messy_clean_rel,
             df_canonical_clean=canonical_clean_rel,
@@ -97,7 +92,7 @@ def run_labels_accuracy() -> int:
         )
 
         con.register("__match_candidates", match_candidates_rel)
-        stats_row = con.sql(
+        stats_row = con.execute(
             """
             SELECT
                 COUNT(*) AS total_cases,
@@ -116,7 +111,7 @@ def run_labels_accuracy() -> int:
         correct_matches = int(stats_row[1] or 0)
         match_rate = (correct_matches / total_cases) * 100.0 if total_cases > 0 else 0.0
 
-        reward_row = con.sql(
+        reward_row = con.execute(
             """
             SELECT
                 SUM(
