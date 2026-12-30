@@ -85,6 +85,9 @@ def test_quick_stages_filter_and_reuse(prepared, duck_con):
         with worker.match(excluded) as second:
             assert _ids(second) == [None]
         assert _ids(first) == [101]
+        assert first.matches(top_n=3).select(
+            "candidate_rank, canonical_address_id, is_accepted"
+        ).fetchall() == [(1, 101, True)]
     with duckdb.connect() as source:
         foreign = source.sql("""
             SELECT 42 AS address_id, '30 Violet Palace Walk Fableton' AS address_concat,
@@ -149,6 +152,10 @@ def test_lookup_returns_distinct_choices_per_input(prepared, duck_con, prepare_s
     assert empty.fetchall() == []
     with worker.match() as result:
         assert _ids(result) == [101, None]
+        assert result.matches(top_n=2).select(
+            "ukam_address_id, candidate_rank, canonical_address_id, is_accepted"
+        ).fetchall() == [(1, 1, 101, True), (2, 1, 101, False), (2, 2, 102, False)]
+        assert len(result.matches(top_n=2, include_unmatched=False)) == 1
         assert result._stage_diagnostics[0]["matched_this_stage"] == 1
     worker.close()
     # A lookup owns its rows even after other requests and plan cleanup.
@@ -156,6 +163,30 @@ def test_lookup_returns_distinct_choices_per_input(prepared, duck_con, prepare_s
     assert choices.filter("is_accepted").select(
         "clean_full_address_canonical, postcode_canonical"
     ).fetchall() == [("1 BRIGHT ORCHARD LANE", "AB1 2CD")]
+
+
+@pytest.mark.parametrize("matcher_class", [AddressMatcher, RealTimeAddressMatcher])
+def test_ranked_matches_per_input(prepared, duck_con, matcher_class):
+    # Duplicate public IDs must not mix the ten shortlists.
+    requests = [_request("Apple Blossom Way", "XY9 1ZZ") for _ in range(10)]
+    options = {"run_mode": "low"} if matcher_class is AddressMatcher else {}
+    matcher = matcher_class(
+        prepared, requests, con=duck_con, cleaning_num_chunks=1, **options
+    )
+    with matcher.match() as result:
+        choices = result.matches(top_n=3)
+        assert choices.select("ukam_address_id, candidate_rank").fetchall() == [
+            (row, rank) for row in range(1, 11) for rank in (1, 2, 3)
+        ]
+        assert choices.select(
+            "address_id, original_address_concat"
+        ).distinct().fetchall() == [("query", "Apple Blossom Way")]
+        assert (
+            len(choices.select("ukam_address_id, canonical_address_id").distinct()) == 30
+        )
+        assert len(result.matches()) == 10
+    if matcher_class is RealTimeAddressMatcher:
+        matcher.close()
 
 
 def test_lookup_can_expand_the_reranked_pool(prepared, duck_con):

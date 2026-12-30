@@ -31,7 +31,7 @@ prepare_realtime_index(output_folder, con=con)
 The extra step adds `postings.parquet`, `frequencies.parquet` and
 `locations.parquet` under `ukam_realtime_v1/` without cleaning the data again.
 
-## Match an address
+## Set up the matcher
 
 Pass `output_folder` as `canonical_addresses`, just as you would with
 `AddressMatcher`. Prepared scoring is on by default. Keep this connection
@@ -44,43 +44,51 @@ matcher = RealTimeAddressMatcher(
     addresses_to_match=addresses,
     con=con,
 )
-
-with matcher.match() as result:
-    result.matches().show()
 ```
 
 ## Show the top N addresses
 
-`lookup()` returns a `DuckDBPyRelation` with up to `top_n` distinct properties
-per input, ranked by match weight. The default is five.
+`result.matches()` returns one row per input. Add `top_n=3` to see up to
+three distinct properties per input as a DuckDB relation. Both calls use
+the same match run and work with either matcher.
 
 ```python
-choices = matcher.lookup(top_n=3)
-choices.select(
-    "candidate_rank, clean_full_address_canonical, "
-    "round(match_weight, 2) AS weight, is_accepted"
-).show()
+with matcher.match() as result:
+    result.matches().show()
+
+    choices = result.matches(top_n=3)
+    choices.show()
 ```
 
-For *Flat A Example Court, 10 Demo Road, Townton* the example returns
-these three candidates.
+For *Flat A Example Court, 10 Demo Road, Townton*, these are the three
+choices (selected columns).
 
-| candidate_rank | clean_full_address_canonical | weight | is_accepted |
-| ---: | --- | ---: | :--- |
-| 1 | FLAT A 10 DEMO ROAD TOWNTON | 40.07 | true |
-| 2 | BASEMENT FLAT 10 DEMO ROAD TOWNTON | 2.03 | false |
-| 3 | FLAT C 10 DEMO ROAD TOWNTON | -17.23 | false |
+| ukam_address_id | candidate_rank | clean_full_address_canonical | is_accepted |
+| ---: | ---: | --- | :--- |
+| 1 | 1 | FLAT A 10 DEMO ROAD TOWNTON | true |
+| 1 | 2 | BASEMENT FLAT 10 DEMO ROAD TOWNTON | false |
+| 1 | 3 | FLAT C 10 DEMO ROAD TOWNTON | false |
 
-`is_accepted` shows whether Splink accepted a candidate. When you're finished,
-call `matcher.close()` before `con.close()`.
+With ten inputs, you get up to **30 rows**, sorted by `ukam_address_id`
+then `candidate_rank`. Each row includes your `address_id` and the original
+input text (`original_address_concat`). The matcher assigns each input a
+unique `ukam_address_id` for this run, even when your IDs repeat.
+
+The accepted property comes first. When available, `match_confidence` is
+the 0–1 score for the accepted Splink match only. An exact match has one
+row, and an input with no candidates has none. For batch matching, keep
+the default `matching_num_chunks=1` to retain the candidates.
 
 ## How much faster is it?
 
-Relative matching speed on 73 million canonical addresses, with batch as the
-baseline for each request size.
+We timed requests against 73 million canonical addresses after warming up
+the real-time matcher.
 
-| Inputs per request | Batch | Warm real-time |
-| ---: | ---: | ---: |
-| 1 | 1.0× | 34.3× |
-| 10 | 1.0× | 30.6× |
-| 100 | 1.0× | 17.3× |
+| Inputs per request | Batch (1.0×) | Warm real-time | Speed-up |
+| ---: | ---: | ---: | ---: |
+| 1 | 41.14 s | 1.20 s | 34.3× |
+| 10 | 42.77 s | 1.40 s | 30.6× |
+| 100 | 44.02 s | 2.54 s | 17.3× |
+
+At the same 34.3× speed-up, a one-address request that takes 60 seconds in
+batch would take about **1.75 seconds** with a warm matcher.

@@ -40,6 +40,13 @@ if TYPE_CHECKING:
     from uk_address_matcher.linking_model.matching.stages.splink import SplinkStage
 
 
+def _validate_top_n(top_n: int) -> None:
+    if isinstance(top_n, bool) or not isinstance(top_n, int):
+        raise TypeError("top_n must be an integer.")
+    if top_n < 1:
+        raise ValueError("top_n must be positive.")
+
+
 def _enrichment_columns(
     selections: list[str | _ColumnAlias] | None,
     source: str,
@@ -116,13 +123,18 @@ class MatchResult:
         *,
         all_columns: bool = False,
         include_unmatched: bool = True,
+        top_n: int | None = None,
     ) -> DuckDBPyRelation:
         """Return match results using public entity and row identifiers.
 
         Args:
             all_columns: Include diagnostic columns as well as key result columns.
             include_unmatched: Include every input row by default. When False,
-                return successful matches only, without changing metrics or accuracy.
+                restrict the inputs to those with a successful match.
+            top_n: Return up to this many distinct properties per input from this
+                run, accepted match first. Inputs without candidates add no rows.
+                Requires matching_num_chunks=1. With all_columns, include the
+                diagnostic match weight when available.
 
         Both column modes use `address_id` and `canonical_address_id` for entity
         IDs. `ukam_address_id` and `canonical_ukam_address_id` identify rows within
@@ -151,6 +163,9 @@ class MatchResult:
         FROM ({relation_sql}) AS match_result
         {row_filter}
         """
+        if top_n is not None:
+            _validate_top_n(top_n)
+            return self._ranked_matches(base_relation_sql, top_n, all_columns)
         if all_columns:
             return self.con.sql(base_relation_sql)
         preferred = [
@@ -176,6 +191,61 @@ class MatchResult:
                 {", ".join(cols)}
             FROM ({base_relation_sql}) AS match_result
             """
+        )
+
+    def _ranked_matches(
+        self, matches_sql: str, top_n: int, all_columns: bool
+    ) -> DuckDBPyRelation:
+        if self._temporary_directory is not None:
+            raise ValueError("Ranked matches require matching_num_chunks=1.")
+
+        # The final decision can promote a runner-up or bypass Splink.
+        # Only the chosen property can carry match_confidence.
+        diagnostics = (
+            ", match_weight"
+            if all_columns and "match_weight" in self._relation.columns
+            else ""
+        )
+        confidence = (
+            ", match_confidence" if "match_confidence" in self._relation.columns else ""
+        )
+        alternatives = ""
+        if self._splink_stage and self._splink_stage.best_matches_table:
+            alternatives = f"""
+                UNION ALL BY NAME
+                SELECT m.ukam_address_id, m.address_id, m.original_address_concat,
+                    c.unique_id_l AS canonical_address_id,
+                    c.ukam_address_id_l AS canonical_ukam_address_id,
+                    c.postcode_l AS postcode_canonical,
+                    c.clean_full_address_l AS clean_full_address_canonical,
+                    c.candidate_rank AS original_rank
+                    {", c.match_weight" if diagnostics else ""}
+                FROM {self._splink_stage.best_matches_table} c
+                JOIN matched m ON m.ukam_address_id = c.ukam_address_id_r
+                WHERE c.candidate_rank <= $n
+                  AND c.unique_id_l IS DISTINCT FROM m.canonical_address_id
+            """
+        return self.con.sql(
+            f"""
+            WITH matched AS ({matches_sql}), choices AS (
+                SELECT ukam_address_id, address_id, original_address_concat,
+                    canonical_address_id, canonical_ukam_address_id, postcode_canonical,
+                    clean_full_address_canonical, 0 AS original_rank
+                    {diagnostics} {confidence}
+                FROM matched WHERE canonical_address_id IS NOT NULL
+                {alternatives}
+            )
+            SELECT ukam_address_id,
+                row_number() OVER (
+                    PARTITION BY ukam_address_id ORDER BY original_rank
+                ) AS candidate_rank,
+                choices.* EXCLUDE (ukam_address_id, original_rank),
+                original_rank = 0 AS is_accepted
+            FROM choices
+            QUALIFY candidate_rank <= $n
+            ORDER BY ukam_address_id, candidate_rank
+            """,
+            params={"n": top_n},
         )
 
     def join_input_columns(

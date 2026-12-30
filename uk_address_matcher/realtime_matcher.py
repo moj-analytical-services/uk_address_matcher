@@ -31,6 +31,7 @@ from uk_address_matcher.linking_model.matching.stages.base_stage import _StageLi
 from uk_address_matcher.linking_model.matching.stages.realtime_splink import (
     _RealTimeSplinkStage,
 )
+from uk_address_matcher.post_linkage.match_result.result import _validate_top_n
 from uk_address_matcher.preparation.prepare_canonical import (
     MANIFEST_FILENAME,
     _read_manifest,
@@ -95,7 +96,7 @@ class RealTimeAddressMatcher(AddressMatcher):
     through AddressMatcher on the same snapshot.
 
     Prepared scoring needs a dedicated DuckDB instance in autocommit mode. Reuse
-    sequentially, close each result and call close() before disconnecting.
+    sequentially for repeated requests.
     Set prepare_scoring=False to run without cached plans.
     """
 
@@ -190,16 +191,13 @@ class RealTimeAddressMatcher(AddressMatcher):
         *,
         top_n: int = 5,
     ) -> duckdb.DuckDBPyRelation:
-        """Return up to top_n distinct properties per input, in score order.
+        """Return up to top_n distinct properties per input, accepted match first.
 
         Score every input with Splink, including exact addresses. Each row includes
         the candidate's rank, weight and acceptance decision. Group by
         ukam_address_id when input IDs repeat. Inputs without candidates add no rows.
         """
-        if isinstance(top_n, bool) or not isinstance(top_n, int):
-            raise TypeError("top_n must be an integer.")
-        if top_n < 1:
-            raise ValueError("top_n must be positive.")
+        _validate_top_n(top_n)
         if len(self._scorers) != 1:
             raise ValueError("lookup requires exactly one SplinkStage.")
 
@@ -215,28 +213,7 @@ class RealTimeAddressMatcher(AddressMatcher):
         scorer._improve_top_n_matches = batch._improve_top_n_matches
         try:
             with worker.match(addresses_to_match) as result:
-                shortlist = result._require_splink_stage().best_matches_table
-                candidates = self.con.sql(
-                    f"""
-                    SELECT
-                        unique_id_r AS address_id,
-                        ukam_address_id_r AS ukam_address_id,
-                        candidate_rank,
-                        unique_id_l AS canonical_address_id,
-                        ukam_address_id_l AS canonical_ukam_address_id,
-                        clean_full_address_l AS clean_full_address_canonical,
-                        postcode_l AS postcode_canonical,
-                        c.match_weight,
-                        coalesce(unique_id_l = m.canonical_address_id, false)
-                            AS is_accepted
-                    FROM {shortlist} c
-                    JOIN ({result.matches().sql_query()}) m
-                      ON c.ukam_address_id_r = m.ukam_address_id
-                    WHERE candidate_rank <= ?
-                    ORDER BY ukam_address_id_r, candidate_rank
-                    """,
-                    params=[top_n],
-                )
+                candidates = result.matches(top_n=top_n, all_columns=True)
                 # Snapshot the shortlist before MatchResult drops its tables.
                 # DuckDB 1.5 already materialises parameterised queries.
                 if hasattr(candidates, "materialize"):
