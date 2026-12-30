@@ -15,9 +15,12 @@ from uk_address_matcher.post_linkage.distinguishing_features.acceptance import (
     _contextual_decisions,
     _contextual_eligibility,
     _contextual_reports,
+    _fitted_calibration,
+    _neither_strength_sql,
 )
 from uk_address_matcher.post_linkage.distinguishing_features.context import (
     _contextual_reranking_features,
+    _postcode_coverage_sql,
 )
 from uk_address_matcher.post_linkage.match_result.result import MatchResult
 from uk_address_matcher.sql_pipeline.match_reasons import MatchReason
@@ -145,18 +148,26 @@ def test_reporting_chooses_once_then_applies_each_policy() -> None:
     with duckdb.connect() as con:
         scored = con.sql("""
             SELECT * FROM (VALUES
-                (1, 1,  8, 0.95, 0, true,  0.80),
-                (1, 2,  7, 0.95, 0, true,  0.93),
-                (2, 1,  8, 0.95, 0, true,  0.50),
-                (2, 2,  7, 0.95, 0, true,  0.50),
-                (3, 1,  8, 0.95, 1, true,  0.93999),
-                (4, 1, -3, NULL, 0, true,  0.940),
-                (4, 2, -4, NULL, 0, true,  0.99),
-                (5, 1, 20, 0.98, 0, false, 0.99),
-                (5, 2, -4, 0.98, 0, true,  0.99),
-                (6, 1, 20, 0.98, 0, true,  0.49999)
-            ) t(input_id, original_rank, weight, support, rival_count, allowed,
-                selection_score)
+                (1, 1,  8, true,  0.80,    1.0),
+                (1, 2,  7, true,  0.93,    1.0),
+                (2, 1,  8, true,  0.50,    0.01),
+                (2, 2,  7, true,  0.50,  100.0),
+                (3, 1,  8, true,  0.93999, 1.0),
+                (4, 1, -3, true,  0.940,   1.0),
+                (4, 2, -4, true,  0.99,    1.0),
+                (5, 1, 20, false, 0.99,    1.0),
+                (5, 2, -4, true,  0.99,    1.0),
+                (6, 1, 20, true,  0.49999, 1.0),
+                -- Only the winner's rejection evidence affects confidence.
+                (7, 1, 10, true,  0.40,    0.01),
+                (7, 2, 10, true,  0.60,  100.0),
+                (8, 1, 10, true,  0.40,  100.0),
+                (8, 2, 10, true,  0.60,    0.01),
+                -- Sole candidates just above the Balanced and Precision cutoffs.
+                (9, 1, 20, true,  0.50,    1.8),
+                (10, 1, 20, true, 0.91,    1.0)
+            ) t(input_id, original_rank, weight, allowed,
+                selection_score, neither_strength)
         """)
         decisions = _contextual_decisions(con, scored).order("input_id")
         assert decisions.project(
@@ -168,16 +179,31 @@ def test_reporting_chooses_once_then_applies_each_policy() -> None:
             (4, 1, True, True),
             (5, None, False, False),
             (6, 1, True, False),
+            (7, 2, False, False),
+            (8, 2, True, False),
+            (9, 1, True, False),
+            (10, 1, True, True),
         ]
 
 
-@pytest.mark.parametrize("score", ["NULL::DOUBLE", "'NaN'::DOUBLE", "-0.01", "1.01"])
-def test_invalid_context_score_cannot_trigger_fallback(score: str) -> None:
+@pytest.mark.parametrize(
+    ("score", "strength"),
+    [
+        ("NULL", "1"),
+        ("'NaN'", "1"),
+        ("-0.01", "1"),
+        ("1.01", "1"),
+        ("0.98", "NULL"),
+        ("0.98", "'inf'"),
+        ("0.98", "0"),
+        ("0.98", "-1"),
+    ],
+)
+def test_invalid_context_score_cannot_trigger_fallback(score: str, strength: str) -> None:
     with duckdb.connect() as con:
         scored = con.sql(f"""
-            SELECT 1 AS input_id, 1 AS original_rank, 9 AS weight,
-                0.99 AS support, 0 AS rival_count, true AS allowed,
-                {score} AS selection_score
+            SELECT 1 AS input_id, 1 AS original_rank, 9 AS weight, true AS allowed,
+                {score}::DOUBLE AS selection_score, {strength}::DOUBLE AS neither_strength
         """)
         with pytest.raises(duckdb.Error, match="invalid contextual score"):
             _contextual_decisions(con, scored).fetchall()
@@ -232,7 +258,7 @@ def test_context_reports_keep_the_selected_alias_and_respect_abstentions() -> No
             con, shortlist, source, stage._improve_threshold_match_weight
         )
         scored = con.sql(f"""
-            SELECT f.*, g.allowed, CASE
+            SELECT f.*, g.allowed, 1.0 AS neither_strength, CASE
                 WHEN input_id = 4 THEN 0.30
                 WHEN input_id = 5 AND original_rank = 1 THEN 0.99
                 WHEN original_rank = 2 THEN 0.82
@@ -292,3 +318,54 @@ def test_report_lists_the_displaced_leader_as_an_alternative() -> None:
         assert "unique_id=10, ukam_address_id=101" in summary
         assert "FLAT B" not in summary
         assert "Final confidence: 0.98" in report
+
+
+def test_context_compares_numbers_roles_and_distinctive_words() -> None:
+    different, equivalent, unit, absent = _features("""
+        VALUES
+          (1, 21, 1, 9, '17A Lunar Annex', '17B LUNAR', NULL, NULL, NULL),
+          (2, 22, 1, 9, '17 Lunar Annexe', '17 LUNRA ANNEX', NULL, NULL, NULL),
+          (3, 23, 1, 9, '2 17 Lunar', '2 18 LUNAR', NULL, NULL, NULL),
+          (4, 24, 1, 9, 'Lunar', '1 LUNRA LUNAR', NULL, NULL, NULL)
+    """)
+    assert different["single_number_conflict"] and different["role_conflict"]
+    assert equivalent["initial_agreement"] and not equivalent["role_conflict"]
+    assert not equivalent["tail_conflict"]
+    assert unit["tail_conflict"] and not unit["single_number_conflict"]
+    assert not absent["tail_conflict"] and not absent["initial_agreement"]
+
+
+def test_legacy_export_and_invalid_calibration(monkeypatch: pytest.MonkeyPatch) -> None:
+    fitted = _fitted_calibration("contextual_selection")
+    weights = fitted["neither_weights"]
+    monkeypatch.delitem(fitted, "neither_weights")
+    assert _neither_strength_sql() == "1.0"
+    monkeypatch.setitem(fitted, "neither_weights", {"intercept": 1})
+    with pytest.raises(ValueError, match="features"):
+        _neither_strength_sql()
+    monkeypatch.setitem(fitted, "neither_weights", dict(weights, intercept=float("nan")))
+    with pytest.raises(ValueError, match="Non-finite"):
+        _neither_strength_sql()
+
+
+def test_coverage_checks_all_aliases_once_per_input() -> None:
+    with duckdb.connect() as con:
+        shortlist = con.sql("""
+            SELECT * FROM (VALUES
+              (1, 1, 'ZZ1 1AA', 'ZZ2 2BB'),
+              (2, 1, 'ZZ1 1AB', 'ZZ2 2BB'),
+              (2, 2, 'ZZ1 1AB', 'ZZ2 2BC'),
+              (3, 1, NULL, 'ZZ2 2BB'),
+              (4, 1, 'ZZ1', 'ZZ2 2BB'),
+              (5, 1, 'ZZ1 1AB', NULL),
+              (6, 1, 'ZZ2 2BC', 'ZZ2 2BC')
+            ) AS s(ukam_address_id_r, candidate_rank, postcode_r, postcode_l)
+        """)
+        canonical = con.sql("""
+            SELECT * FROM (VALUES
+                (1,'ZZ2 2BB'), (1,'ZZ1 1AA'), (2,'ZZ2 2BC'), (3,'ZZ1 1AB')
+            ) AS t(property_id, postcode)
+        """)
+        assert not con.sql(_postcode_coverage_sql(shortlist, canonical)).fetchall()
+        subset = canonical.filter("property_id <> 3")
+        assert con.sql(_postcode_coverage_sql(shortlist, subset)).fetchall() == [(2, 10)]

@@ -3,18 +3,26 @@ from __future__ import annotations
 import json
 import zlib
 from importlib.resources import files
+from pathlib import Path
 
 import duckdb
 import numpy as np
 import pandas as pd
 import pytest
 
-from dev_scripts.model_training.calibrate import fit_calibration
+from dev_scripts.model_training.calibrate import (
+    export_calibration,
+    fit_calibration,
+    fit_neither_weights,
+)
 from dev_scripts.model_training.train_context import (
     FEATURES,
     held_out_sql,
 )
 from dev_scripts.model_training.train_learned_acceptance import _fit, _model_sql
+from uk_address_matcher.post_linkage.distinguishing_features.acceptance import (
+    _neither_terms,
+)
 
 pytestmark = pytest.mark.model_training
 
@@ -69,3 +77,22 @@ def test_calibration_distinguishes_a_close_rival_from_no_rival() -> None:
     assert fit_calibration(rows) == pytest.approx((0, 1), abs=1e-5)
     with pytest.raises(ValueError, match="ordered"):
         fit_calibration(rows.assign(rival_score=0.9))
+
+
+def test_weighted_reviews_calibrate_only_the_rejection_term(tmp_path: Path) -> None:
+    for name in ("candidate_support", "contextual_selection"):
+        (tmp_path / f"{name}.sql").write_text("0.5", encoding="utf-8")
+    rows = pd.DataFrame(0.0, index=range(16), columns=list(_neither_terms()))
+    rows["score"] = [0.5] * 8 + [0.75] * 8
+    rows["target"] = [1, 0] * 4 + [1, 1, 1, 0] * 2
+    rows["rival_score"] = np.nan
+    rows["intercept"] = rows["sample_weight"] = 1.0
+    rows["role_conflict"] = 1 - rows.target
+    winners = tmp_path / "winners.parquet"
+    rows.to_parquet(winners)
+    export_calibration(tmp_path, winners, winners)
+    fitted = json.loads((tmp_path / "calibration.json").read_text(encoding="utf-8"))
+    assert "neither_weights" not in fitted["candidate_support"]
+    assert fitted["contextual_selection"]["neither_weights"]["role_conflict"] > 0
+    with pytest.raises(ValueError, match="unique winners"):
+        fit_neither_weights(rows.assign(own=2.0, competition=2.0))
