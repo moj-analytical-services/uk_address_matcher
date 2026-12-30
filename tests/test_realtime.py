@@ -42,6 +42,9 @@ def _prepare(root, mode):
                 (403, 'Laurel Grove', 'ZZ1 1ZZ', true),
                 (301, '4 Secret Terrace', 'DE3 4FG', false)
             ) t(unique_id, address_concat, postcode, permitted)
+            UNION ALL
+            SELECT 500 + i, i || ' Apple Blossom Way', 'XY9 1ZZ', true
+            FROM range(1, 8) t(i)
         """)
         prepare_canonical_folder(
             raw,
@@ -76,6 +79,8 @@ def test_quick_stages_filter_and_reuse(prepared, duck_con):
         canonical_address_filter="permitted",
     )
     excluded = [_request("4 Secret Terrace", "DE3 4FG")]
+    with pytest.raises(ValueError, match="SplinkStage"):
+        worker.lookup()
     with worker.match() as first:
         with worker.match(excluded) as second:
             assert _ids(second) == [None]
@@ -116,6 +121,46 @@ def test_no_cross_request_pairs_or_leaked_tables(prepared, duck_con):
     assert {t for (t,) in duck_con.execute("SHOW TABLES").fetchall()} <= {
         "__ukam_index_meta"
     }
+
+
+@pytest.mark.parametrize("prepare_scoring", [True, False])
+def test_lookup_returns_distinct_choices_per_input(prepared, duck_con, prepare_scoring):
+    # An exact match and an ambiguous request share the same public ID.
+    requests = [
+        _request("1 Bright Orchard Lane", "AB1 2CD"),
+        _request("Bright Orchard Lane", "AB1 2CD"),
+    ]
+    worker = RealTimeAddressMatcher(
+        prepared, requests, con=duck_con, prepare_scoring=prepare_scoring
+    )
+    rows = worker.lookup(top_n=2)
+    assert [
+        (r["ukam_address_id"], r["candidate_rank"], r["canonical_address_id"])
+        for r in rows
+    ] == [(1, 1, 101), (1, 2, 102), (2, 1, 101), (2, 2, 102)]
+    assert rows[0]["clean_full_address_canonical"] == "1 BRIGHT ORCHARD LANE"
+    assert rows[0]["postcode_canonical"] == "AB1 2CD"
+    assert [r["is_accepted"] for r in rows] == [True, False, False, False]
+    assert worker.lookup(top_n=1) == rows[::2]
+    assert worker.lookup([_request("Zyxwv")]) == []
+    with worker.match() as result:
+        assert _ids(result) == [101, None]
+        assert result._stage_diagnostics[0]["matched_this_stage"] == 1
+    worker.close()
+
+
+def test_lookup_can_expand_the_reranked_pool(prepared, duck_con):
+    request = [_request("Apple Blossom Way", "XY9 1ZZ")]
+    worker = RealTimeAddressMatcher(prepared, request, con=duck_con)
+    with pytest.raises(ValueError, match="top_n"):
+        worker.lookup(top_n=0)
+    with pytest.raises(TypeError, match="top_n"):
+        worker.lookup(top_n=True)
+    assert len(worker.lookup(top_n=6)) == 6
+    assert len(worker.lookup()) == 5
+    batch = [dict(request[0], address_id=i) for i in range(101)]
+    assert len(worker.lookup(batch, top_n=2)) == 202
+    worker.close()
 
 
 @pytest.mark.parametrize("rerank, local", [(False, False), (True, False), (True, True)])

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import copy
 from dataclasses import fields
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -59,6 +60,10 @@ def _probe(column: str, keys: duckdb.DuckDBPyRelation):
     return match | key.isnull() if None in values else match
 
 
+def _splink_options(stage: SplinkStage) -> dict:
+    return {f.name: getattr(stage, f.name) for f in fields(SplinkStage) if f.init}
+
+
 def _realtime_stage(stage: MatchingStage, prepare_scoring: bool) -> MatchingStage:
     if isinstance(stage, UniqueTrigramStage):
         return stage
@@ -72,8 +77,9 @@ def _realtime_stage(stage: MatchingStage, prepare_scoring: bool) -> MatchingStag
         and stage.custom_splink_settings is None
         and not stage.retain_intermediate_calculation_columns
     ):
-        options = {f.name: getattr(stage, f.name) for f in fields(SplinkStage) if f.init}
-        return _RealTimeSplinkStage(prepare_scoring=prepare_scoring, **options)
+        return _RealTimeSplinkStage(
+            prepare_scoring=prepare_scoring, **_splink_options(stage)
+        )
     raise ValueError(
         "Use ExactMatchStage(), PeeledAddressStage(), UniqueTrigramStage() or "
         "SplinkStage() with the bundled model and no intermediate columns "
@@ -174,6 +180,64 @@ class RealTimeAddressMatcher(AddressMatcher):
             if self._raw_messy.limit(101).count("*").fetchall()[0][0] <= 100:
                 return super().match()
             return self._match_batch()
+
+    def lookup(
+        self,
+        addresses_to_match: duckdb.DuckDBPyRelation
+        | list[AddressRecord]
+        | list[dict]
+        | None = None,
+        *,
+        top_n: int = 5,
+    ) -> list[dict]:
+        """Return up to top_n distinct properties per input, in score order.
+
+        Score every input with Splink, including exact addresses. Each dictionary
+        contains a candidate, its rank and whether Splink accepted it. Group by
+        ukam_address_id when input IDs repeat. Inputs without candidates add no rows.
+        """
+        if isinstance(top_n, bool) or not isinstance(top_n, int):
+            raise TypeError("top_n must be an integer.")
+        if top_n < 1:
+            raise ValueError("top_n must be positive.")
+        if len(self._scorers) != 1:
+            raise ValueError("lookup requires exactly one SplinkStage.")
+
+        # Share the snapshot and prepared plans without changing the match pipeline.
+        worker = copy(self)
+        scorer = self._scorers[0]
+        worker.stages = [scorer]
+        batch = SplinkStage(**_splink_options(scorer))
+        worker._batch_stages = [batch]
+        # Keep runner-up evidence for acceptance even when requesting one choice.
+        depth = scorer._improve_top_n_matches
+        batch._improve_top_n_matches = max(depth, top_n)
+        scorer._improve_top_n_matches = batch._improve_top_n_matches
+        try:
+            with worker.match(addresses_to_match) as result:
+                shortlist = result._require_splink_stage().best_matches_table
+                candidates = self.con.sql(f"""
+                    SELECT
+                        unique_id_r AS address_id,
+                        ukam_address_id_r AS ukam_address_id,
+                        candidate_rank,
+                        unique_id_l AS canonical_address_id,
+                        ukam_address_id_l AS canonical_ukam_address_id,
+                        clean_full_address_l AS clean_full_address_canonical,
+                        postcode_l AS postcode_canonical,
+                        c.match_weight,
+                        coalesce(unique_id_l = m.canonical_address_id, false)
+                            AS is_accepted
+                    FROM {shortlist} c
+                    JOIN ({result.matches().sql_query()}) m
+                      ON c.ukam_address_id_r = m.ukam_address_id
+                    WHERE candidate_rank <= {top_n}
+                    ORDER BY ukam_address_id_r, candidate_rank
+                """)
+                columns = candidates.columns
+                return [dict(zip(columns, row)) for row in candidates.fetchall()]
+        finally:
+            scorer._improve_top_n_matches = depth
 
     def _match_batch(self) -> MatchResult:
         options = _read_preparation_options(_read_manifest(self._raw_canonical, self.con))
