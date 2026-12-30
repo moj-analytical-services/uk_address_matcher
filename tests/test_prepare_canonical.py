@@ -1534,6 +1534,7 @@ def test_resume_canonical_across_interrupted_stages(tmp_path, monkeypatch):
     run(1)
     complete = json.loads(path.read_text())
     assert complete["status"] == "complete"
+    assert complete["row_counts"] == progress["row_counts"]
     assert complete["stages"]["hybrid"]
     assert not (folder / ".ukam_checkpoints").exists()
     assert set(complete["files"]) == {
@@ -1589,6 +1590,32 @@ def test_repair_lookups_and_upgrade_without_recleaning(
     loaded = load_prepared_canonical_data(folder, con)
     assert loaded.term_frequencies.order("token").fetchall() == expected
     assert loaded.inverted_index.order("index_strategy, key").fetchall() == expected_index
+
+
+def test_version_only_upgrade_never_publishes_an_incomplete_folder(
+    con, mutable_prepared_folder, canonical_data, monkeypatch
+):
+    folder = mutable_prepared_folder
+    path = folder / "ukam_manifest.json"
+    before = json.loads(path.read_text())
+    before["ukam_version"] = "2.0.0"
+    path.write_text(json.dumps(before))
+    monkeypatch.setattr("uk_address_matcher.__version__", "2.0.1")
+    replace = Path.replace
+    statuses = []
+
+    def observe_publish(source, target):
+        if target == path:
+            statuses.append(json.loads(source.read_text())["status"])
+        return replace(source, target)
+
+    monkeypatch.setattr(Path, "replace", observe_publish)
+    prepare_canonical_folder(canonical_data, folder, con=con, preparation_mode="high")
+    after = json.loads(path.read_text())
+    assert statuses == ["complete"]
+    assert after["ukam_version"] == "2.0.1"
+    assert after["files"] == before["files"]
+    assert after["row_counts"] == before["row_counts"]
 
 
 def test_resume_rejects_incompatible_folders(
@@ -1665,6 +1692,7 @@ def test_repair_hybrid_keeps_compatible_core_files(
     prepare_canonical_folder(canonical_data, folder, con=con, preparation_mode="high")
     repaired = json.loads(path.read_text())
     assert repaired["status"] == "complete"
+    assert repaired["row_counts"] == manifest["row_counts"]
     assert repaired["hybrid"]["directory"] != manifest["hybrid"]["directory"]
     assert all((folder / name).is_file() for name in repaired["files"])
     assert all((folder / name).stat().st_mtime_ns == t for name, t in times.items())

@@ -927,7 +927,11 @@ def _prepare_canonical_folder(
             profile,
             outputs,
         )
+        if not checkpoints.pending:
+            checkpoints.finish()
+            return
 
+    pending = checkpoints.pending if checkpoints else set(outputs)
     artefact_columns: dict[str, list[str]] = {}
     artefact_paths: list[str] = []
     remote_tables: dict[
@@ -943,8 +947,6 @@ def _prepare_canonical_folder(
         settings: _ParquetArtefactSettings = _STANDARD_PARQUET_SETTINGS,
     ) -> None:
         row_counts[stage] = relation.count("*").fetchall()[0][0]
-        if checkpoints and stage in checkpoints.stages:
-            return
         (name,) = outputs[stage]
         if checkpoints:
             path = checkpoints.folder / name
@@ -960,7 +962,6 @@ def _prepare_canonical_folder(
         if stored is not None
         else reuse("cleaned")
     )
-    tf_table = reuse("term_frequencies")
     owned_chunks: dict[str, int] = {}
     if df_clean is None:
         precleaned = reuse("precleaned")
@@ -987,17 +988,19 @@ def _prepare_canonical_folder(
             if checkpoints:
                 checkpoints.snapshot("precleaned", _storage, list(owned_chunks))
         else:
-            # Finishing queries and then releases the source by its table name.
+            # The finishing step uses the table name to release the source.
             name = f"__ukam_chunked_addresses_{uuid4().hex}"
             con.register(name, precleaned)
             if _storage is not None:
                 _storage.retain_view(name)
             precleaned = con.table(name)
-    if tf_table is None:
+    if "term_frequencies" in pending:
         tf_table = _derive_term_frequencies_from_precleaned(
             precleaned if df_clean is None else df_clean, con
         )
-    export("term_frequencies", tf_table)
+        export("term_frequencies", tf_table)
+    elif df_clean is None:
+        tf_table = reuse("term_frequencies")
 
     if df_clean is None:
         df_clean = prepare_data_for_matching(
@@ -1027,9 +1030,8 @@ def _prepare_canonical_folder(
                 f"* EXCLUDE ({', '.join(pre_artefact_drop_columns)})"
             )
 
-    inverted_index = reuse("inverted_index")
     base_index = None
-    if inverted_index is None:
+    if "inverted_index" in pending:
         base_index = reuse("base_index")
         if base_index is None:
             base_index = derive_inverted_index(
@@ -1042,64 +1044,47 @@ def _prepare_canonical_folder(
             )
             if checkpoints and profile.postcode_features:
                 checkpoints.snapshot("base_index", _storage, [base_index.alias])
-        inverted_index = base_index
-
-    if profile.postcode_features:
-        roadlike_places = reuse("roadlike_places")
-        district_endings = reuse("district_endings")
-        if (
-            stored is None
-            or base_index is not None
-            or roadlike_places is None
-            or district_endings is None
-        ):
-            roads, local_features, updated_index, endings = _derive_postcode_features(
-                df_clean,
-                con,
-                include_local_keys=stored is None,
-                include_road_catalogue=roadlike_places is None,
-                include_district_endings=district_endings is None,
-                singleton_trigram_index=base_index,
-                num_of_chunks=num_of_chunks,
-                show_progress=progress_mode,
-                _storage=_storage,
-            )
-            if updated_index is not None:
-                inverted_index = updated_index
-            if roads is not None:
-                roadlike_places = roads
-            if endings is not None:
-                district_endings = endings
-        if base_index is None:
-            singletons = (
-                inverted_index.filter(
-                    f"index_strategy = '{TRIGRAM_SINGLETON_DISTRICT_INDEX.name}'"
-                )
-                .count("*")
-                .fetchall()[0][0]
-            )
-        else:
-            singletons = (
+    inverted_index = base_index
+    if profile.postcode_features and pending.intersection(
+        {"canonical_addresses", "inverted_index", "roadlike_places", "district_endings"}
+    ):
+        roads, local_features, updated_index, endings = _derive_postcode_features(
+            df_clean,
+            con,
+            include_local_keys=stored is None,
+            include_road_catalogue="roadlike_places" in pending,
+            include_district_endings="district_endings" in pending,
+            singleton_trigram_index=base_index,
+            num_of_chunks=num_of_chunks,
+            show_progress=progress_mode,
+            _storage=_storage,
+        )
+        if roads is not None:
+            export("roadlike_places", roads)
+        if endings is not None:
+            export("district_endings", endings)
+        if updated_index is not None:
+            inverted_index = updated_index
+        if base_index is not None:
+            row_counts[TRIGRAM_SINGLETON_DISTRICT_INDEX.name] = (
                 inverted_index.count("*").fetchall()[0][0]
                 - base_index.count("*").fetchall()[0][0]
             )
-        row_counts[TRIGRAM_SINGLETON_DISTRICT_INDEX.name] = singletons
-        export("roadlike_places", roadlike_places)
-        export("district_endings", district_endings)
-    export("inverted_index", inverted_index, _INVERTED_INDEX_PARQUET_SETTINGS)
+    if inverted_index is not None:
+        export("inverted_index", inverted_index, _INVERTED_INDEX_PARQUET_SETTINGS)
 
     canonical_paths = [
         str(artefact_path(name)) for name in outputs["canonical_addresses"]
     ]
-    addr_count = df_clean.count("*").fetchall()[0][0]
-    row_counts["canonical_addresses"] = addr_count
     if stored is None:
+        addr_count = df_clean.count("*").fetchall()[0][0]
+        row_counts["canonical_addresses"] = addr_count
         if profile.postcode_features:
             road_features = _add_canonical_road_blocking_keys(
                 df_clean,
                 con,
                 num_of_chunks=num_of_chunks,
-                roadlike_places=roadlike_places,
+                roadlike_places=roads if roads is not None else reuse("roadlike_places"),
                 _stored_unique_address_ids=True,
                 _storage=_storage,
             )
@@ -1149,7 +1134,7 @@ def _prepare_canonical_folder(
         artefact_paths.extend(canonical_paths)
 
     hybrid = None
-    if profile.hybrid_retrieval and not (checkpoints and "hybrid" in checkpoints.stages):
+    if "hybrid" in pending:
         logger.info("Building canonical character retrieval indexes (%s)", profile.mode)
         hybrid, hybrid_paths = _write_hybrid_sidecar(
             con,

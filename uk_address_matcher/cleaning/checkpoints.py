@@ -14,6 +14,9 @@ from uk_address_matcher.cleaning.steps.hybrid_blocking import (
     _load_hybrid_sidecar,
     _profile_hybrid_config,
 )
+from uk_address_matcher.cleaning.steps.inverted_index import (
+    TRIGRAM_SINGLETON_DISTRICT_INDEX,
+)
 
 if TYPE_CHECKING:
     from duckdb import DuckDBPyConnection, DuckDBPyRelation
@@ -91,6 +94,7 @@ class _PreparationCheckpoints:
         self.manifest = manifest
         self.files = manifest["files"]
         self.stages: dict[str, list[str]] = {}
+        self.pending = set(outputs)
         manifest.update(
             checkpoint_version=1,
             input_fingerprint=_input_fingerprint(con, data),
@@ -108,7 +112,9 @@ class _PreparationCheckpoints:
                     "overwrite=True to rebuild."
                 ) from exc
             self._restore(previous, profile, outputs)
-        self._publish()
+        # A metadata-only upgrade can publish the complete manifest in one step.
+        if self.pending:
+            self._publish()
 
     def _restore(self, previous: dict, profile: _RunProfile, outputs: dict) -> None:
         if not isinstance(previous, dict) or previous.get("checkpoint_version") != 1:
@@ -145,6 +151,7 @@ class _PreparationCheckpoints:
                 "Invalid preparation checkpoint. Rebuild with overwrite=True."
             )
 
+        counts = previous["row_counts"]
         for stage, version in current["stage_versions"].items():
             names = previous["stages"].get(stage)
             if (
@@ -159,6 +166,7 @@ class _PreparationCheckpoints:
                 != current["inverted_index_portfolio"]
             ):
                 continue
+            count_keys = ()
             if stage in _SUPERSEDES.values():
                 count = sum(
                     name.startswith(f"{_CHECKPOINT_DIR}/{stage}/")
@@ -176,6 +184,11 @@ class _PreparationCheckpoints:
                 expected = names
             else:
                 expected = outputs.get(stage)
+                count_keys = (stage,)
+                if stage == "inverted_index" and profile.postcode_features:
+                    count_keys += (TRIGRAM_SINGLETON_DISTRICT_INDEX.name,)
+                if not all(isinstance(counts.get(key), int) for key in count_keys):
+                    continue
             if names != expected or not all(
                 self._valid(name, previous["files"].get(name)) for name in names
             ):
@@ -184,12 +197,12 @@ class _PreparationCheckpoints:
                 current["hybrid"] = previous["hybrid"]
             self.stages[stage] = names
             self.files.update({name: previous["files"][name] for name in names})
-            if stage in previous["row_counts"]:
-                current["row_counts"][stage] = previous["row_counts"][stage]
+            current["row_counts"].update({key: counts[key] for key in count_keys})
+        self.pending.difference_update(self.stages)
         if (
-            previous["status"] == "complete"
+            not self.pending
+            and previous["status"] == "complete"
             and previous["ukam_version"] == current["ukam_version"]
-            and outputs.keys() <= self.stages.keys()
         ):
             raise FileExistsError(
                 f"Output folder '{self.folder}' already contains prepared files. "
@@ -256,7 +269,9 @@ class _PreparationCheckpoints:
                 ).columns,
             }
         self.stages[stage] = names
-        obsolete = self.stages.pop(_SUPERSEDES[stage], []) if stage in _SUPERSEDES else []
+        self.pending.discard(stage)
+        source = _SUPERSEDES.get(stage)
+        obsolete = self.stages.pop(source, []) if source else []
         for name in obsolete:
             del self.files[name]
         self._publish()
