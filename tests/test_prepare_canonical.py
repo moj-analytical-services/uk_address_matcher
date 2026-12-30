@@ -1474,7 +1474,7 @@ def test_prepare_rejects_cleaning_num_chunks_above_supported_digits(
         )
 
 
-def test_resume_canonical_across_interrupted_stages(tmp_path, monkeypatch):
+def test_resume_canonical_across_interrupted_stages(tmp_path, monkeypatch, caplog):
     source = tmp_path / "input.csv"
     _write_raw_canonical_csv(source, CANONICAL_RECORDS)
     folder = tmp_path / "output"
@@ -1531,7 +1531,14 @@ def test_resume_canonical_across_interrupted_stages(tmp_path, monkeypatch):
         load_prepared_canonical_data(folder, connection)
 
     monkeypatch.setattr(chunking_strategies, "_derive_postcode_features", repeated)
+    caplog.set_level(logging.INFO, logger="uk_address_matcher")
     run(1)
+    assert "Resuming interrupted canonical preparation." in caplog.messages
+    assert "Will rebuild the hybrid index." in caplog.messages
+    assert any(
+        msg.startswith("Will reuse") and "canonical addresses" in msg
+        for msg in caplog.messages
+    )
     complete = json.loads(path.read_text())
     assert complete["status"] == "complete"
     assert complete["row_counts"] == progress["row_counts"]
@@ -1550,7 +1557,7 @@ def test_resume_canonical_across_interrupted_stages(tmp_path, monkeypatch):
 
 
 def test_repair_lookups_and_upgrade_without_recleaning(
-    con, mutable_prepared_folder, canonical_data, monkeypatch
+    con, mutable_prepared_folder, canonical_data, monkeypatch, caplog
 ):
     folder = mutable_prepared_folder
     path = folder / "ukam_manifest.json"
@@ -1578,9 +1585,17 @@ def test_repair_lookups_and_upgrade_without_recleaning(
     monkeypatch.setattr(
         chunking_strategies, "clean_data_pre_term_frequencies", unexpected_clean
     )
+    caplog.set_level(logging.INFO, logger="uk_address_matcher")
     prepare_canonical_folder(
         canonical_data, folder, con=con, preparation_mode="high", cleaning_num_chunks=1
     )
+    plan = caplog.text.partition("Saved canonical preparation checkpoint")[0]
+    assert f"Found an existing canonical folder at '{folder}'" in plan
+    assert "Updating the prepared folder from UKAM 2.0.0 to 2.0.1" in plan
+    assert f"Will generate missing file '{frequencies.name}'" in plan
+    assert f"Will rebuild '{district.name}'" in plan
+    assert f"Will rebuild '{index.name}'" in plan
+    assert "Resuming interrupted" not in plan
     after = json.loads(path.read_text())
     assert after["ukam_version"] == "2.0.1"
     assert after["hybrid"] == before["hybrid"]
@@ -1593,7 +1608,7 @@ def test_repair_lookups_and_upgrade_without_recleaning(
 
 
 def test_version_only_upgrade_never_publishes_an_incomplete_folder(
-    con, mutable_prepared_folder, canonical_data, monkeypatch
+    con, mutable_prepared_folder, canonical_data, monkeypatch, caplog
 ):
     folder = mutable_prepared_folder
     path = folder / "ukam_manifest.json"
@@ -1610,7 +1625,10 @@ def test_version_only_upgrade_never_publishes_an_incomplete_folder(
         return replace(source, target)
 
     monkeypatch.setattr(Path, "replace", observe_publish)
+    caplog.set_level(logging.INFO, logger="uk_address_matcher")
     prepare_canonical_folder(canonical_data, folder, con=con, preparation_mode="high")
+    assert "Only ukam_manifest.json will change." in caplog.text
+    assert "Will rebuild" not in caplog.text
     after = json.loads(path.read_text())
     assert statuses == ["complete"]
     assert after["ukam_version"] == "2.0.1"
@@ -1645,7 +1663,9 @@ def test_resume_rejects_incompatible_folders(
         prepare_canonical_folder(canonical_data, folder, con=con, preparation_mode="high")
 
 
-def test_resume_rebuilds_incomplete_canonical_chunk_set(con, tmp_path, canonical_data):
+def test_resume_rebuilds_incomplete_canonical_chunk_set(
+    con, tmp_path, canonical_data, caplog
+):
     def prepare():
         prepare_canonical_folder(
             canonical_data,
@@ -1666,7 +1686,10 @@ def test_resume_rebuilds_incomplete_canonical_chunk_set(con, tmp_path, canonical
     first.unlink()
     with pytest.raises(ValueError, match="Canonical files differ"):
         load_prepared_canonical_data(tmp_path, con)
+    caplog.set_level(logging.INFO, logger="uk_address_matcher")
     prepare()
+    assert "Will rebuild all 2 canonical address chunks" in caplog.text
+    assert "Updating the prepared folder" not in caplog.text
     assert first.exists() and second.exists()
     assert index.stat().st_mtime_ns == index_time
     addresses = load_prepared_canonical_data(tmp_path, con).addresses
@@ -1698,26 +1721,31 @@ def test_repair_hybrid_keeps_compatible_core_files(
     assert all((folder / name).stat().st_mtime_ns == t for name, t in times.items())
 
 
-def test_prepare_overwrite_false_raises(con, canonical_data):
+def test_prepare_overwrite_false_raises(con, canonical_data, caplog):
     with tempfile.TemporaryDirectory() as tmp:
         prepare_canonical_folder(
             canonical_data, output_folder=tmp, con=con, overwrite=True
         )
+        caplog.set_level(logging.INFO, logger="uk_address_matcher")
         with pytest.raises(FileExistsError):
             prepare_canonical_folder(
                 canonical_data, output_folder=tmp, con=con, overwrite=False
             )
+        assert (
+            "The prepared folder is up to date. No files will change." in caplog.messages
+        )
 
 
-def test_prepare_overwrite_true_succeeds(con, canonical_data):
+def test_prepare_overwrite_true_succeeds(con, canonical_data, caplog):
     with tempfile.TemporaryDirectory() as tmp:
         prepare_canonical_folder(
             canonical_data, output_folder=tmp, con=con, overwrite=True
         )
-        # Should not raise on second write
+        caplog.set_level(logging.INFO, logger="uk_address_matcher")
         prepare_canonical_folder(
             canonical_data, output_folder=tmp, con=con, overwrite=True
         )
+        assert "Found an existing canonical folder" not in caplog.text
 
 
 @pytest.mark.parametrize("add_debug_features", [False, True])

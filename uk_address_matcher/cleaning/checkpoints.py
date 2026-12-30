@@ -116,7 +116,9 @@ class _PreparationCheckpoints:
         if self.pending:
             self._publish()
 
-    def _restore(self, previous: dict, profile: _RunProfile, outputs: dict) -> None:
+    def _restore(
+        self, previous: dict, profile: _RunProfile, outputs: dict[str, list[str]]
+    ) -> None:
         if not isinstance(previous, dict) or previous.get("checkpoint_version") != 1:
             raise FileExistsError(
                 "No supported checkpoint in the existing manifest. Use a new "
@@ -204,11 +206,53 @@ class _PreparationCheckpoints:
             and previous["status"] == "complete"
             and previous["ukam_version"] == current["ukam_version"]
         ):
+            logger.info("The prepared folder is up to date. No files will change.")
             raise FileExistsError(
                 f"Output folder '{self.folder}' already contains prepared files. "
                 "Set overwrite=True to replace them."
             )
-        logger.info("Resuming canonical preparation. Reusing %s", list(self.stages))
+        self._log_plan(previous, outputs)
+
+    def _log_plan(self, previous: dict, outputs: dict[str, list[str]]) -> None:
+        if previous["status"] == "in_progress":
+            logger.info("Resuming interrupted canonical preparation.")
+        if previous["ukam_version"] != self.manifest["ukam_version"]:
+            logger.info(
+                "Updating the prepared folder from UKAM %s to %s.",
+                previous["ukam_version"],
+                self.manifest["ukam_version"],
+            )
+        if not self.pending:
+            logger.info(
+                "All outputs passed verification. Only %s will change.", MANIFEST_FILENAME
+            )
+            return
+        if self.stages:
+            labels = {
+                "precleaned": "pre-cleaned addresses",
+                "cleaned": "cleaned addresses",
+                "hybrid": "hybrid index",
+            }
+            verified = (labels.get(s, s.replace("_", " ")) for s in self.stages)
+            logger.info("Will reuse %s.", ", ".join(verified))
+        for stage, names in outputs.items():
+            if stage not in self.pending:
+                continue
+            if stage == "hybrid":
+                logger.info("Will rebuild the hybrid index.")
+            elif len(names) > 1:
+                logger.info(
+                    "Will rebuild all %d canonical address chunks because the set "
+                    "is incomplete or outdated.",
+                    len(names),
+                )
+            elif not (self.folder / names[0]).is_file():
+                logger.info("Will generate missing file '%s'.", names[0])
+            else:
+                logger.info(
+                    "Will rebuild '%s' because its checkpoint is invalid or outdated.",
+                    names[0],
+                )
 
     def _valid_hybrid(
         self, previous: dict, names: list[str], profile: _RunProfile

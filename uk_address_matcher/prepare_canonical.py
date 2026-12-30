@@ -893,7 +893,13 @@ def _prepare_canonical_folder(
         output_folder_path.mkdir(parents=True, exist_ok=True)
         if overwrite:
             _clear_stale_artefacts(output_folder_path)
-        elif not (output_folder_path / MANIFEST_FILENAME).exists() and any(
+        elif (output_folder_path / MANIFEST_FILENAME).exists():
+            logger.info(
+                "Found an existing canonical folder at '%s'. Checking %s.",
+                output_folder_path,
+                MANIFEST_FILENAME,
+            )
+        elif any(
             (output_folder_path / name).exists()
             for name in _MANAGED_FILES
             if not name.endswith(".tmp")
