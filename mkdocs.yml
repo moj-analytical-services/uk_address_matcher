@@ -84,6 +84,7 @@ exclude_docs: |
 nav:
   - Overview: index.md
   - Getting started: get_started.md
+  - Real-time matching: realtime_matching.md
   - Choosing a matching threshold: choosing_a_matching_threshold.md
   - Optimising accuracy: optimising_accuracy.md
   - Labelling: labelling.md
