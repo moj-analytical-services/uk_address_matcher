@@ -249,19 +249,24 @@ def test_prepared_scoring_alternates_inputs_and_releases_plans(
             WHERE starts_with(name, 'ukam_plans_') ORDER BY name
         """).fetchall()
 
+    def disabled_optimizers():
+        settings = duck_con.sql("SELECT current_setting('disabled_optimizers')")
+        return settings.fetchall()[0][0]
+
+    assert type(worker.stages[0]) is type(control.stages[0])
+    assert worker.stages[0].prepare_scoring and not control.stages[0].prepare_scoring
     expected = []
     for request in requests:
         with control.match(request) as result:
             expected.append(rows(result))
     assert expected[1][0][1] == 201
+    assert not plans()
     duck_con.execute("SET disabled_optimizers='join_order'")
     with worker.match() as empty:
         assert rows(empty) == expected[0]
     active = plans()
     assert active
-    assert duck_con.sql("SELECT current_setting('disabled_optimizers')").fetchall() == [
-        ("join_order",)
-    ]
+    assert disabled_optimizers() == "join_order"
     with worker.match(requests[1]) as live:
         for i in (0, 2, 1):
             with worker.match(requests[i]) as result:
@@ -269,6 +274,7 @@ def test_prepared_scoring_alternates_inputs_and_releases_plans(
                 assert plans() == active
         assert rows(live) == expected[1]
         assert duck_con.table(live._splink_stage.predictions_table).fetchall()
+    assert disabled_optimizers() == "join_order"
     worker.stages[0].minimum_match_weight = 1000
     with worker.match([first]) as result:
         assert rows(result)[0][1] is None

@@ -25,7 +25,7 @@ from benchmarking.insights.types import (
 )
 from benchmarking.utils.io import setup_connection
 from uk_address_matcher import AddressMatcher
-from uk_address_matcher.prepare_canonical import load_prepared_canonical_data
+from uk_address_matcher.preparation.prepare_canonical import load_prepared_canonical_data
 
 if TYPE_CHECKING:
     import duckdb

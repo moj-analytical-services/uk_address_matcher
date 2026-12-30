@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from dataclasses import fields
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
 import duckdb
@@ -21,7 +20,6 @@ from uk_address_matcher.cleaning.steps.unseen_tokens import _VOCABULARY_TOKENS_S
 from uk_address_matcher.helpers.canonical_inputs import (
     _normalise_and_validate_address_input,
 )
-from uk_address_matcher.helpers.path_parsing import is_remote_folder_reference
 from uk_address_matcher.linking_model.matching.stages import (
     ExactMatchStage,
     PeeledAddressStage,
@@ -29,21 +27,16 @@ from uk_address_matcher.linking_model.matching.stages import (
     UniqueTrigramStage,
 )
 from uk_address_matcher.linking_model.matching.stages.base_stage import _StageList
-from uk_address_matcher.linking_model.matching.stages.prepared_splink import (
-    _PreparedRealTimeSplinkStage,
-)
 from uk_address_matcher.linking_model.matching.stages.realtime_splink import (
     _RealTimeSplinkStage,
 )
-from uk_address_matcher.prepare_canonical import (
+from uk_address_matcher.preparation.prepare_canonical import (
     MANIFEST_FILENAME,
-    _ParquetArtefactSettings,
     _read_manifest,
     _read_preparation_options,
-    _sha256_file,
-    _write_parquet_artefact,
     load_prepared_canonical_data,
 )
+from uk_address_matcher.preparation.prepare_realtime import _local_folder, _lookup_folder
 from uk_address_matcher.sql_pipeline.helpers import _uid
 from uk_address_matcher.sql_pipeline.runner import _request_aliases
 
@@ -55,51 +48,6 @@ if TYPE_CHECKING:
     from uk_address_matcher.logging.progress import ShowProgress
     from uk_address_matcher.post_linkage.match_result import MatchResult
     from uk_address_matcher.sql_pipeline.runner import DebugOptions
-
-
-def _local_folder(folder: str | Path) -> Path:
-    if not isinstance(folder, (str, Path)) or is_remote_folder_reference(folder):
-        raise ValueError("Realtime matching requires a local prepared folder.")
-    return Path(folder)
-
-
-def _lookup_folder(folder: Path) -> Path:
-    # Bind lookups to a specific snapshot, including all canonical chunks.
-    return folder / "ukam_realtime_v1" / _sha256_file(folder / MANIFEST_FILENAME)
-
-
-def prepare_realtime_index(folder: str | Path, *, con: duckdb.DuckDBPyConnection) -> None:
-    """Optionally accelerate an existing local snapshot without re-cleaning it.
-
-    Write sorted, narrow Parquets so equality probes can skip row groups.
-    Sorting can spill to DuckDB's temp directory. The original files stay intact.
-    """
-    root = _local_folder(folder)
-    if not (root / MANIFEST_FILENAME).is_file():
-        raise ValueError("A prepared manifest is required to build realtime lookups.")
-    target = _lookup_folder(root)
-    if target.is_dir():
-        return
-    prepared = load_prepared_canonical_data(root, con, _include_postcode_features=False)
-    target.parent.mkdir(exist_ok=True)
-    with TemporaryDirectory(dir=target.parent) as tmp:
-        for name, relation, column in (
-            ("postings", prepared.inverted_index, "key"),
-            ("frequencies", prepared.term_frequencies, "token"),
-            ("locations", prepared.addresses.project("unique_id, postcode"), "unique_id"),
-        ):
-            _write_parquet_artefact(
-                con,
-                relation,
-                Path(tmp) / f"{name}.parquet",
-                settings=_ParquetArtefactSettings(
-                    row_group_size=8192,
-                    sort_columns=(column,),
-                    max_threads=2,
-                    compression_level=1,
-                ),
-            )
-        Path(tmp).rename(target)
 
 
 def _probe(column: str, keys: duckdb.DuckDBPyRelation):
@@ -125,9 +73,7 @@ def _realtime_stage(stage: MatchingStage, prepare_scoring: bool) -> MatchingStag
         and not stage.retain_intermediate_calculation_columns
     ):
         options = {f.name: getattr(stage, f.name) for f in fields(SplinkStage) if f.init}
-        if prepare_scoring:
-            return _PreparedRealTimeSplinkStage(**options)
-        return _RealTimeSplinkStage(**options)
+        return _RealTimeSplinkStage(prepare_scoring=prepare_scoring, **options)
     raise ValueError(
         "Use ExactMatchStage(), PeeledAddressStage(), UniqueTrigramStage() or "
         "SplinkStage() with the bundled model and no intermediate columns "
@@ -142,7 +88,7 @@ class RealTimeAddressMatcher(AddressMatcher):
     where available, and the batch scoring defaults. Larger requests run
     through AddressMatcher on the same snapshot.
 
-    Prepared scoring needs a dedicated connection in autocommit mode. Reuse
+    Prepared scoring needs a dedicated DuckDB instance in autocommit mode. Reuse
     sequentially, close each result and call close() before disconnecting.
     Set prepare_scoring=False to run without cached plans.
     """
@@ -161,8 +107,7 @@ class RealTimeAddressMatcher(AddressMatcher):
     ):
         root = _local_folder(canonical_addresses)
         self._batch_stages = stages
-        if stages is None:
-            stages = _default_stages()
+        stages = _default_stages() if stages is None else stages
         prepare_scoring = prepare_scoring and debug_options is None
         super().__init__(
             root,
@@ -182,7 +127,7 @@ class RealTimeAddressMatcher(AddressMatcher):
             _include_postcode_features=False,
         )
         self._addresses = prepared.addresses
-        self._scorers = [s for s in self.stages if isinstance(s, SplinkStage)]
+        self._scorers = [s for s in self.stages if isinstance(s, _RealTimeSplinkStage)]
         if not self._scorers:
             return
         self._tf_table = prepared.term_frequencies
@@ -201,8 +146,7 @@ class RealTimeAddressMatcher(AddressMatcher):
     def close(self) -> None:
         """Release prepared scoring plans without closing the caller's connection."""
         for stage in self._scorers:
-            if isinstance(stage, _PreparedRealTimeSplinkStage):
-                stage.close()
+            stage.close()
 
     @classmethod
     def available_stages(cls) -> list[type[MatchingStage]]:
@@ -290,9 +234,7 @@ class RealTimeAddressMatcher(AddressMatcher):
         )
         postings = self._postings.filter(_probe("key", requests))
         frequencies = self._tf_table.filter(_probe("token", words))
-        for stage in self._scorers:
-            stage._unseen_vocabulary = frequencies
-        return prepare_data_for_matching(
+        result = prepare_data_for_matching(
             cleaned,
             self.con,
             num_of_chunks=self.cleaning_num_chunks,
@@ -305,3 +247,7 @@ class RealTimeAddressMatcher(AddressMatcher):
             debug_options=self.debug_options,
             show_progress="off",
         )
+        # Cleaning already materialised this request's vocabulary.
+        for stage in self._scorers:
+            stage._unseen_vocabulary = self.con.table("__ukam__tmp_rel_tok_freq")
+        return result

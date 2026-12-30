@@ -4,7 +4,7 @@ from uk_address_matcher import AddressMatcher, SplinkStage
 from uk_address_matcher.post_linkage.identify_distinguishing_tokens import (
     improve_predictions_using_distinguishing_tokens,
 )
-from uk_address_matcher.prepare_canonical import prepare_canonical_folder
+from uk_address_matcher.preparation.prepare_canonical import prepare_canonical_folder
 
 
 def test_wrong_postcode_promotion_respects_road_and_premise_guards():

@@ -54,7 +54,7 @@ from uk_address_matcher.logging.progress import (
     resolve_progress_mode,
 )
 from uk_address_matcher.post_linkage.match_result import MatchResult
-from uk_address_matcher.prepare_canonical import (
+from uk_address_matcher.preparation.prepare_canonical import (
     _read_manifest,
     _read_preparation_options,
     load_prepared_canonical_data,
