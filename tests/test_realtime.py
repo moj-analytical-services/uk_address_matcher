@@ -133,20 +133,29 @@ def test_lookup_returns_distinct_choices_per_input(prepared, duck_con, prepare_s
     worker = RealTimeAddressMatcher(
         prepared, requests, con=duck_con, prepare_scoring=prepare_scoring
     )
-    rows = worker.lookup(top_n=2)
-    assert [
-        (r["ukam_address_id"], r["candidate_rank"], r["canonical_address_id"])
-        for r in rows
-    ] == [(1, 1, 101), (1, 2, 102), (2, 1, 101), (2, 2, 102)]
-    assert rows[0]["clean_full_address_canonical"] == "1 BRIGHT ORCHARD LANE"
-    assert rows[0]["postcode_canonical"] == "AB1 2CD"
-    assert [r["is_accepted"] for r in rows] == [True, False, False, False]
-    assert worker.lookup(top_n=1) == rows[::2]
-    assert worker.lookup([_request("Zyxwv")]) == []
+    choices = worker.lookup(top_n=2)
+    assert isinstance(choices, duckdb.DuckDBPyRelation)
+    assert choices.select(
+        "ukam_address_id, candidate_rank, canonical_address_id, is_accepted"
+    ).fetchall() == [
+        (1, 1, 101, True),
+        (1, 2, 102, False),
+        (2, 1, 101, False),
+        (2, 2, 102, False),
+    ]
+    first = worker.lookup(top_n=1)
+    empty = worker.lookup([_request("Zyxwv")])
+    assert empty.columns == choices.columns
+    assert empty.fetchall() == []
     with worker.match() as result:
         assert _ids(result) == [101, None]
         assert result._stage_diagnostics[0]["matched_this_stage"] == 1
     worker.close()
+    # A lookup owns its rows even after other requests and plan cleanup.
+    assert choices.filter("candidate_rank = 1").fetchall() == first.fetchall()
+    assert choices.filter("is_accepted").select(
+        "clean_full_address_canonical, postcode_canonical"
+    ).fetchall() == [("1 BRIGHT ORCHARD LANE", "AB1 2CD")]
 
 
 def test_lookup_can_expand_the_reranked_pool(prepared, duck_con):

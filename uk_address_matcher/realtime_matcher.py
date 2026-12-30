@@ -189,11 +189,11 @@ class RealTimeAddressMatcher(AddressMatcher):
         | None = None,
         *,
         top_n: int = 5,
-    ) -> list[dict]:
+    ) -> duckdb.DuckDBPyRelation:
         """Return up to top_n distinct properties per input, in score order.
 
-        Score every input with Splink, including exact addresses. Each dictionary
-        contains a candidate, its rank and whether Splink accepted it. Group by
+        Score every input with Splink, including exact addresses. Each row includes
+        the candidate's rank, weight and acceptance decision. Group by
         ukam_address_id when input IDs repeat. Inputs without candidates add no rows.
         """
         if isinstance(top_n, bool) or not isinstance(top_n, int):
@@ -216,7 +216,8 @@ class RealTimeAddressMatcher(AddressMatcher):
         try:
             with worker.match(addresses_to_match) as result:
                 shortlist = result._require_splink_stage().best_matches_table
-                candidates = self.con.sql(f"""
+                candidates = self.con.sql(
+                    f"""
                     SELECT
                         unique_id_r AS address_id,
                         ukam_address_id_r AS ukam_address_id,
@@ -231,11 +232,16 @@ class RealTimeAddressMatcher(AddressMatcher):
                     FROM {shortlist} c
                     JOIN ({result.matches().sql_query()}) m
                       ON c.ukam_address_id_r = m.ukam_address_id
-                    WHERE candidate_rank <= {top_n}
+                    WHERE candidate_rank <= ?
                     ORDER BY ukam_address_id_r, candidate_rank
-                """)
-                columns = candidates.columns
-                return [dict(zip(columns, row)) for row in candidates.fetchall()]
+                    """,
+                    params=[top_n],
+                )
+                # Snapshot the shortlist before MatchResult drops its tables.
+                # DuckDB 1.5 already materialises parameterised queries.
+                if hasattr(candidates, "materialize"):
+                    return candidates.materialize()
+                return candidates
         finally:
             scorer._improve_top_n_matches = depth
 
