@@ -110,7 +110,8 @@ If you're linking to a large canonical dataset (for example, national-scale NGD)
 
 For a local council region, skip this step. Everything runs on the fly.
 
-
+Apply any [filters that should affect all matches](#filtering-before-canonical-preparation)
+before running the example.
 
 ```python
 import duckdb
@@ -123,11 +124,16 @@ prepare_canonical_folder(
     df_canonical,
     output_folder="./ukam_prepared_canonical",
     con=con,
-    overwrite=True,
 )
 ```
 
 The prepared folder can be used for all subsequent matching runs.
+
+!!! tip "Resuming a national-scale run"
+    If preparation stops, rerun the same code. With `overwrite=False` (the default),
+    UKAM reuses verified local checkpoints and rebuilds missing or outdated files.
+    See [Resuming or updating a folder](preparing_canonical_data.md#resuming-or-updating-a-folder)
+    for an example of the INFO log and what happens after a package upgrade.
 
 ## Filtering before canonical preparation
 
@@ -276,7 +282,6 @@ The recipes below show a practical way to do that quickly.
         df_canonical.filter(residential_household_filter),
         output_folder="./ukam_prepared_canonical",
         con=con,
-        overwrite=True,
     )
     ```
 

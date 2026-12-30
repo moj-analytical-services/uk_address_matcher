@@ -96,7 +96,6 @@ The examples below use the fictional London datasets from `ukam_datasets`, which
         output_folder=output_folder,
         con=con,
         cleaning_num_chunks=10,
-        overwrite=True,
     )
 
     # Pass the folder path instead of a relation
@@ -118,7 +117,9 @@ The examples below use the fictional London datasets from `ukam_datasets`, which
     `ukam_manifest.json` (package version, row counts, and hashes) for
     reproducibility.
 
-    Subsequent matching exercises that use the same canonical data can reuse this folder, skipping the `prepare_canonical_folder` step.
+    For repeated runs, choose a permanent folder in place of the temporary
+    one in this example. See [Preparing your canonical data](preparing_canonical_data.md)
+    for how to reuse it, resume an interrupted run or update it after an upgrade.
 
 ## Reading results
 

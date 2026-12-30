@@ -121,6 +121,7 @@ This project is free and open source and is released under the MIT licence.
 
 - [Overview](index.md)
 - [Getting started](get_started.md)
+- [Preparing your canonical data](preparing_canonical_data.md)
 - [Choosing a matching threshold](choosing_a_matching_threshold.md)
 - [Optimising accuracy](optimising_accuracy.md)
 - [Working with Ordnance Survey data](ordnance_survey.md)
