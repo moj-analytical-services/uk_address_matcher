@@ -50,20 +50,25 @@ def _anchored_name_aliases() -> list[CTEStep]:
     ]
 
 
+def _has_anchored_name_aliases(source: duckdb.DuckDBPyRelation) -> bool:
+    return bool(
+        source.filter(
+            "len(lk_anchor_uprns) = 1 AND list_contains(map_values(lk_level_by_alias), 2)"
+        )
+        .limit(1)
+        .fetchall()
+    )
+
+
 def _preserve_anchored_name_aliases(
     con: duckdb.DuckDBPyConnection,
     predictions: duckdb.DuckDBPyRelation,
     source: duckdb.DuckDBPyRelation,
 ) -> duckdb.DuckDBPyRelation:
     """Exclude aliases that only win within their anchored UPRN on spacing evidence."""
-    if "mw_postcode_distinguishing_name" not in predictions.columns:
-        return predictions
     if (
-        not source.filter(
-            "len(lk_anchor_uprns) = 1 AND list_contains(map_values(lk_level_by_alias), 2)"
-        )
-        .limit(1)
-        .fetchall()
+        "mw_postcode_distinguishing_name" not in predictions.columns
+        or not _has_anchored_name_aliases(source)
     ):
         return predictions
 

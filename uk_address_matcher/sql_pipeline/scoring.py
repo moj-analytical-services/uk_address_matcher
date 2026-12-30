@@ -14,6 +14,10 @@ if TYPE_CHECKING:
 _steps: ContextVar[dict[str, str] | None] = ContextVar("scoring_steps", default=None)
 
 
+def _recording_scoring_steps() -> bool:
+    return _steps.get() is not None
+
+
 @contextmanager
 def _record_scoring_steps() -> Iterator[dict[str, str]]:
     steps: dict[str, str] = {}

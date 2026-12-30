@@ -13,11 +13,15 @@ from splink.internals.predict import predict_from_comparison_vectors_sqls_using_
 from uk_address_matcher.cleaning.steps.unseen_tokens import _with_unseen_words
 from uk_address_matcher.linking_model import splink_model
 from uk_address_matcher.linking_model.matching.stages.splink import SplinkStage
+from uk_address_matcher.post_linkage.distinguishing_features.name_aliases import (
+    _has_anchored_name_aliases,
+)
 from uk_address_matcher.sql_pipeline.helpers import _uid
 from uk_address_matcher.sql_pipeline.prepared import _plan_optimizers, _prepare_inserts
 from uk_address_matcher.sql_pipeline.scoring import (
     _create_scoring_temp,
     _record_scoring_steps,
+    _recording_scoring_steps,
 )
 
 if TYPE_CHECKING:
@@ -104,7 +108,7 @@ class _RealTimeSplinkStage(SplinkStage):
         if "is_numericless" not in df_canonical.columns:
             df_canonical = df_canonical.project("*, false AS is_numericless")
         numeric_tf = self._numeric_tf
-        if self.prepare_scoring:
+        if _recording_scoring_steps():
             # The prepared statements outlive the cleaning tables.
             con.execute(f"CREATE TABLE {self._catalog}.frequencies AS FROM {numeric_tf}")
             numeric_tf = f"{self._catalog}.frequencies"
@@ -171,6 +175,10 @@ class _RealTimeSplinkStage(SplinkStage):
             messy, canonical = self._local_key_inputs(
                 con, df_unmatched, df_canonical, workspace
             )
+            # Name exclusions depend on this request's aliases and cannot be
+            # baked into a plan shared with requests that have no exclusions.
+            if self.rerank_candidates and _has_anchored_name_aliases(messy):
+                return super().find_matches(con, stage_name, messy, canonical)
             messy = _with_unseen_words(con, messy, self._unseen_vocabulary)
             return self._score(con, stage_name, {"messy": messy, "canonical": canonical})
 

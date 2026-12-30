@@ -38,6 +38,7 @@ def _prepare(root, mode):
                 (102, '2 Bright Orchard Lane', 'AB1 2CD', true),
                 (201, '30 Violet Palace Walk', 'XY2 3ZZ', true),
                 (401, 'Meadow Cottage', 'ZZ1 1ZZ', true),
+                (401, 'Meadowcottage', 'ZZ1 1ZZ', true),
                 (402, 'Rose Bank', 'ZZ1 1ZZ', true),
                 (403, 'Laurel Grove', 'ZZ1 1ZZ', true),
                 (301, '4 Secret Terrace', 'DE3 4FG', false)
