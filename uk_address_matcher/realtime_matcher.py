@@ -34,12 +34,14 @@ from uk_address_matcher.linking_model.matching.stages.realtime_splink import (
 )
 from uk_address_matcher.post_linkage.match_result.result import _validate_top_n
 from uk_address_matcher.preparation.prepare_canonical import (
-    MANIFEST_FILENAME,
     _read_manifest,
     _read_preparation_options,
     load_prepared_canonical_data,
 )
-from uk_address_matcher.preparation.prepare_realtime import _local_folder, _lookup_folder
+from uk_address_matcher.preparation.prepare_realtime import (
+    _local_folder,
+    _require_realtime_index,
+)
 from uk_address_matcher.sql_pipeline.helpers import _uid
 from uk_address_matcher.sql_pipeline.runner import _request_aliases
 
@@ -92,6 +94,7 @@ def _realtime_stage(stage: MatchingStage, prepare_scoring: bool) -> MatchingStag
 class RealTimeAddressMatcher(AddressMatcher):
     """Reuse a local snapshot for requests of up to 100 records.
 
+    Prepare the folder with prepare_canonical_folder(..., realtime=True).
     Small requests use postcode and signature retrieval, local name evidence
     where available, and the batch scoring defaults. Larger requests run
     through AddressMatcher on the same snapshot.
@@ -114,6 +117,7 @@ class RealTimeAddressMatcher(AddressMatcher):
         prepare_scoring: bool = True,
     ):
         root = _local_folder(canonical_addresses)
+        lookup = _require_realtime_index(root)
         self._batch_stages = stages
         stages = _default_stages() if stages is None else stages
         prepare_scoring = prepare_scoring and debug_options is None
@@ -139,15 +143,9 @@ class RealTimeAddressMatcher(AddressMatcher):
         self._inputs = None
         if not self._scorers:
             return
-        self._tf_table = prepared.term_frequencies
-        self._postings = prepared.inverted_index
-        self._locations = self._addresses.project("unique_id, postcode")
-        if (root / MANIFEST_FILENAME).exists() and (
-            lookup := _lookup_folder(root)
-        ).is_dir():
-            self._postings = con.read_parquet(str(lookup / "postings.parquet"))
-            self._tf_table = con.read_parquet(str(lookup / "frequencies.parquet"))
-            self._locations = con.read_parquet(str(lookup / "locations.parquet"))
+        self._postings = con.read_parquet(str(lookup / "postings.parquet"))
+        self._tf_table = con.read_parquet(str(lookup / "frequencies.parquet"))
+        self._locations = con.read_parquet(str(lookup / "locations.parquet"))
         self._canonical_count = self._addresses.count("*").fetchall()[0][0]
         if prepare_scoring and cleaning_num_chunks == 1:
             self._inputs = _PreparedInputs(
@@ -306,7 +304,7 @@ class RealTimeAddressMatcher(AddressMatcher):
         postings = self._postings.filter(_probe("key", requests))
         frequencies = self._tf_table.filter(_probe("token", words))
         if self._inputs:
-            result = self._inputs.features(frequencies, postings)
+            result, vocabulary, numeric_tf = self._inputs.features(frequencies, postings)
         else:
             result = prepare_data_for_matching(
                 cleaned,
@@ -321,7 +319,9 @@ class RealTimeAddressMatcher(AddressMatcher):
                 debug_options=self.debug_options,
                 show_progress="off",
             )
-        # Cleaning already materialised this request's vocabulary.
+            vocabulary = "__ukam__tmp_rel_tok_freq"
+            numeric_tf = "__ukam__tmp_numeric_term_frequencies"
         for stage in self._scorers:
-            stage._unseen_vocabulary = self.con.table("__ukam__tmp_rel_tok_freq")
+            stage._unseen_vocabulary = self.con.table(vocabulary)
+            stage._numeric_tf = numeric_tf
         return result

@@ -52,10 +52,10 @@ def _prepare(root, mode):
             con=con,
             cleaning_num_chunks=1,
             preparation_mode=mode,
+            realtime=True,
             output_chunk_count=2,
             show_progress="off",
         )
-        prepare_realtime_index(root, con=con)
     assert not list(root.rglob("*.duckdb"))
     return root
 
@@ -284,22 +284,60 @@ def test_prediction_weights_match_stock_splink(
     matcher.close()
 
 
-def test_rebuilt_manifest_does_not_use_stale_lookup(prepared, duck_con, tmp_path):
+def test_realtime_folder_also_supports_default_batch(tmp_path, duck_con):
+    raw = duck_con.sql("""
+        SELECT 101 AS unique_id, '1 Bright Orchard Lane' AS address_concat,
+               'AB1 2CD' AS postcode
+    """)
+    query = [_request("1 Bright Orchard Lane", "AB1 2CD")]
+    prepare_canonical_folder(raw, tmp_path, con=duck_con, realtime=True)
+    worker = RealTimeAddressMatcher(tmp_path, query, con=duck_con)
+    for matcher in (worker, AddressMatcher(tmp_path, query, con=duck_con), worker):
+        with matcher.match() as result:
+            assert _ids(result) == [101]
+    worker.close()
+
+    prepare_canonical_folder(raw, tmp_path, con=duck_con, overwrite=True)
+    assert not (tmp_path / "ukam_realtime_v1").exists()
+    with pytest.raises(ValueError, match="prepare_realtime_index"):
+        RealTimeAddressMatcher(tmp_path, query, con=duck_con, stages=[ExactMatchStage()])
+    prepare_realtime_index(tmp_path, con=duck_con)
+    with RealTimeAddressMatcher(tmp_path, query, con=duck_con).match() as result:
+        assert _ids(result) == [101]
+
+
+def test_realtime_preparation_requires_local_folder(duck_con):
+    with pytest.raises(ValueError, match="local output folder"):
+        prepare_canonical_folder(
+            duck_con.sql("SELECT 1"),
+            "s3://example/addresses",
+            con=duck_con,
+            realtime=True,
+        )
+
+
+def test_realtime_requires_complete_current_index(prepared, duck_con, tmp_path):
     root = tmp_path / "copy"
     shutil.copytree(prepared, root)
+    query = [_request("30 Violet Palace Walk")]
+    postings = next(root.rglob("postings.parquet"))
+    postings.unlink()
+    with pytest.raises(ValueError, match="prepare_realtime_index"):
+        RealTimeAddressMatcher(root, query, con=duck_con)
+    prepare_realtime_index(root, con=duck_con)
+    assert postings.is_file()
+
     manifest = root / "ukam_manifest.json"
     data = json.loads(manifest.read_text())
     data["created_at"] = "later"
     manifest.write_text(json.dumps(data))
-    next(root.rglob("postings.parquet")).unlink()
-    query = [_request("30 Violet Palace Walk")]
-    with RealTimeAddressMatcher(
-        root, query, con=duck_con, prepare_scoring=False
-    ).match() as result:
+    with pytest.raises(ValueError, match="realtime=True"):
+        RealTimeAddressMatcher(root, query, con=duck_con, prepare_scoring=False)
+    prepare_realtime_index(root, con=duck_con)
+    prepare_realtime_index(root, con=duck_con)
+    assert len(list(root.rglob("postings.parquet"))) == 2
+    with RealTimeAddressMatcher(root, query, con=duck_con).match() as result:
         assert _ids(result) == [201]
-    prepare_realtime_index(root, con=duck_con)
-    prepare_realtime_index(root, con=duck_con)
-    assert len(list(root.rglob("postings.parquet"))) == 1
 
 
 def test_large_requests_use_batch_and_leave_worker_reusable(prepared, duck_con):

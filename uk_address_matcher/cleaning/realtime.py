@@ -117,21 +117,20 @@ class _PreparedInputs:
 
     def features(
         self, frequencies: DuckDBPyRelation, postings: DuckDBPyRelation
-    ) -> DuckDBPyRelation:
+    ) -> tuple[DuckDBPyRelation, str, str]:
         cat = self._catalog
         # MatchResult owns a snapshot, even when a later request changes schema.
         output = f"__ukam__processed_messy_{_uid()}"
+        vocabulary = f"__ukam__tmp_vocab_{_uid()}"
         self.con.execute(f"""
             INSERT INTO {cat}.vocab {frequencies.sql_query()};
             INSERT INTO {cat}.postings {postings.sql_query()};
             EXECUTE {self._features};
             CREATE TEMP TABLE {output} AS FROM {cat}.features;
-            CREATE TEMP TABLE __ukam__tmp_rel_tok_freq AS FROM {cat}.vocab;
-            CREATE TEMP VIEW __ukam__tmp_numeric_term_frequencies AS
-                FROM {cat}.numeric_tf;
+            CREATE TEMP TABLE {vocabulary} AS FROM {cat}.vocab;
             DELETE FROM {cat}.clean;
             DELETE FROM {cat}.features;
             DELETE FROM {cat}.vocab;
             DELETE FROM {cat}.postings
         """)
-        return _cleaned_columns(self.con.table(output))
+        return _cleaned_columns(self.con.table(output)), vocabulary, f"{cat}.numeric_tf"

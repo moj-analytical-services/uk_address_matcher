@@ -69,6 +69,7 @@ PREPARED_MINHASH_WORDS_FILENAME = "ukam_minhash_words.parquet"
 ROADLIKE_PLACES_FILENAME = "roadlike_places.parquet"
 DISTRICT_ENDINGS_FILENAME = "ukam_district_endings.parquet"
 MANIFEST_FILENAME = "ukam_manifest.json"
+REALTIME_DIRNAME = "ukam_realtime_v1"
 CHUNK_FILE_INDEX_DIGITS = 5
 MAX_CHUNK_COUNT = (10**CHUNK_FILE_INDEX_DIGITS) - 1
 
@@ -88,6 +89,7 @@ _MANAGED_FILES = [
     ROADLIKE_PLACES_FILENAME,
     DISTRICT_ENDINGS_FILENAME,
     _HYBRID_DIRNAME,
+    REALTIME_DIRNAME,
     MANIFEST_FILENAME,
     f"{MANIFEST_FILENAME}.tmp",
 ]
@@ -690,6 +692,7 @@ def prepare_canonical_folder(
     cleaning_num_chunks: int | None = None,
     memory_profile: MemoryProfile = "auto",
     preparation_mode: RunMode = "medium",
+    realtime: bool = False,
     output_chunk_count: int = 1,
     derive_distinguishing_wrt_adjacent_records: bool = True,
     overwrite: bool = False,
@@ -741,6 +744,8 @@ def prepare_canonical_folder(
             at 96. High-prepared folders also serve Medium, which uses 3 bands
             and caps prefix and MinHash postings at 24 and 48 respectively.
             Keys whose postings exceed the cap are discarded, not truncated.
+        realtime: Also build local Parquet lookups for RealTimeAddressMatcher.
+            The same folder still supports AddressMatcher.
         output_chunk_count: Number of output chunks to write for canonical
             addresses. Set to 1 to write `ukam_canonical_addresses.parquet`.
             Set above 1 to write contiguous globally ordered chunks under
@@ -766,6 +771,8 @@ def prepare_canonical_folder(
         FileExistsError: If the output folder already contains prepared files
             and `overwrite` is `False`.
     """
+    if realtime and is_remote_folder_reference(output_folder):
+        raise ValueError("Real-time preparation requires a local output folder.")
     resolved_profile = _resolve_memory_profile(con, memory_profile)
     resolved_chunks = (
         resolved_profile.cleaning_num_chunks
@@ -791,6 +798,11 @@ def prepare_canonical_folder(
             _storage=storage,
             profile=profile,
         )
+
+    if realtime:
+        from uk_address_matcher.preparation.prepare_realtime import prepare_realtime_index
+
+        prepare_realtime_index(output_folder, con=con)
 
 
 def _prepare_canonical_folder(

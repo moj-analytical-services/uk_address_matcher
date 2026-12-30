@@ -7,35 +7,31 @@ automatically use the usual batch matcher.
 
 ## Prepare the data
 
-Use the same canonical folder as `AddressMatcher`. For faster lookups, run
-`prepare_realtime_index()` once per folder. If you already have a prepared
-folder, skip `prepare_canonical_folder()`.
+Set `realtime=True` when preparing your local folder. This builds the extra
+lookups that `RealTimeAddressMatcher` requires. You can use the same folder
+with `AddressMatcher`.
 
 ```python
 import duckdb
-from uk_address_matcher import (
-    RealTimeAddressMatcher,
-    prepare_canonical_folder,
-    prepare_realtime_index,
-)
+from uk_address_matcher import RealTimeAddressMatcher, prepare_canonical_folder
 from uk_address_matcher.datasets import ukam_datasets
 
 con = duckdb.connect()
 output_folder = "demo_addresses"
 canonical = ukam_datasets.as_relation("canonical_example", con=con)
 
-prepare_canonical_folder(canonical, output_folder=output_folder, con=con)
-prepare_realtime_index(output_folder, con=con)
+prepare_canonical_folder(canonical, output_folder, con=con, realtime=True)
 ```
 
-The extra step adds `postings.parquet`, `frequencies.parquet` and
-`locations.parquet` under `ukam_realtime_v1/` without cleaning the data again.
+If you already have a standard prepared folder, import `prepare_realtime_index`
+from `uk_address_matcher` and call `prepare_realtime_index(output_folder, con=con)`
+once to add the lookups without repeating the cleaning. Without them,
+`RealTimeAddressMatcher` raises an error.
 
 ## Set up the matcher
 
-Pass `output_folder` as `canonical_addresses`, just as you would with
-`AddressMatcher`. Prepared scoring is on by default. Keep this connection
-for the matcher and run one request at a time.
+Use the same arguments as `AddressMatcher`. Reuse the matcher and its
+connection for one request at a time. Prepared scoring is on by default.
 
 ```python
 addresses = ukam_datasets.as_relation("messy_example", con=con)

@@ -103,7 +103,7 @@ class _RealTimeSplinkStage(SplinkStage):
     ) -> duckdb.DuckDBPyRelation:
         if "is_numericless" not in df_canonical.columns:
             df_canonical = df_canonical.project("*, false AS is_numericless")
-        numeric_tf = "__ukam__tmp_numeric_term_frequencies"
+        numeric_tf = self._numeric_tf
         if self.prepare_scoring:
             # The prepared statements outlive the cleaning tables.
             con.execute(f"CREATE TABLE {self._catalog}.frequencies AS FROM {numeric_tf}")
