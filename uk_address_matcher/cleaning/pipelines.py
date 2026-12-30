@@ -224,19 +224,14 @@ def _clean_data_pre_term_frequencies(
     )
     result = pipeline.run(debug_options)
 
-    exclude_columns = []
-    if "source_dataset" in result.columns:
-        exclude_columns.append("source_dataset")
-    if "address_without_numbers" in result.columns:
-        exclude_columns.append("address_without_numbers")
+    return _cleaned_columns(result)
 
-    if exclude_columns:
-        exclude_sql = ", ".join(exclude_columns)
-        result = con.sql(
-            f"SELECT * EXCLUDE ({exclude_sql}) FROM ({result.sql_query()}) AS cleaned"
-        )
 
-    return result
+def _cleaned_columns(result: DuckDBPyRelation) -> DuckDBPyRelation:
+    drop = [
+        c for c in ("source_dataset", "address_without_numbers") if c in result.columns
+    ]
+    return result.project(f"* EXCLUDE ({', '.join(drop)})") if drop else result
 
 
 def _run_narrow_precomputed_tf_pipeline(
@@ -328,12 +323,10 @@ def _clean_data_using_precomputed_rel_tok_freq(
         else QUEUE_PRE_TF
     )
 
-    tf_and_post = [
-        _add_term_frequencies_to_address_tokens_using_registered_df,
-        _add_numeric_term_frequencies_using_registered_df,
-    ] + QUEUE_POST_TF
-    if not pre_cleaned_addresses or "numeric_range" in address_table.columns:
-        tf_and_post.insert(2, _add_numeric_range_lower_endpoint_tf)
+    tf_and_post = _term_frequency_stages(
+        numeric_range=not pre_cleaned_addresses
+        or "numeric_range" in address_table.columns
+    )
     stage_queue = (
         pre_queue + tf_and_post + additional_stages
         if not pre_cleaned_addresses
@@ -360,19 +353,17 @@ def _clean_data_using_precomputed_rel_tok_freq(
         )
         result = pipeline.run(debug_options)
 
-    exclude_columns = []
-    if "source_dataset" in result.columns:
-        exclude_columns.append("source_dataset")
-    if "address_without_numbers" in result.columns:
-        exclude_columns.append("address_without_numbers")
+    return _cleaned_columns(result)
 
-    if exclude_columns:
-        exclude_sql = ", ".join(exclude_columns)
-        result = con.sql(
-            f"SELECT * EXCLUDE ({exclude_sql}) FROM ({result.sql_query()}) AS cleaned"
-        )
 
-    return result
+def _term_frequency_stages(*, numeric_range: bool) -> list:
+    tf_and_post = [
+        _add_term_frequencies_to_address_tokens_using_registered_df,
+        _add_numeric_term_frequencies_using_registered_df,
+    ] + QUEUE_POST_TF
+    if numeric_range:
+        tf_and_post.insert(2, _add_numeric_range_lower_endpoint_tf)
+    return tf_and_post
 
 
 def get_numeric_term_frequencies_from_address_table(

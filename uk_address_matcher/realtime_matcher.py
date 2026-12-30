@@ -16,6 +16,7 @@ from uk_address_matcher.cleaning.chunking_strategies import (
     prepare_data_for_matching,
 )
 from uk_address_matcher.cleaning.materialisation import _materialise_relation
+from uk_address_matcher.cleaning.realtime import _PreparedInputs
 from uk_address_matcher.cleaning.steps.inverted_index import _messy_lookup_strategies
 from uk_address_matcher.cleaning.steps.unseen_tokens import _VOCABULARY_TOKENS_SQL
 from uk_address_matcher.helpers.canonical_inputs import (
@@ -135,6 +136,7 @@ class RealTimeAddressMatcher(AddressMatcher):
         )
         self._addresses = prepared.addresses
         self._scorers = [s for s in self.stages if isinstance(s, _RealTimeSplinkStage)]
+        self._inputs = None
         if not self._scorers:
             return
         self._tf_table = prepared.term_frequencies
@@ -147,11 +149,17 @@ class RealTimeAddressMatcher(AddressMatcher):
             self._tf_table = con.read_parquet(str(lookup / "frequencies.parquet"))
             self._locations = con.read_parquet(str(lookup / "locations.parquet"))
         self._canonical_count = self._addresses.count("*").fetchall()[0][0]
+        if prepare_scoring and cleaning_num_chunks == 1:
+            self._inputs = _PreparedInputs(
+                con, self._profile, self._canonical_count, self._tf_table, self._postings
+            )
         for stage in self._scorers:
             stage._local_keys_enabled = "local_key_index" in self._addresses.columns
 
     def close(self) -> None:
-        """Release prepared scoring plans without closing the caller's connection."""
+        """Release prepared plans without closing the caller's connection."""
+        if self._inputs:
+            self._inputs.close()
         for stage in self._scorers:
             stage.close()
 
@@ -178,7 +186,13 @@ class RealTimeAddressMatcher(AddressMatcher):
         if addresses_to_match is not None:
             self._raw_messy = self._coerce_addresses_to_match(addresses_to_match)
         with _request_aliases(self.con):
-            if self._raw_messy.limit(101).count("*").fetchall()[0][0] <= 100:
+            size = self._raw_messy.limit(101).count("*").fetchall()[0][0]
+            if not size:
+                raise ValueError(
+                    "Supplied address table has no records. "
+                    "Please provide a non-empty table."
+                )
+            if size <= 100:
                 return super().match()
             return self._match_batch()
 
@@ -243,14 +257,24 @@ class RealTimeAddressMatcher(AddressMatcher):
         con = self.con
         source = super()._register_messy(self._raw_messy)
         raw = _normalise_and_validate_address_input(source, dataset="messy")
-        cleaned = clean_data_pre_term_frequencies(
-            raw,
-            con,
-            num_of_chunks=self.cleaning_num_chunks,
-            debug_options=self.debug_options,
-            show_progress="off",
-        )
-        self._messy_clean = self._add_signatures(cleaned) if self._scorers else cleaned
+        if self._inputs:
+            try:
+                cleaned = self._inputs.clean(raw)
+                self._messy_clean = self._add_signatures(cleaned)
+            except BaseException:
+                self._inputs.close()
+                raise
+        else:
+            cleaned = clean_data_pre_term_frequencies(
+                raw,
+                con,
+                num_of_chunks=self.cleaning_num_chunks,
+                debug_options=self.debug_options,
+                show_progress="off",
+            )
+            self._messy_clean = (
+                self._add_signatures(cleaned) if self._scorers else cleaned
+            )
         addresses = self._addresses
         codes = self._messy_clean.project("postcode").filter("postcode IS NOT NULL")
         if self._scorers:
@@ -281,19 +305,22 @@ class RealTimeAddressMatcher(AddressMatcher):
         )
         postings = self._postings.filter(_probe("key", requests))
         frequencies = self._tf_table.filter(_probe("token", words))
-        result = prepare_data_for_matching(
-            cleaned,
-            self.con,
-            num_of_chunks=self.cleaning_num_chunks,
-            dataset_role="messy",
-            term_frequency_lookup=frequencies,
-            inverted_index=postings,
-            inverted_index_n=self._canonical_count,
-            _profile=self._profile,
-            _precleaned_addresses=True,
-            debug_options=self.debug_options,
-            show_progress="off",
-        )
+        if self._inputs:
+            result = self._inputs.features(frequencies, postings)
+        else:
+            result = prepare_data_for_matching(
+                cleaned,
+                self.con,
+                num_of_chunks=self.cleaning_num_chunks,
+                dataset_role="messy",
+                term_frequency_lookup=frequencies,
+                inverted_index=postings,
+                inverted_index_n=self._canonical_count,
+                _profile=self._profile,
+                _precleaned_addresses=True,
+                debug_options=self.debug_options,
+                show_progress="off",
+            )
         # Cleaning already materialised this request's vocabulary.
         for stage in self._scorers:
             stage._unseen_vocabulary = self.con.table("__ukam__tmp_rel_tok_freq")

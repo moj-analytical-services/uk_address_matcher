@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import TYPE_CHECKING
@@ -14,14 +14,13 @@ from uk_address_matcher.cleaning.steps.unseen_tokens import _with_unseen_words
 from uk_address_matcher.linking_model import splink_model
 from uk_address_matcher.linking_model.matching.stages.splink import SplinkStage
 from uk_address_matcher.sql_pipeline.helpers import _uid
+from uk_address_matcher.sql_pipeline.prepared import _plan_optimizers, _prepare_inserts
 from uk_address_matcher.sql_pipeline.scoring import (
     _create_scoring_temp,
     _record_scoring_steps,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
-
     import duckdb
 
     from uk_address_matcher.sql_pipeline.runner import DebugOptions
@@ -83,25 +82,6 @@ def _prediction_sql(retained: tuple[str, ...], rerank: bool) -> str:
     """
 
 
-@contextmanager
-def _scoring_optimizers(
-    con: duckdb.DuckDBPyConnection, *, replay: bool
-) -> Iterator[None]:
-    # Do not prune empty staging tables or expand the model's large IN lists.
-    disabled = {"statistics_propagation", "in_clause"}
-    if replay:
-        # DuckDB 2 rebinds table reads on EXECUTE. Avoid re-analysing the
-        # fitted trees there, but keep subexpression reuse in 1.x cached plans.
-        disabled.add("common_subexpressions")
-    previous = con.sql("SELECT current_setting('disabled_optimizers')").fetchall()[0][0]
-    disabled.update(filter(None, previous.split(",")))
-    con.execute("SET disabled_optimizers = ?", [",".join(sorted(disabled))])
-    try:
-        yield
-    finally:
-        con.execute("SET disabled_optimizers = ?", [previous])
-
-
 @dataclass(repr=False, kw_only=True)
 class _RealTimeSplinkStage(SplinkStage):
     """Run generated comparison and prediction SQL over just the retrieved rows."""
@@ -146,6 +126,7 @@ class _RealTimeSplinkStage(SplinkStage):
             .replace("{messy}", messy.sql_query())
         )
         name = f"__ukam__tmp_realtime_predictions_{_uid()}"
+        self._prediction_step = name
         _create_scoring_temp(con, name, sql)
         return con.table(name)
 
@@ -162,17 +143,14 @@ class _RealTimeSplinkStage(SplinkStage):
         names = re.compile(
             r'(?<!\w)(?:main\.)?"?(' + "|".join(map(re.escape, steps)) + r')\b"?'
         )
-        queries = {name: names.sub(rf"{prefix}.\1", sql) for name, sql in steps.items()}
-        for name, sql in queries.items():
-            con.execute(f"CREATE TABLE {prefix}.{name} AS SELECT * FROM ({sql}) LIMIT 0")
-
-        self._statements = []
-        for name, sql in queries.items():
-            statement = f"{prefix}_{name}"
-            target = f"{prefix}.{name}"
-            con.execute(f"PREPARE {statement} AS INSERT INTO {target} {sql}")
-            workspace.callback(con.execute, f"DEALLOCATE {statement}")
-            self._statements.append((target, statement))
+        queries = (
+            (f"{prefix}.{name}", names.sub(rf"{prefix}.\1", sql))
+            for name, sql in steps.items()
+        )
+        # Let DuckDB prune columns in the wide prediction join to bound peak memory.
+        self._statements = _prepare_inserts(
+            con, workspace, queries, optimize=f"{prefix}.{self._prediction_step}"
+        )
 
     def find_matches(
         self,
@@ -212,7 +190,7 @@ class _RealTimeSplinkStage(SplinkStage):
         )
         if self._workspace is not None:
             if self._key == key:
-                with _scoring_optimizers(con, replay=True):
+                with _plan_optimizers(con, replay=True):
                     return self._execute(con, inputs)
             self.close()
         with ExitStack() as workspace:
@@ -233,8 +211,7 @@ class _RealTimeSplinkStage(SplinkStage):
                 return None
             self._outputs = {attr: getattr(self, attr) for attr in _INSPECTION}
             steps["__scored"] = result.sql_query()
-            with _scoring_optimizers(con, replay=False):
-                self._prepare(con, steps, workspace)
+            self._prepare(con, steps, workspace)
             for name in inputs:
                 con.execute(f"DELETE FROM {prefix}.{name}")
             self._key = key

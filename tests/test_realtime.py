@@ -126,6 +126,41 @@ def test_no_cross_request_pairs_or_leaked_tables(prepared, duck_con):
     }
 
 
+def test_prepared_inputs_reuse_plans_until_schema_changes(prepared, duck_con):
+    worker = RealTimeAddressMatcher(
+        prepared, [_request("1 Bright Orchard Lane", "AB1 2CD")], con=duck_con
+    )
+
+    def plans():
+        return set(
+            duck_con.sql("""
+            SELECT name FROM duckdb_prepared_statements()
+            WHERE starts_with(name, 'ukam_inputs_')
+        """).fetchall()
+        )
+
+    changed = duck_con.sql("""
+        SELECT 42 AS address_id, '30 Violet Palace Walk XY2 3ZZ' AS address_concat,
+               999 AS ukam_address_id
+    """)
+    with worker.match() as first:
+        active = plans()
+        assert len(active) == 2
+        with worker.match([_request("2 Bright Orchard Lane", "AB1 2CD")]) as second:
+            assert _ids(second) == [102]
+            assert plans() == active
+        with pytest.raises(ValueError, match="no records"):
+            worker.match(changed.limit(0))
+        with worker.match(changed) as third:
+            assert third.matches().select(
+                "address_id, ukam_address_id, canonical_address_id"
+            ).fetchall() == [(42, 1, 201)]
+            assert len(plans()) == 2 and plans().isdisjoint(active)
+        assert _ids(first) == [101]
+    worker.close()
+    assert not plans()
+
+
 @pytest.mark.parametrize("prepare_scoring", [True, False])
 def test_lookup_returns_distinct_choices_per_input(prepared, duck_con, prepare_scoring):
     # An exact match and an ambiguous request share the same public ID.
@@ -334,9 +369,11 @@ def test_prepared_scoring_alternates_inputs_and_releases_plans(
             WHERE starts_with(name, 'ukam_plans_') ORDER BY name
         """).fetchall()
 
-    def disabled_optimizers():
-        settings = duck_con.sql("SELECT current_setting('disabled_optimizers')")
-        return settings.fetchall()[0][0]
+    def optimizer_settings():
+        return duck_con.sql("""
+            SELECT name, value FROM duckdb_settings()
+            WHERE name IN ('disabled_optimizers', 'enable_optimizer') ORDER BY name
+        """).fetchall()
 
     assert type(worker.stages[0]) is type(control.stages[0])
     assert worker.stages[0].prepare_scoring and not control.stages[0].prepare_scoring
@@ -347,11 +384,12 @@ def test_prepared_scoring_alternates_inputs_and_releases_plans(
     assert expected[1][0][1] == 201
     assert not plans()
     duck_con.execute("SET disabled_optimizers='join_order'")
+    original = optimizer_settings()
     with worker.match() as empty:
         assert rows(empty) == expected[0]
     active = plans()
     assert active
-    assert disabled_optimizers() == "join_order"
+    assert optimizer_settings() == original
     with worker.match(requests[1]) as live:
         for i in (0, 2, 1):
             with worker.match(requests[i]) as result:
@@ -359,7 +397,7 @@ def test_prepared_scoring_alternates_inputs_and_releases_plans(
                 assert plans() == active
         assert rows(live) == expected[1]
         assert duck_con.table(live._splink_stage.predictions_table).fetchall()
-    assert disabled_optimizers() == "join_order"
+    assert optimizer_settings() == original
     worker.stages[0].minimum_match_weight = 1000
     with worker.match([first]) as result:
         assert rows(result)[0][1] is None

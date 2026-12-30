@@ -268,7 +268,7 @@ def add_local_key_features(
         CREATE TEMP VIEW "{source_input}" AS
         SELECT * {"".join(defaults)} FROM "{raw_source}"
     """).fetchall()
-    source = prepare_source_local_keys(con, con.table(source_input))
+    source = con.table(source_input)
     gate = """
         clean_full_address IS NOT NULL
         AND NOT regexp_matches(clean_full_address, '[0-9]')
@@ -278,24 +278,17 @@ def add_local_key_features(
         AND resolved_canonical_id IS NULL
         AND has_flat_indicator IS FALSE AND has_business_unit IS FALSE
     """
-    con.execute(f"""
-        CREATE TEMP TABLE "{feature_table}" (
-            alias_id VARCHAR, lk_level_by_alias MAP(VARCHAR, INTEGER),
-            lk_anchor_uprns VARCHAR[], lk_word_support_by_uprn MAP(VARCHAR, INTEGER)
-        )
-    """).fetchall()
     if (
         "local_key_index" in canonical.columns
-        and next(
-            iter(
-                con.execute(
-                    f"SELECT 1 FROM ({source.sql_query()}) WHERE {gate} LIMIT 1"
-                ).fetchall()
-            ),
-            None,
-        )
-        is not None
+        and source.filter(gate).project("1").limit(1).fetchall()
     ):
+        keyed = prepare_source_local_keys(con, source)
+        con.execute(f"""
+            CREATE TEMP TABLE "{feature_table}" (
+                alias_id VARCHAR, lk_level_by_alias MAP(VARCHAR, INTEGER),
+                lk_anchor_uprns VARCHAR[], lk_word_support_by_uprn MAP(VARCHAR, INTEGER)
+            )
+        """).fetchall()
         con.register(canonical_input, canonical)
         con.execute(f"""
             CREATE TEMP TABLE "{source_keys_table}" AS
@@ -305,7 +298,7 @@ def add_local_key_features(
                     OVER (PARTITION BY source.ukam_address_id) AS first_word_position,
                 regexp_extract(source.clean_full_address, '^[^ ]+( [^ ]+)?', 0)
                     AS leading_tokens
-            FROM ({source.sql_query()}) source,
+            FROM ({keyed.sql_query()}) source,
                 UNNEST(local_key_tokens) entries(occurrence)
             WHERE {gate}
         """).fetchall()
@@ -488,6 +481,8 @@ def add_local_key_features(
         con.execute(f'DROP TABLE "{source_keys_table}"').fetchall()
         con.execute(f'DROP TABLE "{spacing_table}"').fetchall()
         con.execute(f'DROP TABLE "{canonical_input}_keys"').fetchall()
+    else:
+        return _ensure_local_key_evidence(source), _ensure_local_key_evidence(canonical)
     con.execute(f"""
         CREATE TEMP VIEW "{source_table}" AS
         SELECT source.*,
