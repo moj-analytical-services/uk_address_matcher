@@ -169,6 +169,12 @@ class _CanonicalIntermediates:
         self._native.discard(name)
         self._views.discard(name)
 
+    def parquet_files(self, tables: list[str]) -> list[Path]:
+        """Return all backing files, or none if any table needs native storage."""
+        if not all(table in self._files for table in tables):
+            return []
+        return [path for table in tables for path in self._files[table]]
+
     def retain_view(self, name: str) -> None:
         self._views.add(name)
 
