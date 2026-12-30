@@ -54,7 +54,7 @@ from uk_address_matcher.logging.progress import (
     resolve_progress_mode,
 )
 from uk_address_matcher.post_linkage.match_result import MatchResult
-from uk_address_matcher.prepare_canonical import (
+from uk_address_matcher.preparation.prepare_canonical import (
     _read_manifest,
     _read_preparation_options,
     load_prepared_canonical_data,
@@ -241,11 +241,7 @@ class AddressMatcher:
             self._raw_canonical = canonical_relation
 
         coerced_messy = self._coerce_addresses_to_match(addresses_to_match)
-        self._raw_messy = _register_input_relation_once(
-            coerced_messy,
-            con=self.con,
-            role="messy",
-        )
+        self._raw_messy = self._register_messy(coerced_messy)
 
         # Internal state — populated during match()
         self._canonical_clean: duckdb.DuckDBPyRelation | None = None
@@ -255,6 +251,11 @@ class AddressMatcher:
         self._tf_table: duckdb.DuckDBPyRelation | None = None
         self._inverted_index_table_name: str | None = None
         self._messy_clean: duckdb.DuckDBPyRelation | None = None
+
+    def _register_messy(
+        self, relation: duckdb.DuckDBPyRelation
+    ) -> duckdb.DuckDBPyRelation:
+        return _register_input_relation_once(relation, con=self.con, role="messy")
 
     def _register_inverted_index(
         self,

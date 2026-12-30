@@ -299,14 +299,15 @@ def test_sql_feature_views_keep_parameter_bound_calls_independent(duck_con):
 
 
 @pytest.mark.parametrize("text", ["54 MEADOW COTTAGE", "MEADOW COTTAGE 54"])
-def test_numbered_sources_skip_canonical_key_preparation(duck_con, monkeypatch, text):
-    def unexpected_preparation(con, canonical):
-        pytest.fail("Canonical keys must not be prepared without eligible sources")
+def test_numbered_sources_skip_local_key_preparation(duck_con, monkeypatch, text):
+    def unexpected_preparation(con, relation):
+        pytest.fail("Local keys must not be prepared without eligible sources")
 
-    monkeypatch.setattr(
-        "uk_address_matcher.cleaning.local_keys.prepare_canonical_local_keys",
-        unexpected_preparation,
-    )
+    for role in ("canonical", "source"):
+        monkeypatch.setattr(
+            f"uk_address_matcher.cleaning.local_keys.prepare_{role}_local_keys",
+            unexpected_preparation,
+        )
     source, canonical = _features(
         duck_con,
         text,

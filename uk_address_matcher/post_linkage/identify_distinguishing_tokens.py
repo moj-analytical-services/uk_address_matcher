@@ -14,6 +14,7 @@ from uk_address_matcher.sql_pipeline.helpers import (
     _drop_table_and_registered_aliases,
     _uid,
 )
+from uk_address_matcher.sql_pipeline.scoring import _create_scoring_table
 
 _POSITIONAL_TOKENS_SQL = f"({vocab.sql_values('rerank_position_words')})"
 _DEPTH_POSITIONS_SQL = f"({vocab.sql_values('depth_evidence')})"
@@ -308,7 +309,7 @@ def _improve_predictions_using_distinguishing_tokens(
 
     completed = False
     try:
-        con.sql(f"""
+        step = con.sql(f"""
             WITH grouped AS (
                 SELECT
                     unique_id_l,
@@ -325,7 +326,7 @@ def _improve_predictions_using_distinguishing_tokens(
                             ukam_address_id_l := ukam_address_id_l
                         )
                     ) AS best
-                FROM df_predict
+                FROM ({df_predict.sql_query()})
                 WHERE match_weight > {match_weight_threshold}
                 GROUP BY unique_id_l, unique_id_r, ukam_address_id_r
             )
@@ -336,7 +337,8 @@ def _improve_predictions_using_distinguishing_tokens(
                 best.ukam_address_id_r AS ukam_address_id_r,
                 best.match_weight AS match_weight
             FROM grouped
-        """).create(good_match_keys_table)
+        """)
+        _create_scoring_table(step, good_match_keys_table)
 
         candidate_search_depth = top_n_matches
         if numeric_range_reranker is not None:
@@ -344,7 +346,7 @@ def _improve_predictions_using_distinguishing_tokens(
                 top_n_matches,
                 numeric_range_reranker.numeric_search_depth,
             )
-        con.sql(f"""
+        step = con.sql(f"""
             WITH grouped AS (
                 SELECT
                     unique_id_r,
@@ -367,11 +369,12 @@ def _improve_predictions_using_distinguishing_tokens(
                 unique_id_r,
                 unnest(candidates, recursive := true)
             FROM grouped
-        """).create(candidate_search_keys_table)
+        """)
+        _create_scoring_table(step, candidate_search_keys_table)
 
-        con.sql(f"""
+        step = con.sql(f"""
             SELECT prediction.*
-            FROM df_predict AS prediction
+            FROM ({df_predict.sql_query()}) AS prediction
             INNER JOIN {candidate_search_keys_table} AS candidate
               ON candidate.unique_id_l = prediction.unique_id_l
              AND candidate.unique_id_r = prediction.unique_id_r
@@ -385,7 +388,8 @@ def _improve_predictions_using_distinguishing_tokens(
                     prediction.ukam_address_id_r DESC,
                     prediction.ukam_address_id_l DESC
             ) = 1
-        """).create(good_matches_table)
+        """)
+        _create_scoring_table(step, good_matches_table)
 
         reranker_source = ""
         range_intermediate_columns = ""
@@ -432,14 +436,15 @@ def _improve_predictions_using_distinguishing_tokens(
                 "numeric_range_adjustment",
             ]
         else:
-            con.sql(f"""
+            step = con.sql(f"""
                 SELECT *
                 FROM {good_matches_table}
                 QUALIFY ROW_NUMBER() OVER (
                     PARTITION BY ukam_address_id_r
                     ORDER BY match_weight DESC, unique_id_l DESC
                 ) <= {top_n_matches}
-            """).create(top_n_matches_table)
+            """)
+            _create_scoring_table(step, top_n_matches_table)
             reranker_source = top_n_matches_table
 
         source_column_names = [
@@ -476,10 +481,11 @@ def _improve_predictions_using_distinguishing_tokens(
             f"source.{column}" for column in source_column_names
         )
         if numeric_range_reranker is not None:
-            con.sql(f"""
+            step = con.sql(f"""
                 SELECT {source_projection}
                 FROM ({reranked.sql_query()}) AS source
-            """).create(top_n_matches_table)
+            """)
+            _create_scoring_table(step, top_n_matches_table)
             reranker_source = top_n_matches_table
 
         if (
@@ -493,7 +499,7 @@ def _improve_predictions_using_distinguishing_tokens(
             canonical_tokens = df_addresses_to_search_within.select(
                 "ukam_address_id, clean_full_address_tokens"
             )
-            con.sql(f"""
+            step = con.sql(f"""
                 SELECT lookup.ukam_address_id, lookup.clean_full_address_tokens
                 FROM ({canonical_tokens.sql_query()}) AS lookup
                 INNER JOIN (
@@ -501,12 +507,13 @@ def _improve_predictions_using_distinguishing_tokens(
                     FROM {reranker_source}
                 ) AS candidate_keys
                     ON candidate_keys.ukam_address_id_l = lookup.ukam_address_id
-            """).create(canonical_token_lookup_table)
+            """)
+            _create_scoring_table(step, canonical_token_lookup_table)
 
             messy_tokens = df_addresses_to_match.select(
                 "ukam_address_id, clean_full_address_tokens"
             )
-            con.sql(f"""
+            step = con.sql(f"""
                 SELECT lookup.ukam_address_id, lookup.clean_full_address_tokens
                 FROM ({messy_tokens.sql_query()}) AS lookup
                 INNER JOIN (
@@ -514,7 +521,8 @@ def _improve_predictions_using_distinguishing_tokens(
                     FROM {reranker_source}
                 ) AS candidate_keys
                     ON candidate_keys.ukam_address_id_r = lookup.ukam_address_id
-            """).create(messy_token_lookup_table)
+            """)
+            _create_scoring_table(step, messy_token_lookup_table)
 
             full_address_tokens_l_sql = (
                 "COALESCE(canonical_lookup.clean_full_address_tokens, "
@@ -565,7 +573,7 @@ def _improve_predictions_using_distinguishing_tokens(
                 reranker_source, df_addresses_to_match, df_addresses_to_search_within
             )
             sibling_location_conflict = "positions.sibling_location_conflict"
-        con.sql(f"""
+        step = con.sql(f"""
             WITH intermediate AS (
                 SELECT
                     {source_projection},
@@ -617,7 +625,8 @@ def _improve_predictions_using_distinguishing_tokens(
                     ))
                     .list_reverse() AS __token_address_tokens_r
             FROM enriched
-        """).create(token_addresses_table)
+        """)
+        _create_scoring_table(step, token_addresses_table)
 
         alternate_unit_guard = (
             (
@@ -646,7 +655,7 @@ def _improve_predictions_using_distinguishing_tokens(
             if use_bigrams
             else "CAST([] AS VARCHAR[][]) AS uprn_bigrams"
         )
-        con.sql(f"""
+        step = con.sql(f"""
             WITH comparable AS (
                 SELECT ukam_address_id_r,
                     coalesce(nullif(postcode_l, '') = nullif(postcode_r, ''), false)
@@ -668,7 +677,7 @@ def _improve_predictions_using_distinguishing_tokens(
                     any_value(t.common_end_tokens_tok) AS common_end_tokens_tok
                 FROM {token_addresses_table} t
                 JOIN eligible USING (ukam_address_id_r)
-                JOIN df_predict p
+                JOIN ({df_predict.sql_query()}) p
                   ON p.ukam_address_id_r = t.ukam_address_id_r
                  AND p.unique_id_l = t.unique_id_l
                  AND p.ukam_address_id_l <> t.ukam_address_id_l
@@ -719,9 +728,10 @@ def _improve_predictions_using_distinguishing_tokens(
                 END AS uprn_tokens,
                 {uprn_bigrams_sql}
             FROM tokens
-        """).create(alias_table)
+        """)
+        _create_scoring_table(step, alias_table)
 
-        con.sql(f"""
+        step = con.sql(f"""
             WITH source_terms AS (
                 SELECT DISTINCT
                     ukam_address_id_r,
@@ -764,7 +774,8 @@ def _improve_predictions_using_distinguishing_tokens(
                 *,
                 {block_bigram_overlap_sql}
             FROM block_overlap_statistics
-        """).create(block_statistics_table)
+        """)
+        _create_scoring_table(step, block_statistics_table)
 
         missing_token_penalty_sql = (
             f"COALESCE(len(missing_tokens), 0)::DOUBLE * {MISSING_TOKEN_PENALTY}"
@@ -814,7 +825,7 @@ def _improve_predictions_using_distinguishing_tokens(
             else ""
         )
 
-        con.sql(f"""
+        step = con.sql(f"""
             WITH intermediate AS (
                 SELECT
                     candidate.match_weight,
@@ -1426,7 +1437,8 @@ def _improve_predictions_using_distinguishing_tokens(
               ON c.ukam_address_id_r = p.ukam_address_id_r
              AND c.unique_id_l = p.unique_id_l
              AND c.ukam_address_id_l = p.ukam_address_id_l
-        """).create(matches_table)
+        """)
+        _create_scoring_table(step, matches_table)
 
         completed = True
     finally:

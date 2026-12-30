@@ -29,7 +29,7 @@ from uk_address_matcher.cleaning.pipelines import _clean_data_pre_term_frequenci
 from uk_address_matcher.logging import progress as progress_helpers
 from uk_address_matcher.logging.progress import _ProgressBar
 from uk_address_matcher.memory_profiles import _resolve_memory_profile
-from uk_address_matcher.prepare_canonical import (
+from uk_address_matcher.preparation.prepare_canonical import (
     DISTRICT_ENDINGS_FILENAME,
     MAX_CHUNK_COUNT,
     _coerce_prepare_input_to_relation,
@@ -98,7 +98,7 @@ def _fake_relation(*, columns: list[str], row_count: int) -> MagicMock:
 def mock_remote_hybrid(monkeypatch):
     hybrid = MagicMock(return_value=({"policy_id": "ukam_hybrid_v1"}, []))
     monkeypatch.setattr(
-        "uk_address_matcher.prepare_canonical._write_hybrid_sidecar", hybrid
+        "uk_address_matcher.preparation.prepare_canonical._write_hybrid_sidecar", hybrid
     )
     return hybrid
 
@@ -2148,7 +2148,7 @@ def test_read_remote_preparation_profile(con, tmp_path, monkeypatch, has_manifes
     if has_manifest:
         manifest_path.write_text(json.dumps(expected))
     monkeypatch.setattr(
-        "uk_address_matcher.prepare_canonical.join_remote_path",
+        "uk_address_matcher.preparation.prepare_canonical.join_remote_path",
         lambda folder, name: str(tmp_path / name),
     )
     assert _read_manifest("s3://test-bucket/prepared", con) == expected
@@ -2313,7 +2313,7 @@ def test_folder_intermediates_live_until_export_and_are_removed(
 ):
     import importlib
 
-    module = importlib.import_module("uk_address_matcher.prepare_canonical")
+    module = importlib.import_module("uk_address_matcher.preparation.prepare_canonical")
     owners = []
     original_write = module._write_parquet_artefact
 
@@ -2451,7 +2451,7 @@ def test_prepare_canonical_applies_memory_profile_and_chunk_override(
 ):
     import importlib
 
-    module = importlib.import_module("uk_address_matcher.prepare_canonical")
+    module = importlib.import_module("uk_address_matcher.preparation.prepare_canonical")
     recorded_threads: list[int | None] = []
     recorded_attach_batch: list[int | None] = []
     recorded_chunks: list[int] = []

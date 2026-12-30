@@ -174,7 +174,8 @@ class MatchingStage(ABC):
         stack = list(cls.__subclasses__())
         while stack:
             sub = stack.pop()
-            out.append(sub)
+            if not sub.__name__.startswith("_"):
+                out.append(sub)
             stack.extend(sub.__subclasses__())
         out.sort(key=lambda s: s.__name__)
         return _StageList(out)

@@ -443,6 +443,34 @@ def _uses_unseen_evidence(settings: dict) -> bool:
     )
 
 
+def _align_model_inputs(
+    df_addresses_to_match: DuckDBPyRelation,
+    df_addresses_to_search_within: DuckDBPyRelation,
+    *,
+    con: DuckDBPyConnection,
+    precomputed_numeric_tf_table: DuckDBPyRelation,
+) -> tuple[DuckDBPyRelation, DuckDBPyRelation]:
+    """Apply the same column alignment before stock and realtime scoring."""
+    for align in (
+        _align_distinguishing_token_columns,
+        _align_clean_address_token_columns,
+        _align_name_words_columns,
+        _align_sub_premise_columns,
+        _align_address_structure_feature_columns,
+        _align_numeric_range_columns,
+        _align_road_key_columns,
+    ):
+        df_addresses_to_match, df_addresses_to_search_within = align(
+            df_addresses_to_match, df_addresses_to_search_within
+        )
+    return _align_numeric_tf_columns(
+        df_addresses_to_match,
+        df_addresses_to_search_within,
+        numeric_tf_table=precomputed_numeric_tf_table,
+        con=con,
+    )
+
+
 def _get_linker(
     df_addresses_to_match: DuckDBPyRelation,
     df_addresses_to_search_within: DuckDBPyRelation,
@@ -514,64 +542,13 @@ def _get_linker(
             "Canonical relation is empty - Splink requires at least one search record."
         )
 
-    # TODO(ThomasHepworth): these can all be removed in a 2.0 release
-    (
-        df_addresses_to_match,
-        df_addresses_to_search_within,
-    ) = _align_distinguishing_token_columns(
-        df_addresses_to_match,
-        df_addresses_to_search_within,
-    )
-    (
-        df_addresses_to_match,
-        df_addresses_to_search_within,
-    ) = _align_clean_address_token_columns(
-        df_addresses_to_match,
-        df_addresses_to_search_within,
-    )
-    (
-        df_addresses_to_match,
-        df_addresses_to_search_within,
-    ) = _align_name_words_columns(
-        df_addresses_to_match,
-        df_addresses_to_search_within,
-    )
-    (
-        df_addresses_to_match,
-        df_addresses_to_search_within,
-    ) = _align_sub_premise_columns(
-        df_addresses_to_match,
-        df_addresses_to_search_within,
-    )
-    (
-        df_addresses_to_match,
-        df_addresses_to_search_within,
-    ) = _align_address_structure_feature_columns(
-        df_addresses_to_match,
-        df_addresses_to_search_within,
-    )
-    (
-        df_addresses_to_match,
-        df_addresses_to_search_within,
-    ) = _align_numeric_range_columns(
-        df_addresses_to_match,
-        df_addresses_to_search_within,
-    )
-    (
-        df_addresses_to_match,
-        df_addresses_to_search_within,
-    ) = _align_road_key_columns(df_addresses_to_match, df_addresses_to_search_within)
-
     if precomputed_numeric_tf_table is None:
         precomputed_numeric_tf_table = _get_precomputed_numeric_tf_table(con)
-    (
+    df_addresses_to_match, df_addresses_to_search_within = _align_model_inputs(
         df_addresses_to_match,
         df_addresses_to_search_within,
-    ) = _align_numeric_tf_columns(
-        df_addresses_to_match,
-        df_addresses_to_search_within,
-        numeric_tf_table=precomputed_numeric_tf_table,
         con=con,
+        precomputed_numeric_tf_table=precomputed_numeric_tf_table,
     )
 
     if retain_signature_map_columns is None:

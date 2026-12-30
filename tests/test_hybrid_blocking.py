@@ -484,7 +484,7 @@ def test_hybrid_loader_rejects_missing_or_incompatible_components(con, prepared)
 
 
 def test_remote_overwrite_reuses_sidecar_paths(con, tmp_path, monkeypatch):
-    import uk_address_matcher.prepare_canonical as prepare_canonical
+    import uk_address_matcher.preparation.prepare_canonical as prepare_canonical
 
     remote = tmp_path / "bucket"
 

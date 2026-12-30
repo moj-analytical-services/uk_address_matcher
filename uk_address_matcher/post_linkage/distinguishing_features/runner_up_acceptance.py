@@ -9,6 +9,7 @@ from uk_address_matcher.cleaning.pipelines import _classify_numericless
 from uk_address_matcher.post_linkage.distinguishing_features.premise_guard import (
     _premise_conflicts_sql,
 )
+from uk_address_matcher.sql_pipeline.scoring import _create_scoring_temp
 
 if TYPE_CHECKING:
     import duckdb
@@ -150,6 +151,7 @@ def _apply_learned_acceptance(
     profile: Literal["balanced", "precision"],
     *,
     canonical: duckdb.DuckDBPyRelation | None = None,
+    output_table: str | None = None,
 ) -> duckdb.DuckDBPyRelation:
     recovery = ""
     if (
@@ -175,7 +177,7 @@ def _apply_learned_acceptance(
                 WHERE s.is_venue
             )
         """
-    return con.sql(f"""
+    sql = f"""
         WITH accepted AS MATERIALIZED ({accepted.sql_query()}),
         cases AS (
             SELECT ukam_address_id_r AS id, ukam_address_id_r AS i,
@@ -196,4 +198,9 @@ def _apply_learned_acceptance(
             THEN error('Missing model evidence for eligible reports')
             ELSE proposals.{profile}_uprn IS NOT NULL {recovery}
         END
-    """)
+    """
+    if output_table is None:
+        return con.sql(sql)
+    # Bind the large fitted model once, before the stage projects its output.
+    _create_scoring_temp(con, output_table, sql)
+    return con.table(output_table)

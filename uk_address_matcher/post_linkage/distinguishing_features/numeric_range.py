@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from uk_address_matcher.sql_pipeline.helpers import _uid
+from uk_address_matcher.sql_pipeline.scoring import _create_scoring_table
 
 if TYPE_CHECKING:
     import duckdb
@@ -199,23 +200,25 @@ def build_numeric_range_candidate_pool(
     )
     search_depth = max(top_n_matches, numeric_search_depth or top_n_matches)
     search_top_name = f"__ukam_numeric_search_top_{_uid()}"
-    con.sql(f"""
+    step = con.sql(f"""
         SELECT {pair_key_projection}, match_weight
         FROM ({relation.sql_query()}) AS candidate
         QUALIFY ROW_NUMBER() OVER (
             PARTITION BY ukam_address_id_r
             ORDER BY match_weight DESC, unique_id_l DESC
         ) <= {search_depth}
-    """).create(search_top_name)
+    """)
+    _create_scoring_table(step, search_top_name)
     raw_top_name = f"__ukam_numeric_raw_top_{_uid()}"
-    con.sql(f"""
+    step = con.sql(f"""
         SELECT {pair_key_projection}
         FROM {search_top_name}
         QUALIFY ROW_NUMBER() OVER (
             PARTITION BY ukam_address_id_r
             ORDER BY match_weight DESC, unique_id_l DESC
         ) <= {top_n_matches}
-    """).create(raw_top_name)
+    """)
+    _create_scoring_table(step, raw_top_name)
 
     adjustment_input_columns = sorted(
         (_RANGE_STRUCT_COLUMNS - {"legacy_numeric_bits"})
@@ -239,7 +242,7 @@ def build_numeric_range_candidate_pool(
     pool_name = raw_top_name
     if numeric_candidate_slots:
         numeric_top_name = f"__ukam_numeric_top_{_uid()}"
-        con.sql(f"""
+        step = con.sql(f"""
                         SELECT {pair_key_projection}
                         FROM {adjustment_name}
                         WHERE numeric_range_guard_passed
@@ -250,13 +253,15 @@ def build_numeric_range_candidate_pool(
                                         match_weight + numeric_range_adjustment DESC,
                                         unique_id_l DESC
             ) <= {numeric_candidate_slots}
-        """).create(numeric_top_name)
+        """)
+        _create_scoring_table(step, numeric_top_name)
         pool_name = f"__ukam_numeric_candidate_pool_{_uid()}"
-        con.sql(f"""
+        step = con.sql(f"""
             SELECT * FROM {raw_top_name}
             UNION
             SELECT * FROM {numeric_top_name}
-        """).create(pool_name)
+        """)
+        _create_scoring_table(step, pool_name)
 
     return con.sql(f"""
         WITH candidate_pool AS (
@@ -322,7 +327,7 @@ def _materialise_numeric_range_adjustments(
         config,
     )
     adjustment_name = f"__ukam_numeric_range_adjustments_{_uid()}"
-    adjustments.create(adjustment_name)
+    _create_scoring_table(adjustments, adjustment_name)
     return adjustment_name
 
 
@@ -349,9 +354,9 @@ def build_numeric_range_adjustments(
         )
 
     source_name = f"__ukam_numeric_range_source_{_uid()}"
-    relation.create(source_name)
+    _create_scoring_table(relation, source_name)
     range_candidate_name = f"__ukam_numeric_range_candidates_{_uid()}"
-    con.sql(f"""
+    step = con.sql(f"""
         SELECT *
         FROM {source_name} AS candidate
         WHERE (
@@ -362,7 +367,8 @@ def build_numeric_range_adjustments(
             numeric_range_l IS NULL
             AND numeric_range_r IS NOT NULL
         )
-    """).create(range_candidate_name)
+    """)
+    _create_scoring_table(step, range_candidate_name)
 
     return con.sql(
         f"""

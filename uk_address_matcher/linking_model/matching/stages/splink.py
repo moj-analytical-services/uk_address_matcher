@@ -44,6 +44,7 @@ from uk_address_matcher.sql_pipeline.helpers import (
     _uid,
 )
 from uk_address_matcher.sql_pipeline.match_reasons import MatchReason
+from uk_address_matcher.sql_pipeline.scoring import _create_scoring_temp
 
 if TYPE_CHECKING:
     import duckdb
@@ -77,7 +78,7 @@ def _materialise_splink_table(
     purpose: str,
 ) -> str:
     name = f"__ukam__splink__{purpose}__{_uid()}"
-    con.execute(f'CREATE TEMP TABLE "{name}" AS {relation.sql_query()}').fetchall()
+    _create_scoring_temp(con, name, relation.sql_query())
     return name
 
 
@@ -114,6 +115,7 @@ class SplinkStage(MatchingStage):
     retain_intermediate_calculation_columns: bool = False
     rerank_candidates: bool = True
 
+    _materialise_acceptance: ClassVar[bool] = False
     _predict_threshold_match_weight: ClassVar[float] = -20
     _improve_threshold_match_weight: ClassVar[float] = -20
     _improve_top_n_matches: ClassVar[int] = 5
@@ -154,6 +156,74 @@ class SplinkStage(MatchingStage):
             )
         self._owned_splink_frames = ()
 
+    def _predict(
+        self,
+        con: duckdb.DuckDBPyConnection,
+        df_unmatched: duckdb.DuckDBPyRelation,
+        df_canonical: duckdb.DuckDBPyRelation,
+        linker_columns: list[str],
+        owned_frames: list,
+        workspace: ExitStack,
+    ) -> duckdb.DuckDBPyRelation:
+        linker = splink_model._get_linker(
+            df_addresses_to_match=df_unmatched,
+            df_addresses_to_search_within=df_canonical,
+            con=con,
+            include_full_postcode_block=self._include_full_postcode_block,
+            include_outside_postcode_block=self._include_outside_postcode_block,
+            additional_columns_to_retain=linker_columns,
+            retain_intermediate_calculation_columns=True,
+            retain_signature_map_columns=(self.retain_intermediate_calculation_columns),
+            settings=self.custom_splink_settings,
+            owned_splink_frames=owned_frames,
+            retain_matching_columns=False,
+            canonical_cache_path=self._canonical_cache_path,
+            project_input_columns=True,
+        )
+
+        self.linker = linker
+
+        blocked_pairs = linker.inference.compute_blocked_pairs_for_predict_chunk()
+        owned_frames.append(blocked_pairs)
+
+        if self._hybrid_sidecar is not None:
+            # Retrieval excludes already-blocked properties before expansion.
+            with ExitStack() as retrieval:
+                extra_pairs = _hybrid_new_blocked_pairs(
+                    con,
+                    df_unmatched,
+                    df_canonical,
+                    blocked_pairs.as_duckdbpyrelation(),
+                    self._hybrid_sidecar,
+                    workspace=retrieval,
+                )
+                combined = con.sql(
+                    f"SELECT * FROM {blocked_pairs.physical_name} UNION ALL "
+                    f"SELECT * FROM ({extra_pairs.sql_query()})"
+                )
+                name = _materialise_splink_table(con, combined, "hybrid_blocked")
+            workspace.callback(_drop_table_and_registered_aliases, con, name)
+            blocked_pairs = linker.table_management.register_table(name, name)
+            owned_frames.append(blocked_pairs)
+        linker.table_management.register_blocked_pairs_for_predict(blocked_pairs)
+        df_predict = linker.inference.predict(
+            threshold_match_weight=self._predict_threshold_match_weight
+        )
+        owned_frames.append(df_predict)
+        return df_predict.as_duckdbpyrelation()
+
+    def _local_key_inputs(
+        self,
+        con: duckdb.DuckDBPyConnection,
+        messy: duckdb.DuckDBPyRelation,
+        canonical: duckdb.DuckDBPyRelation,
+        workspace: ExitStack,
+    ) -> tuple[duckdb.DuckDBPyRelation, duckdb.DuckDBPyRelation]:
+        if self._local_keys_enabled and "lk_level_by_alias" not in messy.columns:
+            workspace.enter_context(_local_key_workspace(con))
+            return add_local_key_features(con, messy, canonical)
+        return _ensure_local_key_evidence(messy), _ensure_local_key_evidence(canonical)
+
     def find_matches(
         self,
         con: duckdb.DuckDBPyConnection,
@@ -177,14 +247,9 @@ class SplinkStage(MatchingStage):
         try:
             source_context = _source_context(con, df_unmatched)
             canonical_addresses = df_canonical
-            if self._local_keys_enabled:
-                workspace.enter_context(_local_key_workspace(con))
-                df_unmatched, df_canonical = add_local_key_features(
-                    con, df_unmatched, df_canonical
-                )
-            else:
-                df_unmatched = _ensure_local_key_evidence(df_unmatched)
-                df_canonical = _ensure_local_key_evidence(df_canonical)
+            df_unmatched, df_canonical = self._local_key_inputs(
+                con, df_unmatched, df_canonical, workspace
+            )
 
             linker_columns = list(_RERANKER_COLUMNS)
             numeric_range_reranker = None
@@ -199,64 +264,15 @@ class SplinkStage(MatchingStage):
             if self.custom_splink_settings is None or splink_model._uses_unseen_evidence(
                 self.custom_splink_settings.create_settings_dict("duckdb")
             ):
-                if (
-                    self._unseen_vocabulary is not None
-                    and "_unseen" not in df_unmatched.columns
-                ):
-                    df_unmatched = _with_unseen_words(
-                        con, df_unmatched, self._unseen_vocabulary
-                    )
+                df_unmatched = _with_unseen_words(
+                    con, df_unmatched, self._unseen_vocabulary
+                )
                 df_unmatched = splink_model._ensure_unseen_evidence(df_unmatched)
                 df_canonical = splink_model._ensure_unseen_evidence(df_canonical)
 
-            linker = splink_model._get_linker(
-                df_addresses_to_match=df_unmatched,
-                df_addresses_to_search_within=df_canonical,
-                con=con,
-                include_full_postcode_block=self._include_full_postcode_block,
-                include_outside_postcode_block=self._include_outside_postcode_block,
-                additional_columns_to_retain=linker_columns,
-                retain_intermediate_calculation_columns=True,
-                retain_signature_map_columns=(
-                    self.retain_intermediate_calculation_columns
-                ),
-                settings=self.custom_splink_settings,
-                owned_splink_frames=owned_frames,
-                retain_matching_columns=False,
-                canonical_cache_path=self._canonical_cache_path,
-                project_input_columns=True,
+            raw_prediction_ddb = self._predict(
+                con, df_unmatched, df_canonical, linker_columns, owned_frames, workspace
             )
-
-            self.linker = linker
-
-            blocked_pairs = linker.inference.compute_blocked_pairs_for_predict_chunk()
-            owned_frames.append(blocked_pairs)
-
-            if self._hybrid_sidecar is not None:
-                # Retrieval excludes already-blocked properties before expansion.
-                with ExitStack() as retrieval:
-                    extra_pairs = _hybrid_new_blocked_pairs(
-                        con,
-                        df_unmatched,
-                        df_canonical,
-                        blocked_pairs.as_duckdbpyrelation(),
-                        self._hybrid_sidecar,
-                        workspace=retrieval,
-                    )
-                    combined = con.sql(
-                        f"SELECT * FROM {blocked_pairs.physical_name} UNION ALL "
-                        f"SELECT * FROM ({extra_pairs.sql_query()})"
-                    )
-                    name = _materialise_splink_table(con, combined, "hybrid_blocked")
-                workspace.callback(_drop_table_and_registered_aliases, con, name)
-                blocked_pairs = linker.table_management.register_table(name, name)
-                owned_frames.append(blocked_pairs)
-            linker.table_management.register_blocked_pairs_for_predict(blocked_pairs)
-            df_predict = linker.inference.predict(
-                threshold_match_weight=self._predict_threshold_match_weight
-            )
-            owned_frames.append(df_predict)
-            raw_prediction_ddb = df_predict.as_duckdbpyrelation()
             # The fitted model needs both bundled comparisons and reranker evidence.
             use_learned_acceptance = (
                 self.rerank_candidates and self.custom_splink_settings is None
@@ -382,6 +398,11 @@ class SplinkStage(MatchingStage):
                     raw_prediction_ddb,
                     self.acceptance_profile,
                     canonical=canonical_addresses,
+                    output_table=(
+                        f"__ukam__tmp_accepted_{_uid()}"
+                        if self._materialise_acceptance
+                        else None
+                    ),
                 )
             audit_columns = "".join(
                 f", {column}"

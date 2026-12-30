@@ -67,6 +67,7 @@ from uk_address_matcher.logging.progress import (
 from uk_address_matcher.run_modes import _DEFAULTS, _RunProfile
 from uk_address_matcher.sql_pipeline.helpers import (
     _drop_table_and_registered_aliases,
+    _quote_identifier,
     _uid,
 )
 from uk_address_matcher.sql_pipeline.runner import create_sql_pipeline
@@ -786,6 +787,13 @@ def _derive_postcode_features(
     )
 
 
+def _numbered_projection(columns: list[str], offset: int = 0) -> str:
+    fields = ", ".join(_quote_identifier(c) for c in columns if c != "ukam_address_id")
+    return (
+        f"CAST({offset} + ROW_NUMBER() OVER () AS INTEGER) AS ukam_address_id, {fields}"
+    )
+
+
 def clean_data_pre_term_frequencies(
     address_table: DuckDBPyRelation,
     con: DuckDBPyConnection,
@@ -877,11 +885,6 @@ def clean_data_pre_term_frequencies(
                 chunk_offsets.append(current_offset)
                 current_offset += chunk_row_counts.get(chunk_index, 0)
 
-        source_columns = tuple(
-            column for column in address_table.columns if column != "ukam_address_id"
-        )
-        source_projection = ", ".join(f'"{column}"' for column in source_columns)
-
         for chunk_index in range(total_chunks):
             source_sql = (
                 f"FROM {input_name}"
@@ -891,13 +894,10 @@ def clean_data_pre_term_frequencies(
                     f"WHERE {chunk_index_column} = {chunk_index}"
                 )
             )
-            chunk_query = con.sql(f"""
-            SELECT
-                CAST({chunk_offsets[chunk_index]} + ROW_NUMBER() OVER () AS INTEGER)
-                    AS ukam_address_id,
-                {source_projection}
-            {source_sql}
-            """)
+            projection = _numbered_projection(
+                address_table.columns, chunk_offsets[chunk_index]
+            )
+            chunk_query = con.sql(f"SELECT {projection} {source_sql}")
             chunk_table = f"__ukam_chunk_input_{uid}_{chunk_index}"
             chunk = _materialise_relation(
                 con,

@@ -218,6 +218,8 @@ def test_chunked_matching_preserves_all_rows(
         actual = matcher.match()
 
     columns = "address_id, canonical_address_id, match_reason"
+    with pytest.raises(ValueError, match="matching_num_chunks=1"):
+        actual.matches(top_n=3)
     assert actual.matches().count("*").fetchall()[0][0] == len(records)
     assert actual.matches().project(columns).order("ALL").fetchall() == (
         expected.matches().project(columns).order("ALL").fetchall()
@@ -590,6 +592,34 @@ def enrichment_result(con):
         _canonical_relation=canonical,
         _messy_relation=messy,
     )
+
+
+def test_ranked_matches_put_the_final_decision_first(con):
+    stage = SplinkStage()
+    stage.best_matches_table = "shortlist"
+    con.execute("""
+        CREATE TEMP TABLE shortlist AS
+        SELECT 1 AS ukam_address_id_r, id AS unique_id_l, id AS ukam_address_id_l,
+            'XY9 1ZZ' AS postcode_l, id || ' DEMO ROAD' AS clean_full_address_l,
+            id AS candidate_rank, 10 - id AS match_weight
+        FROM range(1, 4) AS t(id)
+    """)
+    selected = con.sql("""
+        SELECT ukam_address_id_r AS ukam_address_id, 'query' AS unique_id,
+            'Demo Rd' AS original_address_concat, unique_id_l AS resolved_canonical_id,
+            ukam_address_id_l AS canonical_ukam_address_id,
+            postcode_l AS postcode_canonical,
+            clean_full_address_l AS clean_full_address_canonical,
+            match_weight, 0.95::DOUBLE AS match_confidence
+        FROM shortlist WHERE candidate_rank = 2
+    """)
+    result = MatchResult(selected, con=con, _splink_stage=stage)
+    choices = result.matches(top_n=3)
+    assert "match_weight" not in choices.columns
+    assert choices.select(
+        "canonical_address_id, is_accepted, match_confidence"
+    ).fetchall() == [(2, True, 0.95), (1, False, None), (3, False, None)]
+    assert result.matches(top_n=1).fetchall() == choices.limit(1).fetchall()
 
 
 def test_public_matches_filter_and_identifiers(enrichment_result):

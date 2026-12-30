@@ -7,12 +7,15 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List
+from weakref import WeakKeyDictionary
 
 import duckdb
 
 logger = logging.getLogger("uk_address_matcher")
 
-_CON_INPUT_RELATION_ALIAS_CACHE: dict[int, dict[str, str]] = {}
+_CON_INPUT_RELATION_ALIAS_CACHE: WeakKeyDictionary[
+    duckdb.DuckDBPyConnection, WeakKeyDictionary[duckdb.DuckDBPyRelation, str]
+] = WeakKeyDictionary()
 
 
 @dataclass
@@ -226,21 +229,14 @@ def _register_input_relation_once(
     Handles relations created by a different DuckDB connection by falling back
     to Arrow registration.
     """
-    registration_cache = _CON_INPUT_RELATION_ALIAS_CACHE.setdefault(id(con), {})
-
-    relation_sql = relation.sql_query()
-    cached_alias = registration_cache.get(relation_sql)
+    # SQL can omit bound values and a filtered relation can retain its table's
+    # alias. Only the same relation on the same connection is safe to reuse.
+    registration_cache = _CON_INPUT_RELATION_ALIAS_CACHE.setdefault(
+        con, WeakKeyDictionary()
+    )
+    cached_alias = registration_cache.get(relation)
     if cached_alias and _duckdb_table_exists(con, cached_alias):
         return _relation_from_registered_alias(con, cached_alias)
-
-    relation_alias = getattr(relation, "alias", None)
-    if (
-        relation_alias
-        and not str(relation_alias).startswith("unnamed_relation_")
-        and _duckdb_table_exists(con, str(relation_alias))
-    ):
-        registration_cache[relation_sql] = str(relation_alias)
-        return _relation_from_registered_alias(con, str(relation_alias))
 
     alias = f"__ukam__tmp_input_{role}_{_uid()}"
     while _duckdb_table_exists(con, alias):
@@ -259,7 +255,7 @@ def _register_input_relation_once(
             raise
         con.register(alias, relation.to_arrow_table())
 
-    registration_cache[relation_sql] = alias
+    registration_cache[relation] = alias
     return _relation_from_registered_alias(con, alias)
 
 
