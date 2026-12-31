@@ -1,0 +1,141 @@
+{
+  "$schema": "https://vega.github.io/schema/vega-lite/v5.json",
+  "description": "Address matches by method. Hover for counts, click to pin, double-click or press Escape to clear.",
+  "data": {"values": []},
+  "padding": 6,
+  "config": {
+    "view": {"stroke": null},
+    "font": "Inter, system-ui, Arial, sans-serif",
+    "text": {"align": "left", "baseline": "middle", "color": "#142f36", "fontSize": 17, "fontWeight": 700}
+  },
+  "params": [
+    {"name": "summary", "value": {}},
+    {"name": "labelled", "expr": "summary.checked > 0"},
+    {"name": "sourceX", "expr": "labelled ? 120 : 127"},
+    {"name": "dotX", "expr": "labelled ? 419 : 493"},
+    {"name": "labelX", "value": 515},
+    {"name": "shareX", "value": 798},
+    {"name": "sinkY", "expr": "height - 37"},
+    {"name": "lastMethodY", "expr": "sinkY - 2*77"},
+    {"name": "centreY", "expr": "(176 + sinkY - (labelled ? 77 : 0)) / 2"},
+    {"name": "methods", "value": {
+      "exact_matches": ["Exact", "#7749ae", "#9c79cd", "#e1cef4"],
+      "peeled_address": ["Peeled", "#087e78", "#49ad9d", "#afe4d6"],
+      "unique_trigram": ["Unique trigram", "#a96509", "#e4a33e", "#fae0a6"],
+      "splink": ["Splink", "#345fb3", "#5b8ada", "#bed6fa"],
+      "unmatched": ["Unmatched", "#617583", "#96a5b2", "#d5dfe3"],
+      "mismatches": ["Mismatches", "#bb293e"]
+    }},
+    {"name": "focus", "views": ["rows"], "select": {"type": "point", "fields": ["stage", "wrong"], "on": "mouseover", "clear": "mouseout", "toggle": false}},
+    {"name": "hold", "views": ["rows"], "select": {"type": "point", "fields": ["stage", "wrong"], "on": "click", "clear": "dblclick, window:keydown[event.key==='Escape']", "toggle": false}},
+    {"name": "active", "expr": "hold.stage ? hold : focus"}
+  ],
+  "layer": [
+    {
+      "data": {"values": [{}]},
+      "encoding": {"opacity": {"value": 1}},
+      "layer": [
+        {"mark": {"type": "text", "x": 0, "y": 17, "fontSize": 30, "text": "Address matches by method"}},
+        {"mark": {"type": "text", "x": 0, "y": 57, "fontWeight": 400, "color": "#536873", "text": {"expr": "summary.caption"}}},
+        {"mark": {"type": "rule", "color": "#cbd9d9", "strokeWidth": 1.2}, "encoding": {"x": {"value": 0}, "x2": {"value": "width"}, "y": {"value": 85}}},
+        {"mark": {"type": "text", "x": {"expr": "labelX"}, "y": 115, "text": "Method"}},
+        {"mark": {"type": "text", "x": {"expr": "shareX"}, "y": 115, "align": "right", "text": "Input share"}},
+        {"mark": {"type": "text", "x": {"expr": "width-3"}, "y": 115, "align": "right", "color": "#bb293e", "text": {"expr": "labelled ? 'Mismatch rate' : ''"}}},
+        {"mark": {"type": "text", "x": {"expr": "sourceX-16"}, "y": {"expr": "centreY-11"}, "align": "right", "fontSize": 22, "text": {"expr": "format(summary.total, ',')"}}},
+        {"mark": {"type": "text", "x": {"expr": "sourceX-16"}, "y": {"expr": "centreY+15"}, "align": "right", "fontWeight": 400, "fontSize": 15, "color": "#536873", "text": {"expr": "summary.total === 1 ? 'address' : 'addresses'"}}},
+        {
+          "mark": {"type": "rect", "x": 0, "x2": {"expr": "sourceX"}, "y": {"expr": "centreY-58"}, "y2": {"expr": "centreY+58"}, "fillOpacity": 0},
+          "encoding": {"tooltip": {"value": {"expr": "'All methods\\n' + summary.caption + '\\n' + format(summary.unmatched, ',') + ' unmatched'"}}}
+        },
+        {"transform": [{"filter": "labelled"}], "mark": {"type": "rule", "color": "#dbe4e3", "strokeWidth": 1.2}, "encoding": {"x": {"value": {"expr": "labelX-3"}}, "x2": {"value": "width"}, "y": {"value": {"expr": "sinkY-38.5"}}}}
+      ]
+    },
+    {
+      "transform": [
+        {"window": [{"op": "row_number", "as": "row"}]},
+        {"calculate": "176 + 77 * (datum.row - 1)", "as": "y"},
+        {"calculate": "datum.stage === 'mismatches'", "as": "sink"},
+        {"calculate": "datum.stage === 'unmatched'", "as": "unmatched"},
+        {"calculate": "methods[datum.stage] || [datum.stage, '#465464', '#8393a5', '#d0dae7']", "as": "method"},
+        {"calculate": "datum.sink ? format(summary.wrong, ',') + (summary.wrong === 1 ? ' mismatch' : ' mismatches') : datum.method[0]", "as": "name"},
+        {"calculate": "datum.sink ? format(summary.checked, ',') + (summary.checked === 1 ? ' checked match' : ' checked matches') : format(datum.count, ',') + (datum.unmatched ? ' address' : ' match') + (datum.count === 1 ? '' : 'es')", "as": "detail"},
+        {"calculate": "datum.sink ? datum.rate : datum.checked ? format(datum.wrong, ',') + ' (' + datum.rate + ')' : datum.rate", "as": "errors"},
+        {"calculate": "datum.sink ? datum.name + '\\n' + datum.rate + ' of ' + datum.detail : datum.unmatched ? datum.detail + ' without a match\\n' + datum.share + ' of all inputs' : datum.name + '\\n' + datum.tip", "as": "tooltip"}
+      ],
+      "encoding": {
+        "y": {"field": "y", "type": "quantitative", "scale": null, "axis": null},
+        "opacity": {
+          "condition": {"test": "!active.stage || !active.stage[0] || active.stage[0] === datum.stage || (active.stage[0] === 'mismatches' && datum.wrong) || (datum.sink && active.wrong[0])", "value": 1},
+          "value": 0.22
+        },
+        "tooltip": {"field": "tooltip", "type": "nominal"}
+      },
+      "layer": [
+        {
+          "description": "Keep ribbon depth proportional to the input share, with a hairline for very small flows.",
+          "transform": [
+            {"filter": "datum.count > 0"},
+            {"calculate": "116 * datum.count / summary.total", "as": "depth"},
+            {"calculate": "centreY + 58 - 116 * (datum.unmatched ? datum.count : datum.entered) / summary.total", "as": "start"},
+            {"calculate": "datum.depth < 3 ? datum.method[1] : {gradient: 'linear', x1: 0, x2: 1, y1: 0, y2: 0, stops: [{offset: 0, color: datum.method[2]}, {offset: 1, color: datum.method[3]}]}", "as": "fill"},
+            {"calculate": "sequence(0,51)", "as": "samples"},
+            {"flatten": ["samples"], "as": ["i"]},
+            {"calculate": "datum.i / 50", "as": "t"},
+            {"calculate": "sourceX + (dotX-sourceX)*datum.t", "as": "x"},
+            {"calculate": "datum.start + (datum.y - datum.depth/2 - datum.start)*datum.t*datum.t*(3-2*datum.t)", "as": "top"},
+            {"calculate": "datum.top + datum.depth", "as": "bottom"}
+          ],
+          "mark": {"type": "area", "cursor": "pointer", "orient": "vertical", "strokeWidth": {"expr": "max(0, 1.6-datum.depth)"}},
+          "encoding": {
+            "x": {"field": "x", "type": "quantitative", "scale": null, "axis": null},
+            "y": {"field": "top", "type": "quantitative", "scale": null, "axis": null, "stack": null},
+            "y2": {"field": "bottom"},
+            "color": {"field": "fill", "type": "nominal", "scale": null},
+            "stroke": {"field": "fill", "type": "nominal", "scale": null},
+            "detail": {"field": "stage", "type": "nominal"}
+          }
+        },
+        {
+          "description": "Each red branch shows a method's contribution to the total mismatches.",
+          "transform": [
+            {"filter": "datum.wrong > 0"},
+            {"calculate": "datum.name + ' · ' + datum.errors + '\\n' + format(datum.wrong/summary.wrong, '.2%') + ' of all mismatches'", "as": "contribution"},
+            {"calculate": "(lastMethodY - datum.y) / max(77, lastMethodY - 176)", "as": "level"},
+            {"calculate": "0.42 + 0.72 * datum.level", "as": "c1"},
+            {"calculate": "0.82 - 0.71 * datum.level", "as": "c2"},
+            {"calculate": "sequence(0,61)", "as": "samples"},
+            {"flatten": ["samples"], "as": ["i"]},
+            {"calculate": "datum.i / 60", "as": "t"},
+            {"calculate": "datum.t * datum.t * (3-2*datum.t)", "as": "ease"},
+            {"calculate": "dotX + (labelX-22-dotX)*(datum.ease + 3*datum.t*(1-datum.t)*((1-datum.t)*datum.c1 - datum.t*datum.c2))", "as": "x"},
+            {"calculate": "datum.y + (sinkY-datum.y)*datum.ease", "as": "v"}
+          ],
+          "mark": {"type": "line", "cursor": "pointer", "strokeCap": "round", "color": "#da4557", "strokeWidth": {"expr": "max(1.5, 7*datum.wrong/summary.wrong)"}},
+          "encoding": {
+            "x": {"field": "x", "type": "quantitative", "scale": null, "axis": null},
+            "y": {"field": "v", "type": "quantitative", "scale": null, "axis": null},
+            "detail": {"field": "stage", "type": "nominal"},
+            "order": {"field": "i", "type": "quantitative"},
+            "tooltip": {"field": "contribution", "type": "nominal"}
+          }
+        },
+        {"mark": {"type": "circle", "cursor": "pointer", "x": {"expr": "datum.sink ? labelX-22 : dotX"}, "size": {"expr": "datum.sink ? 265 : 222"}, "fill": {"expr": "datum.method[1]"}, "stroke": "white", "strokeWidth": 1.5}},
+        {"mark": {"type": "text", "x": {"expr": "labelX"}, "dy": {"expr": "datum.sink ? -10 : 0"}, "fontSize": 19, "color": {"expr": "datum.sink ? '#bb293e' : '#142f36'"}, "text": {"expr": "datum.name"}}},
+        {"mark": {"type": "text", "x": {"expr": "datum.sink ? labelX : shareX"}, "dy": 13, "fontSize": 15, "fontWeight": 400, "color": "#536873", "text": {"expr": "datum.detail"}, "align": {"expr": "datum.sink ? 'left' : 'right'"}}},
+        {"mark": {"type": "text", "x": {"expr": "shareX"}, "align": "right", "fontSize": 19, "color": {"expr": "datum.method[1]"}, "text": {"expr": "datum.share"}, "dy": -10}},
+        {"transform": [{"filter": "labelled && !datum.unmatched"}], "mark": {"type": "text", "x": {"expr": "width-3"}, "align": "right", "fontSize": 19, "color": {"expr": "datum.checked || datum.sink ? '#bb293e' : '#536873'"}, "text": {"expr": "datum.rate"}, "dy": {"expr": "datum.sink ? 0 : -10"}}},
+        {"mark": {"type": "text", "x": {"expr": "width-3"}, "dy": 13, "fontSize": 15, "fontWeight": 400, "color": "#536873", "text": {"expr": "format(datum.wrong, ',') + (datum.wrong === 1 ? ' mismatch' : ' mismatches')"}, "align": "right"}, "transform": [{"filter": "datum.checked > 0"}]},
+        {
+          "name": "rows",
+          "transform": [{"calculate": "datum.y + 34", "as": "bottom"}, {"calculate": "datum.y - 34", "as": "top"}],
+          "mark": {"type": "rect", "x": {"expr": "labelX - (datum.sink ? 35 : 6)"}, "x2": "width", "fillOpacity": 0, "cursor": "pointer"},
+          "encoding": {
+            "y": {"field": "top", "type": "quantitative", "scale": null, "axis": null},
+            "y2": {"field": "bottom"},
+            "description": {"field": "tooltip", "type": "nominal"}
+          }
+        }
+      ]
+    }
+  ]
+}
