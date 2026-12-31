@@ -635,7 +635,32 @@ def test_whole_input_phrase_name_agreement(duck_con, overrides, expected):
     assert label == (expected if eligible else selected_level(include_trial=False)[1])
 
 
-def test_packaged_inferred_road_comparison_rewards_agreement():
+def test_ordered_text_support_needs_matching_numbers(duck_con):
+    strong, other = next(
+        c["comparison_levels"]
+        for c in _get_model_settings_dict()["comparisons"]
+        if c["output_column_name"] == "ordered_address_text"
+    )
+    assert strong["m_probability"] / strong["u_probability"] == 4
+    assert other["m_probability"] == other["u_probability"]
+    pairs = duck_con.sql("""
+        SELECT * FROM (VALUES
+            ('ORCHARD ROAD', 'ORCHRAD ROAD', ['7'], ['7'], true),
+            ('ASH END NORTH', 'ASH END SOUTHERN FARMHOUSE', ['7'], ['7'], true),
+            ('ASH END', 'ASH ENDING WEST', ['7'], ['7'], false),
+            ('ASH', 'ASH COTTAGE', ['7'], ['7'], false),
+            ('ORCHARD ROAD', 'ORCHARD ROAD', ['7'], ['7', '2'], false),
+            ('ORCHARD ROAD', 'ORCHARD ROAD', [], [], false),
+            (NULL, 'ORCHARD ROAD', ['7'], ['7'], false)
+        ) AS t(ukam_non_numeric_text_l, ukam_non_numeric_text_r,
+               numeric_tokens_l, numeric_tokens_r, supported)
+    """)
+    assert not pairs.filter(
+        f"(({strong['sql_condition']}) IS TRUE) <> supported"
+    ).fetchall()
+
+
+def test_packaged_inferred_road_comparison_rewards_agreement(duck_con):
     settings = _get_model_settings_dict()
     comparison = next(
         comparison
@@ -647,11 +672,33 @@ def test_packaged_inferred_road_comparison_rewards_agreement():
     assert [level["label_for_charts"] for level in levels] == [
         "Inferred road unavailable",
         "Exact inferred road agreement",
+        "One edit in road name, same road type",
         "No exact inferred road agreement",
     ]
     assert levels[0]["is_null_level"]
-    assert levels[1]["m_probability"] > levels[1]["u_probability"]
-    assert levels[2]["m_probability"] <= levels[2]["u_probability"]
+    exact, near, other = [
+        math.log2(level["m_probability"] / level["u_probability"]) for level in levels[1:]
+    ]
+    assert exact > near > 0 > other
+    assert near - other == pytest.approx(2)
+
+    roads = duck_con.sql("""
+        SELECT * FROM (VALUES
+            ('ORCHARD ROAD', 'ORCHRAD ROAD'),
+            ('ORCHARD ROAD', 'ORCHAD ROAD'),
+            ('ORCHARD ROAD', 'ORCHARD ROAD'),
+            ('ORCHARD ROAD', 'ORCHARD ROADS'),
+            ('ORCHARD ROAD', 'ORCHESTRAL ROAD'),
+            ('OAK ROAD', 'OAT ROAD'),
+            ('ORCHARD ROAD', NULL)
+        ) AS t(road_1_norm_l, road_1_norm_r)
+    """)
+    assert roads.filter(levels[2]["sql_condition"]).select(
+        "road_1_norm_r"
+    ).fetchall() == [
+        ("ORCHRAD ROAD",),
+        ("ORCHAD ROAD",),
+    ]
 
 
 def test_legacy_canonical_gets_neutral_inferred_road_columns(duck_con):

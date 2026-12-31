@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 from functools import lru_cache
 from importlib.resources import files
 from typing import TYPE_CHECKING, Literal
@@ -9,6 +10,7 @@ from uk_address_matcher.cleaning.local_keys import _premises_suffix_sql
 from uk_address_matcher.cleaning.pipelines import _classify_numericless
 from uk_address_matcher.post_linkage.distinguishing_features.context import (
     _contextual_reranking_features,
+    _postcode_coverage_sql,
 )
 from uk_address_matcher.post_linkage.distinguishing_features.premise_guard import (
     _premise_conflicts_sql,
@@ -107,11 +109,15 @@ def _accept_shortlist(
 
 
 @lru_cache(maxsize=None)
-def _calibration(name: str) -> tuple[float, float]:
+def _fitted_calibration(name: str) -> dict:
     path = files("uk_address_matcher.data").joinpath(
         "learned_acceptance/calibration.json"
     )
-    fitted = json.loads(path.read_text(encoding="utf-8"))[name]
+    return json.loads(path.read_text(encoding="utf-8"))[name]
+
+
+def _calibration(name: str) -> tuple[float, float]:
+    fitted = _fitted_calibration(name)
     return float(fitted["intercept"]), float(fitted["slope"])
 
 
@@ -200,6 +206,46 @@ def _contextual_eligibility(
     """)
 
 
+def _neither_terms() -> dict[str, str]:
+    """Winner-level covariates for the existing confidence denominator."""
+    deficit = "((20 - least(weight, 40)) / 10)"
+    return {
+        "intercept": "1.0",
+        "weight_deficit": deficit,
+        "no_alternative": "(other_weight IS NULL)::INT",
+        "rival_support": "coalesce(rival_support, 0)",
+        "source_has_number": "source_has_number",
+        "promotion": "(original_rank - 1)",
+        "digits_differ": "(1 - same_digits)",
+        "first_number_differs": "(1 - first_number_equal)",
+        "single_number_conflict": "single_number_conflict::INT",
+        "tail_by_weight": f"tail_conflict::INT * {deficit}",
+        "initial_differs": "(NOT initial_agreement)::INT",
+        "role_conflict": "role_conflict::INT",
+        "first_distance": "(1 - coalesce(first_similarity, 0))",
+        "different_first_word": "(1 - same_first_word)",
+        "uncovered_candidate": "(1 - coalesce(candidate_coverage, 0))",
+        "text_distance": "(1 - coalesce(text_similarity, 0))",
+    }
+
+
+def _neither_strength_sql() -> str:
+    fitted = _fitted_calibration("contextual_selection")
+    # The original two-parameter export fixes the neither outcome at unit strength.
+    if "neither_weights" not in fitted:
+        return "1.0"
+    weights = fitted["neither_weights"]
+    terms = _neither_terms()
+    if not isinstance(weights, dict) or weights.keys() != terms.keys():
+        raise ValueError("Unexpected contextual calibration features")
+    if not all(math.isfinite(value) for value in weights.values()):
+        raise ValueError("Non-finite contextual calibration coefficient")
+    linear = " + ".join(
+        f"{float(weights[name])!r}::DOUBLE * ({expr})" for name, expr in terms.items()
+    )
+    return f"exp({linear})"
+
+
 def _apply_contextual_acceptance(
     con: duckdb.DuckDBPyConnection,
     shortlist: duckdb.DuckDBPyRelation,
@@ -208,6 +254,7 @@ def _apply_contextual_acceptance(
     profile: Literal["balanced", "precision"],
     prediction_floor: float,
     *,
+    canonical: duckdb.DuckDBPyRelation,
     flat_aliases: duckdb.DuckDBPyRelation | None = None,
 ) -> duckdb.DuckDBPyRelation:
     candidates = shortlist
@@ -233,10 +280,13 @@ def _apply_contextual_acceptance(
     scored = f"__ukam__tmp_context_{_uid()}"
     con.execute(f"""
         CREATE TEMP TABLE "{scored}" AS
-        SELECT input_id, original_rank, weight, support, rival_count, allowed,
+        SELECT input_id, original_rank, weight, allowed,
+            ({_neither_strength_sql()}) * coalesce(neither_multiplier, 1)
+                AS neither_strength,
             ({_acceptance_sql("contextual_selection")}) AS selection_score
         FROM ({evidence.sql_query()}) features
         JOIN ({eligibility.sql_query()}) gates USING (input_id, original_rank)
+        LEFT JOIN ({_postcode_coverage_sql(shortlist, canonical)}) pc USING (input_id)
     """).fetchall()
     decisions = _contextual_decisions(con, con.table(scored))
     return _contextual_reports(con, shortlist, reports, decisions, profile)
@@ -249,9 +299,10 @@ def _contextual_decisions(
     intercept, slope = _calibration("contextual_selection")
     return con.sql(f"""
         WITH checked AS (
-            SELECT input_id, original_rank, weight, support, rival_count,
+            SELECT input_id, original_rank, neither_strength,
                 allowed AND isfinite(weight) AND weight >= -3 AS eligible,
                 CASE WHEN isfinite(selection_score) AND selection_score BETWEEN 0 AND 1
+                          AND isfinite(neither_strength) AND neither_strength > 0
                      THEN selection_score
                      ELSE error('Missing or invalid contextual score') END AS score
             FROM ({scored.sql_query()})
@@ -273,13 +324,10 @@ def _contextual_decisions(
         )
         SELECT input_id, IF(strength > rival, original_rank, NULL) AS winning_rank,
             IF(eligible, score, NULL) AS selection_score,
-            -- One unit of evidence allows for neither candidate being correct.
-            strength / (1 + strength + rival) AS match_confidence,
-            winning_rank IS NOT NULL AND match_confidence >= 0.50 AS report_balanced,
-            report_balanced AND (match_confidence >= 0.94 OR (
-                original_rank = 1 AND score >= 0.50 AND weight >= 8
-                AND support >= 0.95 AND rival_count = 0
-            )) IS TRUE AS report_precision
+            -- Calibrate rejection only after selecting a unique eligible winner.
+            strength / (neither_strength + strength + rival) AS match_confidence,
+            winning_rank IS NOT NULL AND match_confidence >= 0.475 AS report_balanced,
+            report_balanced AND match_confidence >= 0.93 AS report_precision
         FROM winners
     """)
 

@@ -248,6 +248,28 @@
       "comparison_description": "CustomComparison"
     },
     {
+      "output_column_name": "ordered_address_text",
+      "comparison_levels": [
+        {
+          "sql_condition": "len(numeric_tokens_r) > 0 AND numeric_tokens_l = numeric_tokens_r\nAND (jaro_winkler_similarity(ukam_non_numeric_text_l, ukam_non_numeric_text_r) >= 0.90\nOR (split_part(ukam_non_numeric_text_l, ' ', 1) = split_part(ukam_non_numeric_text_r, ' ', 1)\n    AND split_part(ukam_non_numeric_text_l, ' ', 2) = split_part(ukam_non_numeric_text_r, ' ', 2)\n    AND split_part(ukam_non_numeric_text_r, ' ', 2) <> ''))",
+          "label_for_charts": "Same numbers and similar text or matching opening words",
+          "m_probability": 4,
+          "u_probability": 1,
+          "fix_m_probability": true,
+          "fix_u_probability": true
+        },
+        {
+          "sql_condition": "ELSE",
+          "label_for_charts": "No supporting agreement",
+          "m_probability": 1,
+          "u_probability": 1,
+          "fix_m_probability": true,
+          "fix_u_probability": true
+        }
+      ],
+      "comparison_description": "Supporting text agreement for numbered addresses"
+    },
+    {
       "output_column_name": "inferred_road",
       "comparison_levels": [
         {
@@ -259,6 +281,14 @@
           "sql_condition": "road_1_norm_l = road_1_norm_r",
           "label_for_charts": "Exact inferred road agreement",
           "m_probability": 5.221595539281119,
+          "u_probability": 1,
+          "fix_m_probability": true,
+          "fix_u_probability": true
+        },
+        {
+          "sql_condition": "CASE WHEN split_part(road_1_norm_l, ' ', -1) = split_part(road_1_norm_r, ' ', -1)\n    AND least(len(road_1_norm_l), len(road_1_norm_r)) >= 6 + len(split_part(road_1_norm_l, ' ', -1))\n    AND abs(len(road_1_norm_l) - len(road_1_norm_r)) <= 1\n    THEN damerau_levenshtein(road_1_norm_l, road_1_norm_r) = 1\n    ELSE FALSE END",
+          "label_for_charts": "One edit in road name, same road type",
+          "m_probability": 3.126174107555782,
           "u_probability": 1,
           "fix_m_probability": true,
           "fix_u_probability": true

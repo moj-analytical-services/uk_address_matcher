@@ -441,6 +441,7 @@ class SplinkStage(MatchingStage):
                     eligibility,
                     self.acceptance_profile,
                     self._predict_threshold_match_weight,
+                    canonical=canonical_addresses,
                     flat_aliases=flat_aliases,
                 )
                 if self.minimum_match_confidence is not None:

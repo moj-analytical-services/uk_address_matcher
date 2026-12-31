@@ -5,6 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from uk_address_matcher.cleaning.context_fields import (
+    _context_parts_sql,
+    _initial_agreement_sql,
+)
+from uk_address_matcher.cleaning.steps.regexes import POSTCODE_PARTS
+
 if TYPE_CHECKING:
     from duckdb import DuckDBPyConnection, DuckDBPyRelation
 
@@ -15,6 +21,23 @@ class _ContextPolicy:
     trusted_support: float = 0.90
     minimum_other_anchors: int = 50
     maximum_conflict_rate: float = 0.02
+    missing_postcode_multiplier: float = 10.0
+
+
+def _postcode_coverage_sql(
+    shortlist: DuckDBPyRelation, canonical: DuckDBPyRelation
+) -> str:
+    """Look up a complete, standardised postcode against all eligible aliases."""
+    policy = _ContextPolicy()
+    return f"""
+        SELECT b.ukam_address_id_r AS input_id,
+            {policy.missing_postcode_multiplier} AS neither_multiplier
+        FROM ({shortlist.sql_query()}) b
+        ANTI JOIN ({canonical.sql_query()}) c ON b.postcode_r = c.postcode
+        WHERE b.candidate_rank = 1
+            AND b.postcode_r <> nullif(b.postcode_l, '')
+            AND regexp_full_match(b.postcode_r, '{POSTCODE_PARTS}')
+    """
 
 
 def contextual_evidence(
@@ -67,8 +90,8 @@ def contextual_evidence(
                 greatest(len(r.source_key), len(candidate_key)) AS longest,
                 regexp_split_to_array(upper(source_text), '[^A-Z0-9]+') AS source_words,
                 string_split(candidate_text, ' ') AS candidate_words,
-                regexp_extract(upper(source_text), '[0-9]+[A-Z]?') AS source_number,
-                regexp_extract(candidate_text, '[0-9]+[A-Z]?') AS candidate_number
+                {_context_parts_sql("source")},
+                {_context_parts_sql("candidate")}
             FROM shortlist s JOIN review r USING (input_id)
             WHERE original_rank <= 2
         ),
@@ -106,6 +129,12 @@ def contextual_evidence(
                     AS early_hits,
                 starts_with(source_key, candidate_key)::INTEGER AS starts_with_candidate,
                 (source_number = candidate_number)::INTEGER AS first_number_equal,
+                len(source_numbers) > 0 AND len(candidate_numbers) > 0
+                    AND source_numbers[-1] <> candidate_numbers[-1] AS tail_conflict,
+                len(source_numbers) = 1 AND len(candidate_numbers) = 1
+                    AND tail_conflict AS single_number_conflict,
+                source_roles <> candidate_roles AS role_conflict,
+                {_initial_agreement_sql()} AS initial_agreement,
                 1 - levenshtein(left(source_key, 12), left(candidate_key, 12))
                     / greatest(1, least(12, longest))
                     AS prefix_similarity,

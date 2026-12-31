@@ -7,6 +7,24 @@
   "contextual_selection": {
     "intercept": 0.4991232871,
     "slope": 0.9060746527,
-    "sql_crc32": 79051821
+    "sql_crc32": 79051821,
+    "neither_weights": {
+      "intercept": 0.2208347099,
+      "weight_deficit": 0.1154332,
+      "no_alternative": 0.4582907906,
+      "rival_support": 0.3484851532,
+      "source_has_number": -0.5236738627,
+      "promotion": -0.2407891338,
+      "digits_differ": 0.8235823008,
+      "first_number_differs": -0.708538716,
+      "single_number_conflict": 1.4933925099,
+      "tail_by_weight": 0.1142295689,
+      "initial_differs": 0.7012730186,
+      "role_conflict": 0.5022642226,
+      "first_distance": 0.3905350672,
+      "different_first_word": -0.5508992892,
+      "uncovered_candidate": -0.3553446255,
+      "text_distance": -0.2705530552
+    }
   }
 }

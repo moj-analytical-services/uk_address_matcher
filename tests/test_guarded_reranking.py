@@ -385,6 +385,24 @@ def _candidate(
     return row
 
 
+@pytest.mark.parametrize(("other_id", "delta"), [(10, -1.0), (12, 0.0)])
+def test_leading_pair_penalty_needs_supporting_rival(
+    monkeypatch, other_id, delta
+) -> None:
+    monkeypatch.setattr(
+        "uk_address_matcher.post_linkage.distinguishing_features."
+        "learned_reranking.MODEL_DELTA_SQL",
+        "0.0",
+    )
+    with duckdb.connect() as con:
+        candidates = _learned_input(
+            con, [_candidate("first", 11, 20.0), _candidate("other", other_id, 18.0)]
+        )
+        rows = _learned_rows(con, learned_reranker_relation(con, candidates))
+    assert rows["first"] == (20.0 + delta, delta)
+    assert rows["other"] == (18.0, 0.0)
+
+
 def test_learned_score_only_updates_guarded_same_postcode_candidates() -> None:
     with duckdb.connect() as con:
         candidates = _learned_input(
