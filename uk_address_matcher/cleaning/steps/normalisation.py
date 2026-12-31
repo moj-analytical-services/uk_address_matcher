@@ -152,6 +152,9 @@ def _trim_whitespace_address_and_postcode() -> str:
     return sql
 
 
+_UK_POSTCODE_REGEX: Final[str] = r"^([A-Z]{1,2}\d[A-Z\d]?|GIR)\s*(\d[A-Z]{2})$"
+
+
 @pipeline_stage(
     name="canonicalise_postcode",
     description=(
@@ -165,13 +168,12 @@ def _canonicalise_postcode() -> str:
     Ensures that any postcode matching the UK format has a single space
     separating the outward and inward codes. Assumes 'postcode' is trimmed and uppercased.
     """
-    uk_postcode_regex: Final[str] = r"^([A-Z]{1,2}\d[A-Z\d]?|GIR)\s*(\d[A-Z]{2})$"
     sql = f"""
     SELECT
         * EXCLUDE (postcode),
         regexp_replace(
             postcode,
-            '{uk_postcode_regex}',
+            '{_UK_POSTCODE_REGEX}',
             '\\1 \\2'
         ) AS postcode
     FROM {{input}}

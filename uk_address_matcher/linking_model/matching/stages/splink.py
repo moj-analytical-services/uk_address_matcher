@@ -436,6 +436,7 @@ class SplinkStage(MatchingStage):
                     eligibility,
                     self.acceptance_profile,
                     self._predict_threshold_match_weight,
+                    canonical=canonical_addresses,
                 )
                 if self.minimum_match_confidence is not None:
                     accepted = accepted.filter(
