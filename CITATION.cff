@@ -1,0 +1,10 @@
+cff-version: 1.2.0
+message: "If you use UK Address Matcher in your research, please cite the software and include the version you used."
+title: "UK Address Matcher"
+type: software
+authors:
+  - given-names: Tom
+    family-names: Hepworth
+  - given-names: Robin
+    family-names: Linacre
+repository-code: "https://github.com/moj-analytical-services/uk_address_matcher"
