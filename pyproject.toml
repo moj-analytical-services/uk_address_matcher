@@ -66,6 +66,7 @@ build-backend = "setuptools.build_meta"
     "data/*.parquet",
     "data/*.csv",
     "data/*.json",
+    "data/business_rates/*.sql",
     "data/learned_acceptance/*.sql",
     "data/learned_acceptance/*.json",
     "analysis/chart_defs/*.json",

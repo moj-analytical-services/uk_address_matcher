@@ -15,6 +15,11 @@ from uk_address_matcher.post_linkage.distinguishing_features.context import (
 from uk_address_matcher.post_linkage.distinguishing_features.premise_guard import (
     _premise_conflicts_sql,
 )
+from uk_address_matcher.post_linkage.distinguishing_features.rates import (
+    _rates_evidence,
+    _rates_postcode_review,
+    _rates_scores,
+)
 from uk_address_matcher.sql_pipeline.helpers import _uid
 
 if TYPE_CHECKING:
@@ -255,6 +260,8 @@ def _apply_contextual_acceptance(
     prediction_floor: float,
     *,
     canonical: duckdb.DuckDBPyRelation,
+    rates_codes: duckdb.DuckDBPyRelation | None = None,
+    source: duckdb.DuckDBPyRelation | None = None,
 ) -> duckdb.DuckDBPyRelation:
     evidence = _contextual_reranking_features(
         con,
@@ -265,20 +272,78 @@ def _apply_contextual_acceptance(
         ),
         prediction_floor=prediction_floor,
     )
-    # Bind the exported model once, before ranking and returning the winning rows.
-    scored = f"__ukam__tmp_context_{_uid()}"
-    con.execute(f"""
-        CREATE TEMP TABLE "{scored}" AS
-        SELECT input_id, original_rank, weight, allowed,
+    pairs = con.sql(f"""
+        SELECT features.*, gates.allowed,
             ({_neither_strength_sql()}) * coalesce(neither_multiplier, 1)
-                AS neither_strength,
-            ({_acceptance_sql("contextual_selection")}) AS selection_score
+                AS neither_strength
         FROM ({evidence.sql_query()}) features
         JOIN ({eligibility.sql_query()}) gates USING (input_id, original_rank)
         LEFT JOIN ({_postcode_coverage_sql(shortlist, canonical)}) pc USING (input_id)
+    """)
+    scores = _score_contextual_pairs(con, pairs, keep_features=rates_codes is not None)
+    if rates_codes is None:
+        decisions = _contextual_decisions(con, scores)
+        return _contextual_reports(con, shortlist, reports, decisions, profile)
+
+    if source is None:
+        raise ValueError("Business-rates reranking needs source metadata")
+    preference = _rates_evidence(con, scores, shortlist, canonical, rates_codes)
+    decisions = _contextual_decisions(con, _rates_scores(con, scores, preference))
+    issued = _contextual_reports(con, shortlist, reports, decisions, profile)
+    review = _rates_postcode_review(
+        con, issued, shortlist, canonical, source, rates_codes
+    )
+    return _recheck_rates_units(con, review, scores, shortlist, profile)
+
+
+def _score_contextual_pairs(
+    con: duckdb.DuckDBPyConnection,
+    pairs: duckdb.DuckDBPyRelation,
+    *,
+    keep_features: bool = False,
+) -> duckdb.DuckDBPyRelation:
+    """Bind the model once per pass. Only rates review needs the frozen features."""
+    columns = (
+        "*"
+        if keep_features
+        else "input_id, original_rank, weight, allowed, neither_strength"
+    )
+    scored = f"__ukam__tmp_context_{_uid()}"
+    con.execute(f"""
+        CREATE TEMP TABLE "{scored}" AS
+        SELECT {columns}, ({_acceptance_sql("contextual_selection")}) AS selection_score
+        FROM ({pairs.sql_query()})
     """).fetchall()
-    decisions = _contextual_decisions(con, con.table(scored))
-    return _contextual_reports(con, shortlist, reports, decisions, profile)
+    return con.table(scored)
+
+
+def _recheck_rates_units(
+    con: duckdb.DuckDBPyConnection,
+    review: duckdb.DuckDBPyRelation,
+    scores: duckdb.DuckDBPyRelation,
+    shortlist: duckdb.DuckDBPyRelation,
+    profile: Literal["balanced", "precision"],
+) -> duckdb.DuckDBPyRelation:
+    """Rescore both rivals with observed postcodes, keeping the original gates."""
+    frozen = f"__ukam__tmp_rates_{_uid()}"
+    con.execute(f'CREATE TEMP TABLE "{frozen}" AS {review.sql_query()}').fetchall()
+    # Only a verified local leader against an out-of-postcode runner-up gets here.
+    pairs = con.sql(f"""
+        SELECT * EXCLUDE (selection_score) REPLACE (
+            (original_rank = 1)::INTEGER AS postcode_agrees,
+            IF(original_rank = 1, 1, -1) AS postcode_advantage
+        )
+        FROM ({scores.sql_query()}) s
+        SEMI JOIN "{frozen}" r ON r.ukam_address_id_r = s.input_id AND r.rescore
+    """)
+    rescored = _score_contextual_pairs(con, pairs)
+    restored = _contextual_decisions(con, rescored).filter("winning_rank = 1")
+    return con.sql(f"""
+        WITH reviewed AS ({restored.sql_query()})
+        SELECT * EXCLUDE (rescore) FROM "{frozen}" WHERE rescore IS NULL
+        UNION ALL BY NAME
+        {_contextual_winners_sql(shortlist, profile)}
+    """)
 
 
 def _contextual_decisions(
@@ -330,9 +395,6 @@ def _contextual_reports(
 ) -> duckdb.DuckDBPyRelation:
     """Keep bypassed reports and return the winning alias for reviewed inputs."""
     intercept, slope = _calibration("candidate_support")
-    report_column = {"balanced": "report_balanced", "precision": "report_precision"}[
-        profile
-    ]
     return con.sql(f"""
         WITH reviewed AS MATERIALIZED ({decisions.sql_query()}),
         retained AS (
@@ -346,8 +408,19 @@ def _contextual_reports(
                 AS match_confidence
         FROM retained
         UNION ALL BY NAME
+        {_contextual_winners_sql(shortlist, profile)}
+    """)
+
+
+def _contextual_winners_sql(
+    shortlist: duckdb.DuckDBPyRelation, profile: Literal["balanced", "precision"]
+) -> str:
+    report_column = {"balanced": "report_balanced", "precision": "report_precision"}[
+        profile
+    ]
+    return f"""
         SELECT b.*, d.match_confidence FROM ({shortlist.sql_query()}) b
         JOIN reviewed d ON b.ukam_address_id_r = d.input_id
             AND b.candidate_rank = d.winning_rank
         WHERE d.{report_column}
-    """)
+    """

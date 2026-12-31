@@ -23,6 +23,7 @@ class MatchReason(Enum):
         "postcode match and an inward Levenshtein distance within the cap"
     )
     SPLINK = "splink: probabilistic match"
+    RATES_PREMISE = "rates_premise: unique commercial sub-premise phrase"
     UNIQUE_TRIGRAM = "unique_trigram: unique trigram match"
 
     def __str__(self) -> str:  # pragma: no cover - for convenience only
