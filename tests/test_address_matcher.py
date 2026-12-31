@@ -1175,7 +1175,7 @@ def test_match_with_custom_splink_stage(con, canonical_data, messy_data):
 
 @pytest.mark.parametrize("mode", ["low", "medium", "high"])
 def test_raw_matching_without_reranking(con, canonical_data, messy_data, mode):
-    stage = SplinkStage(rerank_candidates=False)
+    stage = SplinkStage()._disable_reranker()
     matcher = AddressMatcher(
         canonical_addresses=canonical_data,
         addresses_to_match=messy_data.project("""
@@ -1192,6 +1192,7 @@ def test_raw_matching_without_reranking(con, canonical_data, messy_data, mode):
         assert result.matches().project("address_id, canonical_address_id").order(
             "address_id"
         ).fetchall() == [("M1", "C1"), ("M2", "C2")]
+        assert result.matches().filter("match_confidence IS NOT NULL").fetchall() == []
         raw = con.table(stage.predictions_table)
         unadjusted = con.table(stage.improved_predictions_table)
         columns = "ukam_address_id_l, ukam_address_id_r, match_weight"
