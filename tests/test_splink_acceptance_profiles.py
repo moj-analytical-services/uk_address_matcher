@@ -24,7 +24,6 @@ def test_public_api_is_focused_and_keyword_only() -> None:
         "minimum_match_confidence",
         "custom_splink_settings",
         "retain_intermediate_calculation_columns",
-        "rerank_candidates",
     ]
     assert all(
         parameter.kind is Parameter.KEYWORD_ONLY for parameter in parameters.values()
@@ -222,8 +221,12 @@ def test_invalid_confidence_minimum(value: float) -> None:
 
 
 def test_confidence_needs_a_calibrated_model() -> None:
+    stage = SplinkStage(minimum_match_confidence=0.8)
     with pytest.raises(ValueError, match="minimum_match_confidence"):
-        SplinkStage(rerank_candidates=False, minimum_match_confidence=0.8)
+        stage._disable_reranker()
+    with pytest.raises(ValueError, match="minimum_match_confidence"):
+        stage._disable_classifier()
+    assert stage._uses_confidence and stage._reranker_enabled
 
 
 def test_learned_acceptance_support_and_pair_integrity() -> None:
@@ -405,6 +408,10 @@ def test_learned_profiles_preserve_physical_winners_across_execution_modes() -> 
         assert balanced[1][2] == "1"
         threshold = balanced[1][-1]
         assert 0 < threshold < 1
+        rules, rules_shortlist = run(SplinkStage()._disable_classifier())
+        assert rules_shortlist == shortlist
+        assert any(row[2] is not None for row in rules)
+        assert all(row[-1] is None for row in rules)
         limited, _ = run(SplinkStage(minimum_match_confidence=threshold))
         assert limited[1] == balanced[1]
         assert all(row[-1] is None or row[-1] >= threshold for row in limited)
