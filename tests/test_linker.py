@@ -257,8 +257,12 @@ def test_comparison_text_preserves_ranges_and_nulls(duck_con):
     messy, canonical = _align_clean_address_token_columns(rows, rows)
     for relation in (messy, canonical):
         assert relation.project(
-            "ukam_numeric_shape, ukam_non_numeric_text"
-        ).fetchall() == [("# # PINE LANE", "PINE LANE"), ("#B", None), (None, None)]
+            "ukam_numeric_shape, ukam_non_numeric_text, ukam_letter_prefix"
+        ).fetchall() == [
+            ("# # PINE LANE", "PINE LANE", "PINELANE"),
+            ("#B", None, "B"),
+            (None, None, None),
+        ]
 
 
 def test_align_clean_address_tokens_rejects_string_only_inputs(duck_con):
@@ -1023,7 +1027,8 @@ def test_splink_stage_preserves_postcode_only_custom_blocking(
         if comparison["output_column_name"] != "name_agreement"
         and not (
             legacy_settings
-            and comparison["output_column_name"] == "unseen_token_evidence"
+            and comparison["output_column_name"]
+            in {"unseen_token_evidence", "ordered_letters"}
         )
     ]
     stage = SplinkStage(
@@ -1045,9 +1050,8 @@ def test_splink_stage_preserves_postcode_only_custom_blocking(
         assert result.matches().select("canonical_address_id").fetchall() == [
             ("same-postcode",)
         ]
-        assert (
-            "mw_unseen_token_evidence" in result._splink_predictions().columns
-        ) is not legacy_settings
+        for column in ("mw_unseen_token_evidence", "mw_ordered_letters"):
+            assert (column in result._splink_predictions().columns) is not legacy_settings
 
 
 def test_packaged_model_includes_postcode_district_recovery_rules():
@@ -1232,6 +1236,38 @@ def test_distinguishing_token_comparison_contributes_expected_match_weights(duck
             frozenset(("c_some", "m_some")): fallback,
             frozenset(("c_some", "m_none")): fallback,
         }
+    )
+
+
+def test_ordered_letters_distinguishes_reordered_text(duck_con):
+    addresses = duck_con.sql("""
+        SELECT *, 'ZZ1 1AA' AS postcode FROM (VALUES
+            ('source', '12 EAST ROAD'), ('same', '14 EAST ROAD'),
+            ('reversed', '12 ROAD EAST'), ('similar', '12 COAST ROAD'),
+            ('short', '12 OAK')
+        ) AS t(unique_id, address_concat)
+    """)
+    messy = prepare_data_for_matching(
+        addresses.filter("unique_id = 'source'"), con=duck_con, dataset_role="messy"
+    )
+    canonical = prepare_data_for_matching(
+        addresses.filter("unique_id <> 'source'"),
+        con=duck_con,
+        dataset_role="canonical",
+        num_of_chunks=1,
+    )
+    linker = _get_linker(
+        messy,
+        canonical,
+        con=duck_con,
+        include_full_postcode_block=True,
+        include_outside_postcode_block=False,
+        retain_intermediate_calculation_columns=True,
+    )
+    predictions = linker.inference.predict().as_duckdbpyrelation()
+    weights = predictions.select("unique_id_l, mw_ordered_letters").fetchall()
+    assert dict(weights) == pytest.approx(
+        {"same": 0.5, "reversed": -1.0, "similar": 0.0, "short": 0.0}
     )
 
 
