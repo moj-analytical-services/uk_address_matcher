@@ -1,6 +1,8 @@
 # This turns out to not be really a training script
 # since we hard code all the values!
 
+from string import ascii_uppercase
+
 import splink.comparison_level_library as cll
 from splink import SettingsCreator, block_on
 from splink.internals.misc import match_weight_to_bayes_factor
@@ -22,7 +24,23 @@ def get_address_without_numbers_comparison(
     WEIGHT_ELSE_M=1,
     WEIGHT_ELSE_U=2,
 ):
-    """Compare numberless text by exact match and character-set similarity."""
+    """Compare addresses with all numeric tokens stripped.
+
+    This comparison captures street/locality similarity independent of building
+    and flat numbers.  We use DuckDB's built-in ``jaccard`` (character-bigram
+    based) rather than Levenshtein because it is:
+
+    - Robust to space insertion:  MIDLOTHIAN vs MID LOTHIAN → 0.90
+    - Robust to character transposition:  FICTIONAL ROAD vs FICTIONAL ROD → 1.0
+    - Robust to truncation:  SHAKESPEARE vs SHAKESPEAR → 1.0
+    - Still discriminating for genuine differences:  LOVE LANE vs LOVE LAND → 0.875
+
+    Levenshtein treats a space insertion the same as a character change (both
+    cost 1), so ``MIDLOTHIAN`` vs ``MID LOTHIAN`` is lev=1 — the same as
+    ``LOVE LANE`` vs ``LOVE LAND``.  That conflates a harmless formatting
+    difference with a possible location difference.  Jaccard on the character
+    bigrams separates these cases neatly.
+    """
     left_expr = create_address_without_numeric("clean_full_address_l")
     right_expr = create_address_without_numeric("clean_full_address_r")
 
@@ -163,6 +181,16 @@ def get_flat_identity_comparison(
     AND flat_positional_r IS NOT NULL
     AND flat_positional_l != flat_positional_r"""
 
+    letter_cases = "\n".join(
+        f"            WHEN '{letter}' THEN {number}"
+        for number, letter in enumerate(ascii_uppercase, start=1)
+    )
+    letter_to_number = f"""
+        CASE UPPER(flat_letter_{{side}})
+{letter_cases}
+            ELSE NULL
+        END
+    """
     positional_group = """
         CASE
             WHEN flat_positional_{side} IN ('BASEMENT', 'LOWER GROUND', 'GROUND FLOOR')
@@ -180,15 +208,20 @@ def get_flat_identity_comparison(
         AND {positional_group.format(side="l")} = {positional_group.format(side="r")}
     """
 
-    # A standalone letter can represent a number. A suffix in 2A cannot.
-    letter_number_equivalence_sql = """
-        (flat_number_l IS NULL AND flat_letter_r IS NULL
-         AND regexp_full_match(upper(flat_letter_l), '[A-Z]')
-         AND unicode(upper(flat_letter_l)) - 64 = try_cast(flat_number_r AS INTEGER))
+    letter_to_number_l = letter_to_number.format(side="l")
+    letter_to_number_r = letter_to_number.format(side="r")
+    letter_number_equivalence_sql = f"""
+        (
+            {letter_to_number_l} IS NOT NULL
+            AND TRY_CAST(flat_number_r AS INTEGER) IS NOT NULL
+            AND {letter_to_number_l} = TRY_CAST(flat_number_r AS INTEGER)
+        )
         OR
-        (flat_number_r IS NULL AND flat_letter_l IS NULL
-         AND regexp_full_match(upper(flat_letter_r), '[A-Z]')
-         AND unicode(upper(flat_letter_r)) - 64 = try_cast(flat_number_l AS INTEGER))
+        (
+            {letter_to_number_r} IS NOT NULL
+            AND TRY_CAST(flat_number_l AS INTEGER) IS NOT NULL
+            AND {letter_to_number_r} = TRY_CAST(flat_number_l AS INTEGER)
+        )
     """
 
     flat_equivalence_sql = f"""

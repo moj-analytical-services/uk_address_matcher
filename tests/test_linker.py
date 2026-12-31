@@ -257,12 +257,8 @@ def test_comparison_text_preserves_ranges_and_nulls(duck_con):
     messy, canonical = _align_clean_address_token_columns(rows, rows)
     for relation in (messy, canonical):
         assert relation.project(
-            "ukam_numeric_shape, ukam_non_numeric_text, ukam_letter_prefix"
-        ).fetchall() == [
-            ("# # PINE LANE", "PINE LANE", "PINELANE"),
-            ("#B", None, "B"),
-            (None, None, None),
-        ]
+            "ukam_numeric_shape, ukam_non_numeric_text"
+        ).fetchall() == [("# # PINE LANE", "PINE LANE"), ("#B", None), (None, None)]
 
 
 def test_align_clean_address_tokens_rejects_string_only_inputs(duck_con):
@@ -569,7 +565,32 @@ def test_whole_input_phrase_name_agreement(duck_con, overrides, expected):
     assert label == (expected if eligible else selected_level(include_trial=False)[1])
 
 
-def test_packaged_inferred_road_comparison_rewards_agreement():
+def test_ordered_text_support_needs_matching_numbers(duck_con):
+    strong, other = next(
+        c["comparison_levels"]
+        for c in _get_model_settings_dict()["comparisons"]
+        if c["output_column_name"] == "ordered_address_text"
+    )
+    assert strong["m_probability"] / strong["u_probability"] == 4
+    assert other["m_probability"] == other["u_probability"]
+    pairs = duck_con.sql("""
+        SELECT * FROM (VALUES
+            ('ORCHARD ROAD', 'ORCHRAD ROAD', ['7'], ['7'], true),
+            ('ASH END NORTH', 'ASH END SOUTHERN FARMHOUSE', ['7'], ['7'], true),
+            ('ASH END', 'ASH ENDING WEST', ['7'], ['7'], false),
+            ('ASH', 'ASH COTTAGE', ['7'], ['7'], false),
+            ('ORCHARD ROAD', 'ORCHARD ROAD', ['7'], ['7', '2'], false),
+            ('ORCHARD ROAD', 'ORCHARD ROAD', [], [], false),
+            (NULL, 'ORCHARD ROAD', ['7'], ['7'], false)
+        ) AS t(ukam_non_numeric_text_l, ukam_non_numeric_text_r,
+               numeric_tokens_l, numeric_tokens_r, supported)
+    """)
+    assert not pairs.filter(
+        f"(({strong['sql_condition']}) IS TRUE) <> supported"
+    ).fetchall()
+
+
+def test_packaged_inferred_road_comparison_rewards_agreement(duck_con):
     settings = _get_model_settings_dict()
     comparison = next(
         comparison
@@ -581,11 +602,33 @@ def test_packaged_inferred_road_comparison_rewards_agreement():
     assert [level["label_for_charts"] for level in levels] == [
         "Inferred road unavailable",
         "Exact inferred road agreement",
+        "One edit in road name, same road type",
         "No exact inferred road agreement",
     ]
     assert levels[0]["is_null_level"]
-    assert levels[1]["m_probability"] > levels[1]["u_probability"]
-    assert levels[2]["m_probability"] <= levels[2]["u_probability"]
+    exact, near, other = [
+        math.log2(level["m_probability"] / level["u_probability"]) for level in levels[1:]
+    ]
+    assert exact > near > 0 > other
+    assert near - other == pytest.approx(2)
+
+    roads = duck_con.sql("""
+        SELECT * FROM (VALUES
+            ('ORCHARD ROAD', 'ORCHRAD ROAD'),
+            ('ORCHARD ROAD', 'ORCHAD ROAD'),
+            ('ORCHARD ROAD', 'ORCHARD ROAD'),
+            ('ORCHARD ROAD', 'ORCHARD ROADS'),
+            ('ORCHARD ROAD', 'ORCHESTRAL ROAD'),
+            ('OAK ROAD', 'OAT ROAD'),
+            ('ORCHARD ROAD', NULL)
+        ) AS t(road_1_norm_l, road_1_norm_r)
+    """)
+    assert roads.filter(levels[2]["sql_condition"]).select(
+        "road_1_norm_r"
+    ).fetchall() == [
+        ("ORCHRAD ROAD",),
+        ("ORCHAD ROAD",),
+    ]
 
 
 def test_legacy_canonical_gets_neutral_inferred_road_columns(duck_con):
@@ -1027,8 +1070,7 @@ def test_splink_stage_preserves_postcode_only_custom_blocking(
         if comparison["output_column_name"] != "name_agreement"
         and not (
             legacy_settings
-            and comparison["output_column_name"]
-            in {"unseen_token_evidence", "ordered_letters"}
+            and comparison["output_column_name"] == "unseen_token_evidence"
         )
     ]
     stage = SplinkStage(
@@ -1050,8 +1092,9 @@ def test_splink_stage_preserves_postcode_only_custom_blocking(
         assert result.matches().select("canonical_address_id").fetchall() == [
             ("same-postcode",)
         ]
-        for column in ("mw_unseen_token_evidence", "mw_ordered_letters"):
-            assert (column in result._splink_predictions().columns) is not legacy_settings
+        assert (
+            "mw_unseen_token_evidence" in result._splink_predictions().columns
+        ) is not legacy_settings
 
 
 def test_packaged_model_includes_postcode_district_recovery_rules():
@@ -1236,38 +1279,6 @@ def test_distinguishing_token_comparison_contributes_expected_match_weights(duck
             frozenset(("c_some", "m_some")): fallback,
             frozenset(("c_some", "m_none")): fallback,
         }
-    )
-
-
-def test_ordered_letters_distinguishes_reordered_text(duck_con):
-    addresses = duck_con.sql("""
-        SELECT *, 'ZZ1 1AA' AS postcode FROM (VALUES
-            ('source', '12 EAST ROAD'), ('same', '14 EAST ROAD'),
-            ('reversed', '12 ROAD EAST'), ('similar', '12 COAST ROAD'),
-            ('short', '12 OAK')
-        ) AS t(unique_id, address_concat)
-    """)
-    messy = prepare_data_for_matching(
-        addresses.filter("unique_id = 'source'"), con=duck_con, dataset_role="messy"
-    )
-    canonical = prepare_data_for_matching(
-        addresses.filter("unique_id <> 'source'"),
-        con=duck_con,
-        dataset_role="canonical",
-        num_of_chunks=1,
-    )
-    linker = _get_linker(
-        messy,
-        canonical,
-        con=duck_con,
-        include_full_postcode_block=True,
-        include_outside_postcode_block=False,
-        retain_intermediate_calculation_columns=True,
-    )
-    predictions = linker.inference.predict().as_duckdbpyrelation()
-    weights = predictions.select("unique_id_l, mw_ordered_letters").fetchall()
-    assert dict(weights) == pytest.approx(
-        {"same": 0.5, "reversed": -1.0, "similar": 0.0, "short": 0.0}
     )
 
 

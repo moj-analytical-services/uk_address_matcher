@@ -248,6 +248,28 @@
       "comparison_description": "CustomComparison"
     },
     {
+      "output_column_name": "ordered_address_text",
+      "comparison_levels": [
+        {
+          "sql_condition": "len(numeric_tokens_r) > 0 AND numeric_tokens_l = numeric_tokens_r\nAND (jaro_winkler_similarity(ukam_non_numeric_text_l, ukam_non_numeric_text_r) >= 0.90\nOR (split_part(ukam_non_numeric_text_l, ' ', 1) = split_part(ukam_non_numeric_text_r, ' ', 1)\n    AND split_part(ukam_non_numeric_text_l, ' ', 2) = split_part(ukam_non_numeric_text_r, ' ', 2)\n    AND split_part(ukam_non_numeric_text_r, ' ', 2) <> ''))",
+          "label_for_charts": "Same numbers and similar text or matching opening words",
+          "m_probability": 4,
+          "u_probability": 1,
+          "fix_m_probability": true,
+          "fix_u_probability": true
+        },
+        {
+          "sql_condition": "ELSE",
+          "label_for_charts": "No supporting agreement",
+          "m_probability": 1,
+          "u_probability": 1,
+          "fix_m_probability": true,
+          "fix_u_probability": true
+        }
+      ],
+      "comparison_description": "Supporting text agreement for numbered addresses"
+    },
+    {
       "output_column_name": "inferred_road",
       "comparison_levels": [
         {
@@ -259,6 +281,14 @@
           "sql_condition": "road_1_norm_l = road_1_norm_r",
           "label_for_charts": "Exact inferred road agreement",
           "m_probability": 5.221595539281119,
+          "u_probability": 1,
+          "fix_m_probability": true,
+          "fix_u_probability": true
+        },
+        {
+          "sql_condition": "CASE WHEN split_part(road_1_norm_l, ' ', -1) = split_part(road_1_norm_r, ' ', -1)\n    AND least(len(road_1_norm_l), len(road_1_norm_r)) >= 6 + len(split_part(road_1_norm_l, ' ', -1))\n    AND abs(len(road_1_norm_l) - len(road_1_norm_r)) <= 1\n    THEN damerau_levenshtein(road_1_norm_l, road_1_norm_r) = 1\n    ELSE FALSE END",
+          "label_for_charts": "One edit in road name, same road type",
+          "m_probability": 3.126174107555782,
           "u_probability": 1,
           "fix_m_probability": true,
           "fix_u_probability": true
@@ -337,7 +367,7 @@
           "fix_u_probability": true
         },
         {
-          "sql_condition": "has_flat_indicator_l AND has_flat_indicator_r\nAND flat_identity_l <> flat_identity_r AND (\n    (flat_number_l IS NULL AND flat_letter_r IS NULL\n     AND regexp_full_match(upper(flat_letter_l), '[A-Z]')\n     AND unicode(upper(flat_letter_l)) - 64 = try_cast(flat_number_r AS INTEGER))\n OR (flat_number_r IS NULL AND flat_letter_l IS NULL\n     AND regexp_full_match(upper(flat_letter_r), '[A-Z]')\n     AND unicode(upper(flat_letter_r)) - 64 = try_cast(flat_number_l AS INTEGER))\n)",
+          "sql_condition": "has_flat_indicator_l = TRUE\n    AND has_flat_indicator_r = TRUE\n    AND flat_identity_l IS NOT NULL\n    AND flat_identity_r IS NOT NULL\n    AND flat_identity_l != flat_identity_r\n    AND (\n        (\n            CASE\n                WHEN regexp_matches(UPPER(flat_letter_l), '^[A-Z]$')\n                    THEN unicode(UPPER(flat_letter_l)) - 64\n                ELSE NULL\n            END IS NOT NULL\n            AND TRY_CAST(flat_number_r AS INTEGER) IS NOT NULL\n            AND flat_number_l IS NULL\n            AND flat_letter_r IS NULL\n            AND CASE\n                WHEN regexp_matches(UPPER(flat_letter_l), '^[A-Z]$')\n                    THEN unicode(UPPER(flat_letter_l)) - 64\n                ELSE NULL\n            END = TRY_CAST(flat_number_r AS INTEGER)\n        )\n        OR\n        (\n            CASE\n                WHEN regexp_matches(UPPER(flat_letter_r), '^[A-Z]$')\n                    THEN unicode(UPPER(flat_letter_r)) - 64\n                ELSE NULL\n            END IS NOT NULL\n            AND TRY_CAST(flat_number_l AS INTEGER) IS NOT NULL\n            AND flat_number_r IS NULL\n            AND flat_letter_l IS NULL\n            AND CASE\n                WHEN regexp_matches(UPPER(flat_letter_r), '^[A-Z]$')\n                    THEN unicode(UPPER(flat_letter_r)) - 64\n                ELSE NULL\n            END = TRY_CAST(flat_number_l AS INTEGER)\n        )\n    )",
           "label_for_charts": "Fuzzy flat equivalence",
           "m_probability": 13.089889456582789,
           "u_probability": 1,
@@ -379,7 +409,7 @@
         {
           "sql_condition": "ELSE",
           "label_for_charts": "Flat identity differs (different number)",
-          "m_probability": 4.558313769361753e-06,
+          "m_probability": 1.1395784423404382e-06,
           "u_probability": 1,
           "fix_m_probability": true,
           "fix_u_probability": true
@@ -494,7 +524,7 @@
         {
           "sql_condition": "(CASE WHEN business_unit_type_l = 'UNIT' AND NOT list_has_any(clean_full_address_tokens_l, ['FLAT', 'FFLAT']) THEN nullif(business_unit_id_l, '') ELSE sub_premise_identifier_l END) IS NOT NULL AND (CASE WHEN business_unit_type_r = 'UNIT' AND NOT list_has_any(clean_full_address_tokens_r, ['FLAT', 'FFLAT']) THEN nullif(business_unit_id_r, '') ELSE sub_premise_identifier_r END) IS NOT NULL AND (CASE WHEN business_unit_type_l = 'UNIT' AND NOT list_has_any(clean_full_address_tokens_l, ['FLAT', 'FFLAT']) THEN nullif(business_unit_id_l, '') ELSE sub_premise_identifier_l END) != (CASE WHEN business_unit_type_r = 'UNIT' AND NOT list_has_any(clean_full_address_tokens_r, ['FLAT', 'FFLAT']) THEN nullif(business_unit_id_r, '') ELSE sub_premise_identifier_r END) AND (CASE WHEN business_unit_type_l = 'UNIT' AND NOT list_has_any(clean_full_address_tokens_l, ['FLAT', 'FFLAT']) THEN 'UNIT' ELSE sub_premise_role_l END) = (CASE WHEN business_unit_type_r = 'UNIT' AND NOT list_has_any(clean_full_address_tokens_r, ['FLAT', 'FFLAT']) THEN 'UNIT' ELSE sub_premise_role_r END) AND (CASE WHEN business_unit_type_l = 'UNIT' AND NOT list_has_any(clean_full_address_tokens_l, ['FLAT', 'FFLAT']) THEN 'UNIT' ELSE sub_premise_role_l END) IS NOT NULL",
           "label_for_charts": "Confident sub-premise identifiers differ",
-          "m_probability": 0.008822643375812922,
+          "m_probability": 0.004411321687906461,
           "u_probability": 1.0,
           "fix_m_probability": true,
           "fix_u_probability": true
@@ -633,6 +663,14 @@
           "disable_tf_exact_match_detection": true
         },
         {
+          "sql_condition": "(numeric_token_1_l = numeric_token_2_r OR numeric_token_1_r = numeric_token_2_l) AND (len(numeric_tokens_l) = 1 AND len(numeric_tokens_r) = 1\nAND regexp_full_match(numeric_tokens_l[1], '[0-9]+[A-Z]')\nAND regexp_full_match(numeric_tokens_r[1], '[0-9]+[A-Z]')\nAND regexp_extract(numeric_tokens_l[1], '[0-9]+') = regexp_extract(numeric_tokens_r[1], '[0-9]+')\nAND numeric_tokens_l[1] <> numeric_tokens_r[1])",
+          "label_for_charts": "Explicit suffix conflict; exact match inverted numbers",
+          "m_probability": 1,
+          "u_probability": 1.0,
+          "fix_m_probability": true,
+          "fix_u_probability": true
+        },
+        {
           "sql_condition": "numeric_token_1_l = numeric_token_2_r OR numeric_token_1_r = numeric_token_2_l",
           "label_for_charts": "Exact match inverted numbers",
           "m_probability": 5.008196165720648,
@@ -659,7 +697,7 @@
         {
           "sql_condition": "NOT numeric_token_1_l IS NULL\nAND NOT numeric_token_1_r IS NULL\nAND numeric_token_1_l <> numeric_token_1_r",
           "label_for_charts": "Primary numbers both present but differ",
-          "m_probability": 0.0007866374491314887,
+          "m_probability": 0.00019665936228287217,
           "u_probability": 1,
           "fix_m_probability": true,
           "fix_u_probability": true
@@ -1081,7 +1119,7 @@
         {
           "sql_condition": "levenshtein(postcode_l, postcode_r) <= 1",
           "label_for_charts": "Lev <= 1",
-          "m_probability": 9045.022148049346,
+          "m_probability": 18090.04429609869,
           "u_probability": 1,
           "fix_m_probability": true,
           "fix_u_probability": true
@@ -1144,18 +1182,34 @@
           "is_null_level": true
         },
         {
-          "sql_condition": "(map_extract_value(signature_unique_hits_map_r, CAST(unique_id_l AS VARCHAR)) >= 2 AND numeric_token_1_l = numeric_token_1_r AND NOT (flat_identity_l IS NOT NULL AND flat_identity_r IS NOT NULL AND flat_identity_l != flat_identity_r))",
-          "label_for_charts": "2+ unique signature hits with primary token agreement",
-          "m_probability": 536.8671658826405,
-          "u_probability": 2,
+          "sql_condition": "(map_extract_value(signature_unique_hits_map_r, CAST(unique_id_l AS VARCHAR)) >= 2 AND numeric_token_1_l = numeric_token_1_r AND NOT (flat_identity_l IS NOT NULL AND flat_identity_r IS NOT NULL AND flat_identity_l != flat_identity_r)) AND coalesce((len(numeric_tokens_l) > 0 AND len(numeric_tokens_r) > 0\nAND regexp_matches(numeric_token_1_l, '[0-9]') AND regexp_matches(numeric_token_1_r, '[0-9]')), false)",
+          "label_for_charts": "2+ unique signature hits + number agreement",
+          "m_probability": 268.43358294132025,
+          "u_probability": 1,
           "fix_m_probability": true,
           "fix_u_probability": true
         },
         {
-          "sql_condition": "(map_extract_value(signature_unique_hits_map_r, CAST(unique_id_l AS VARCHAR)) >= 1 AND numeric_token_1_l = numeric_token_1_r AND NOT (flat_identity_l IS NOT NULL AND flat_identity_r IS NOT NULL AND flat_identity_l != flat_identity_r))",
-          "label_for_charts": "1 unique signature hit with primary token agreement",
-          "m_probability": 227.04456637791282,
-          "u_probability": 2,
+          "sql_condition": "(map_extract_value(signature_unique_hits_map_r, CAST(unique_id_l AS VARCHAR)) >= 2 AND numeric_token_1_l = numeric_token_1_r AND NOT (flat_identity_l IS NOT NULL AND flat_identity_r IS NOT NULL AND flat_identity_l != flat_identity_r)) AND NOT coalesce((len(numeric_tokens_l) > 0 AND len(numeric_tokens_r) > 0\nAND regexp_matches(numeric_token_1_l, '[0-9]') AND regexp_matches(numeric_token_1_r, '[0-9]')), false)",
+          "label_for_charts": "2+ unique signature hits + lexical or non-numeric primary-token corroboration",
+          "m_probability": 268.43358294132025,
+          "u_probability": 1,
+          "fix_m_probability": true,
+          "fix_u_probability": true
+        },
+        {
+          "sql_condition": "(map_extract_value(signature_unique_hits_map_r, CAST(unique_id_l AS VARCHAR)) >= 1 AND numeric_token_1_l = numeric_token_1_r AND NOT (flat_identity_l IS NOT NULL AND flat_identity_r IS NOT NULL AND flat_identity_l != flat_identity_r)) AND coalesce((len(numeric_tokens_l) > 0 AND len(numeric_tokens_r) > 0\nAND regexp_matches(numeric_token_1_l, '[0-9]') AND regexp_matches(numeric_token_1_r, '[0-9]')), false)",
+          "label_for_charts": "1 unique signature hit + number agreement",
+          "m_probability": 113.52228318895641,
+          "u_probability": 1,
+          "fix_m_probability": true,
+          "fix_u_probability": true
+        },
+        {
+          "sql_condition": "(map_extract_value(signature_unique_hits_map_r, CAST(unique_id_l AS VARCHAR)) >= 1 AND numeric_token_1_l = numeric_token_1_r AND NOT (flat_identity_l IS NOT NULL AND flat_identity_r IS NOT NULL AND flat_identity_l != flat_identity_r)) AND NOT coalesce((len(numeric_tokens_l) > 0 AND len(numeric_tokens_r) > 0\nAND regexp_matches(numeric_token_1_l, '[0-9]') AND regexp_matches(numeric_token_1_r, '[0-9]')), false)",
+          "label_for_charts": "1 unique signature hit + lexical or non-numeric primary-token corroboration",
+          "m_probability": 113.52228318895641,
+          "u_probability": 1,
           "fix_m_probability": true,
           "fix_u_probability": true
         },
@@ -1575,40 +1629,6 @@
           "label_for_charts": "Weak name agreement; different or missing postcode",
           "m_probability": 0.006504176282045738,
           "u_probability": 0.9943232587504175
-        }
-      ]
-    },
-    {
-      "output_column_name": "ordered_letters",
-      "comparison_levels": [
-        {
-          "sql_condition": "ukam_letter_prefix_l IS NULL OR ukam_letter_prefix_r IS NULL OR least(len(ukam_letter_prefix_l), len(ukam_letter_prefix_r)) < 5",
-          "is_null_level": true,
-          "label_for_charts": "Too few letters"
-        },
-        {
-          "sql_condition": "jaro_winkler_similarity(ukam_letter_prefix_l, ukam_letter_prefix_r) >= 0.90",
-          "m_probability": 1.4142135623730951,
-          "u_probability": 1.0,
-          "label_for_charts": "Ordered letters at least 0.90",
-          "fix_m_probability": true,
-          "fix_u_probability": true
-        },
-        {
-          "sql_condition": "jaro_winkler_similarity(ukam_letter_prefix_l, ukam_letter_prefix_r) >= 0.75",
-          "m_probability": 1.0,
-          "u_probability": 1.0,
-          "label_for_charts": "Ordered letters at least 0.75",
-          "fix_m_probability": true,
-          "fix_u_probability": true
-        },
-        {
-          "sql_condition": "ELSE",
-          "m_probability": 0.5,
-          "u_probability": 1.0,
-          "label_for_charts": "Ordered letters below 0.75",
-          "fix_m_probability": true,
-          "fix_u_probability": true
         }
       ]
     }

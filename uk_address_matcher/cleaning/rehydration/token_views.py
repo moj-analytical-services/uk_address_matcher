@@ -41,11 +41,6 @@ def _with_comparison_text(relation: DuckDBPyRelation) -> DuckDBPyRelation:
             create_address_without_numeric("clean_full_address")
             + " AS ukam_non_numeric_text"
         )
-    if "ukam_letter_prefix" not in relation.columns:
-        fields.append(
-            "left(regexp_replace(clean_full_address, '[^A-Z]', '', 'g'), 32) "
-            "AS ukam_letter_prefix"
-        )
     return relation.project("*, " + ", ".join(fields))
 
 
