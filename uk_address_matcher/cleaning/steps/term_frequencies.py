@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from uk_address_matcher.cleaning.steps.regexes import has_full_postcode
 from uk_address_matcher.sql_pipeline.helpers import package_resource_read_sql
 from uk_address_matcher.sql_pipeline.steps import CTEStep, pipeline_stage
 
@@ -232,9 +233,7 @@ def _annotate_locality_endings(
     )
     return f"""
         WITH source AS (
-            SELECT *, regexp_full_match(coalesce(postcode, ''),
-                '(?:GIR 0AA|[A-Z]{{1,2}}[0-9][A-Z0-9]? [0-9][A-Z]{{2}})'
-            ) AS has_full_postcode
+            SELECT *, {has_full_postcode("postcode")} AS has_full_postcode
             FROM {{input}}
         )
         SELECT source.* EXCLUDE (has_full_postcode),

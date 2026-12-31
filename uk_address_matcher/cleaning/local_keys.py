@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 from uk_address_matcher.cleaning.address_vocabulary import _ADDRESS_VOCABULARY as vocab
+from uk_address_matcher.cleaning.steps.regexes import has_full_postcode
 from uk_address_matcher.cleaning.steps.token_parsing import _derive_local_key_tokens
 from uk_address_matcher.sql_pipeline.helpers import _quote_identifier, _uid
 from uk_address_matcher.sql_pipeline.runner import create_sql_pipeline
@@ -39,6 +40,36 @@ def _local_key_workspace(con: duckdb.DuckDBPyConnection) -> Iterator[None]:
     finally:
         for kind, name in temporary_names() - existing:
             con.execute(f"DROP {kind} temp.main.{_quote_identifier(name)}").fetchall()
+
+
+def _lettered_flat_aliases(
+    con: duckdb.DuckDBPyConnection,
+    source: duckdb.DuckDBPyRelation,
+    canonical: duckdb.DuckDBPyRelation,
+) -> duckdb.DuckDBPyRelation:
+    """Expand 23A for comparison only where one local property supports FLAT A 23."""
+    return con.sql(f"""
+        WITH compact AS (
+            SELECT ukam_address_id, postcode, road_1_norm, numeric_token_1, flat_letter,
+                concat_ws(' ', '{vocab.flat_forms[0]}', flat_letter, numeric_token_1,
+                    array_to_string(clean_full_address_tokens[2:], ' ')) AS flat_text
+            FROM ({source.sql_query()}) s
+            WHERE {has_full_postcode("postcode")} AND road_1_norm <> ''
+                AND numeric_tokens = [clean_full_address_tokens[1]]
+                AND clean_full_address_tokens[1] = numeric_token_1 || flat_letter
+                AND starts_with(clean_full_address || ' ',
+                    clean_full_address_tokens[1] || ' ' || road_1_norm || ' ')
+        )
+        SELECT s.ukam_address_id, s.flat_text
+        FROM compact s JOIN ({canonical.sql_query()}) c
+            USING (postcode, road_1_norm, numeric_token_1, flat_letter)
+        WHERE len(c.numeric_tokens) = 1
+        GROUP BY s.ukam_address_id, s.flat_text
+        -- Count literal suffix properties too, even when a flat spelling exists.
+        HAVING count(DISTINCT c.unique_id) = 1 AND bool_or(
+            c.clean_full_address_tokens[1] IN ({vocab.sql_values("flat_forms")})
+            AND c.clean_full_address_tokens[2:3] = [s.flat_letter, s.numeric_token_1])
+    """)
 
 
 def _premises_suffix_sql(canonical: duckdb.DuckDBPyRelation) -> str:
