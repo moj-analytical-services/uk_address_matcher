@@ -589,6 +589,56 @@ def test_accuracy_table_probability_threshold_rejects_out_of_range_values():
         result._accuracy_table(splink_match_probability_threshold=1.01).df()
 
 
+def _flow_rows(chart):
+    if isinstance(chart, dict):
+        return chart["data"]["values"]
+    spec = chart.to_dict()
+    return spec["datasets"][spec["data"]["name"]]
+
+
+def test_match_flow_groups_reasons_and_checks_only_labelled_matches(duck_con):
+    relation = duck_con.sql("""
+        SELECT * FROM (VALUES
+            ('exact: full match', 'a', 'a'),
+            ('exact_no_whitespace: full match', 'b', 'c'),
+            ('peeled_address_stripped: match', 'd', 'd'),
+            ('peeled_address: match', 'e', NULL),
+            (NULL, NULL, 'f')
+        ) AS t(match_reason, resolved_canonical_id, ukam_label)
+    """)
+    stages = [
+        dict(stage=stage, unmatched_before=n, matched_this_stage=k, remaining_after=n - k)
+        for stage, n, k in [
+            ("exact_matches", 5, 2),
+            ("peeled_address", 3, 2),
+            ("unique_trigram", 1, 0),
+        ]
+    ]
+    result = MatchResult(relation, duck_con, _stage_diagnostics=stages)
+    rows = _flow_rows(result.match_flow_chart())
+    assert [(r["stage"], r["share"]) for r in rows[:-1]] == [
+        ("exact_matches", "40.00%"),
+        ("peeled_address", "40.00%"),
+        ("unique_trigram", "0.00%"),
+        ("unmatched", "20.00%"),
+    ]
+    assert [(r["checked"], r["wrong"], r["rate"]) for r in rows[:3]] == [
+        (2, 1, "50.00%"),
+        (1, 0, "0.00%"),
+        (0, 0, "—"),
+    ]
+    assert rows[-1]["stage"] == "mismatches"
+    assert rows[-1]["rate"] == "33.33%"
+
+    unlabelled = _flow_rows(result.match_flow_chart(use_labels=False))
+    assert unlabelled[-1]["stage"] == "unmatched"
+    for columns in ("* EXCLUDE (ukam_label)", "* REPLACE (NULL AS ukam_label)"):
+        other = MatchResult(
+            relation.project(columns), duck_con, _stage_diagnostics=stages
+        )
+        assert _flow_rows(other.match_flow_chart()) == unlabelled
+
+
 def test_stage_diagnostics_includes_flow_and_timing_columns_only():
     con = duckdb.connect()
     con.register(
