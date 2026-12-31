@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from contextlib import ExitStack
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, ClassVar, Literal
+from typing import TYPE_CHECKING, ClassVar, Literal, Self
 
 from uk_address_matcher.cleaning.local_keys import (
     _ensure_local_key_evidence,
@@ -119,15 +119,14 @@ class SplinkStage(MatchingStage):
             Use ``None`` for the bundled model.
         retain_intermediate_calculation_columns: Retain Splink comparison
             columns needed for debugging and waterfall charts.
-        rerank_candidates: Apply candidate-level reranking to the Splink scores.
-            When disabled, apply rule-based acceptance to the unadjusted scores.
     """
 
     acceptance_profile: Literal["balanced", "precision"] = "balanced"
     minimum_match_confidence: float | None = None
     custom_splink_settings: SettingsCreator | None = field(default=None, repr=False)
     retain_intermediate_calculation_columns: bool = False
-    rerank_candidates: bool = True
+    _reranker_enabled: bool = field(default=True, init=False)
+    _classifier_enabled: bool = field(default=True, init=False)
 
     _predict_threshold_match_weight: ClassVar[float] = -20
     _improve_threshold_match_weight: ClassVar[float] = -20
@@ -177,7 +176,24 @@ class SplinkStage(MatchingStage):
 
     @property
     def _uses_confidence(self) -> bool:
-        return self.rerank_candidates and self.custom_splink_settings is None
+        return (
+            self._reranker_enabled
+            and self._classifier_enabled
+            and self.custom_splink_settings is None
+        )
+
+    def _disable_classifier(self) -> Self:
+        """Use rule-based acceptance on this stage, without calibrated confidence."""
+        if self.minimum_match_confidence is not None:
+            raise ValueError("minimum_match_confidence requires the classifier.")
+        self._classifier_enabled = False
+        return self
+
+    def _disable_reranker(self) -> Self:
+        """Use raw Splink weights. The classifier needs reranked features."""
+        self._disable_classifier()
+        self._reranker_enabled = False
+        return self
 
     def _release_splink_tables(self) -> None:
         """Drop this run's Splink tables via Splink's public API."""
@@ -196,6 +212,8 @@ class SplinkStage(MatchingStage):
         debug_options: DebugOptions | None = None,
         explain: bool = False,
     ) -> duckdb.DuckDBPyRelation | None:
+        if self.minimum_match_confidence is not None and not self._uses_confidence:
+            raise ValueError("minimum_match_confidence requires the classifier.")
         if explain or not df_unmatched.select("1").limit(1).fetchall():
             return None
 
@@ -229,7 +247,7 @@ class SplinkStage(MatchingStage):
             shared_columns = set(df_unmatched.columns).intersection(df_canonical.columns)
             range_inputs = NumericRangeRerankerConfig.input_columns
             numeric_range_reranker = None
-            if self.rerank_candidates and set(range_inputs).issubset(shared_columns):
+            if self._reranker_enabled and set(range_inputs).issubset(shared_columns):
                 numeric_range_reranker = NumericRangeRerankerConfig()
                 df_unmatched = ensure_numeric_range_struct(df_unmatched)
                 df_canonical = ensure_numeric_range_struct(df_canonical)
@@ -331,7 +349,7 @@ class SplinkStage(MatchingStage):
             self.predictions_table = _materialise_splink_table(
                 con, prediction_output, "predictions", storage="VIEW"
             )
-            if self.rerank_candidates:
+            if self._reranker_enabled:
                 prediction_columns = set(prediction_output.columns)
                 df_predict_for_improvement = _preserve_anchored_name_aliases(
                     con, raw_prediction_ddb, df_unmatched
