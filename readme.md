@@ -105,6 +105,20 @@ Example output:
 
 
 
+## Citation
+
+If you use `uk_address_matcher` in your research, please cite the software
+and include the version you used. You can adapt this BibTeX entry.
+
+```bibtex
+@misc{hepworth_linacre_ukam,
+  author       = {Hepworth, Tom and Linacre, Robin},
+  title        = {{UK Address Matcher}},
+  howpublished = {Python package},
+  url          = {https://github.com/moj-analytical-services/uk_address_matcher}
+}
+```
+
 ## Development
 
 Before proposing changes, read the [contribution guidelines](CONTRIBUTING.md),
