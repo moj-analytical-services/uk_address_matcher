@@ -25,6 +25,7 @@ def test_labelling_manifest_uses_new_acceptance_names() -> None:
     assert "minimum_match_weight" not in configuration
     assert "minimum_distinguishability" not in configuration
     assert configuration["rerank_candidates"] is True
+    assert configuration["classifier_enabled"] is True
     assert "numericless_acceptance" not in configuration
     assert "final_match_weight_threshold" not in configuration
     assert "final_distinguishability_threshold" not in configuration
