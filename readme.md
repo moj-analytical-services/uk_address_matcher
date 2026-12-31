@@ -107,15 +107,20 @@ Example output:
 
 ## Citation
 
-If you use `uk_address_matcher` in your research, please cite the software
-and include the version you used. You can adapt this BibTeX entry.
+If you use `uk_address_matcher` in your research, please cite the
+[UK Address Matcher article](https://doi.org/10.23889/ijpds.v11i5.3744) and mention the version you used.
 
 ```bibtex
-@misc{hepworth_linacre_ukam,
-  author       = {Hepworth, Tom and Linacre, Robin},
-  title        = {{UK Address Matcher}},
-  howpublished = {Python package},
-  url          = {https://github.com/moj-analytical-services/uk_address_matcher}
+@article{Linacre_Hepworth_2026,
+  title   = {{UK Address Matcher}: High performance free software that uses ensemble techniques to maximise accuracy},
+  author  = {Linacre, Robin and Hepworth, Thomas},
+  year    = {2026},
+  month   = jul,
+  journal = {International Journal of Population Data Science},
+  volume  = {11},
+  number  = {5},
+  doi     = {10.23889/ijpds.v11i5.3744},
+  url     = {https://ijpds.org/article/view/3744}
 }
 ```
 
