@@ -76,6 +76,8 @@ def learned_reranker_relation(
                 coalesce(len(list_intersect(list_slice(string_split(l,' '),1,3),
                     list_slice(string_split(r,' '),1,3))), 0)::DOUBLE / 3.0
                     AS prefix_hits,
+                contains(r, ' ') AND string_split(l, ' ')[1:2] = string_split(r, ' ')[1:2]
+                    AS same_start,
                 coalesce(jaro_winkler_similarity(l, r), 0)::DOUBLE
                     AS address_similarity,
                 least(token_reward / 8, 2)::DOUBLE AS token_reward_scaled,
@@ -88,7 +90,12 @@ def learned_reranker_relation(
                 (match_weight/20)::DOUBLE AS mw_scaled
             FROM contenders
         ), deltas AS (
-            SELECT ukam_address_id_r, ukam_address_id_l, {MODEL_DELTA_SQL} AS delta
+            SELECT ukam_address_id_r, ukam_address_id_l,
+                -- Only penalise a different opening when a rival has both words.
+                greatest(-2.5, {MODEL_DELTA_SQL} - CASE
+                    WHEN NOT same_start
+                        AND bool_or(same_start) OVER (PARTITION BY ukam_address_id_r)
+                    THEN 1.0 ELSE 0 END) AS delta
             FROM features
         )
         SELECT c.* REPLACE (
