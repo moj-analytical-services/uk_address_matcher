@@ -9,7 +9,7 @@ from uk_address_matcher.cleaning.context_fields import (
     _context_parts_sql,
     _initial_agreement_sql,
 )
-from uk_address_matcher.cleaning.steps.normalisation import _UK_POSTCODE_REGEX
+from uk_address_matcher.cleaning.steps.regexes import POSTCODE_PARTS
 
 if TYPE_CHECKING:
     from duckdb import DuckDBPyConnection, DuckDBPyRelation
@@ -36,7 +36,7 @@ def _postcode_coverage_sql(
         ANTI JOIN ({canonical.sql_query()}) c ON b.postcode_r = c.postcode
         WHERE b.candidate_rank = 1
             AND b.postcode_r <> nullif(b.postcode_l, '')
-            AND regexp_full_match(b.postcode_r, '{_UK_POSTCODE_REGEX}')
+            AND regexp_full_match(b.postcode_r, '{POSTCODE_PARTS}')
     """
 
 

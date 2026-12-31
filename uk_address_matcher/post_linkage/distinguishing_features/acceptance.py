@@ -260,12 +260,23 @@ def _apply_contextual_acceptance(
     prediction_floor: float,
     *,
     canonical: duckdb.DuckDBPyRelation,
+    flat_aliases: duckdb.DuckDBPyRelation | None = None,
     rates_codes: duckdb.DuckDBPyRelation | None = None,
     source: duckdb.DuckDBPyRelation | None = None,
 ) -> duckdb.DuckDBPyRelation:
+    candidates = shortlist
+    if flat_aliases is not None:
+        candidates = con.sql(f"""
+            SELECT b.* REPLACE (
+                coalesce(f.flat_text, b.address_concat_r) AS address_concat_r
+            )
+            FROM ({shortlist.sql_query()}) b
+            LEFT JOIN ({flat_aliases.sql_query()}) f
+                ON b.ukam_address_id_r = f.ukam_address_id
+        """)
     evidence = _contextual_reranking_features(
         con,
-        shortlist,
+        candidates,
         reports.project(
             "ukam_address_id_r AS id, unique_id_l AS emitted, "
             "first_pass_support AS support"

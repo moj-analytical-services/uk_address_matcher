@@ -6,9 +6,11 @@ from typing import TYPE_CHECKING, ClassVar, Literal
 
 from uk_address_matcher.cleaning.local_keys import (
     _ensure_local_key_evidence,
+    _lettered_flat_aliases,
     _local_key_workspace,
     add_local_key_features,
 )
+from uk_address_matcher.cleaning.rehydration.token_views import _with_flat_comparison_text
 from uk_address_matcher.cleaning.steps.hybrid_blocking import (
     _hybrid_new_blocked_pairs,
 )
@@ -224,11 +226,10 @@ class SplinkStage(MatchingStage):
                 "road_1_norm",
             )
             linker_columns = list(reranker_columns)
+            shared_columns = set(df_unmatched.columns).intersection(df_canonical.columns)
             range_inputs = NumericRangeRerankerConfig.input_columns
             numeric_range_reranker = None
-            if self.rerank_candidates and set(range_inputs).issubset(
-                set(df_unmatched.columns).intersection(df_canonical.columns)
-            ):
+            if self.rerank_candidates and set(range_inputs).issubset(shared_columns):
                 numeric_range_reranker = NumericRangeRerankerConfig()
                 df_unmatched = ensure_numeric_range_struct(df_unmatched)
                 df_canonical = ensure_numeric_range_struct(df_canonical)
@@ -247,14 +248,19 @@ class SplinkStage(MatchingStage):
                 df_unmatched = splink_model._ensure_unseen_evidence(df_unmatched)
                 df_canonical = splink_model._ensure_unseen_evidence(df_canonical)
 
+            flat_aliases = None
+            linker_input = df_unmatched
+            if self.custom_splink_settings is None and "road_1_norm" in shared_columns:
+                flat_aliases = _lettered_flat_aliases(con, df_unmatched, df_canonical)
+                linker_input = _with_flat_comparison_text(con, df_unmatched, flat_aliases)
+
             defer_addresses = (
                 self._uses_confidence
                 and not self.retain_intermediate_calculation_columns
-                and set(linker_columns).issubset(df_unmatched.columns)
-                and set(linker_columns).issubset(df_canonical.columns)
+                and set(linker_columns).issubset(shared_columns)
             )
             linker = splink_model._get_linker(
-                df_addresses_to_match=df_unmatched,
+                df_addresses_to_match=linker_input,
                 df_addresses_to_search_within=df_canonical,
                 con=con,
                 include_full_postcode_block=self._include_full_postcode_block,
@@ -402,7 +408,6 @@ class SplinkStage(MatchingStage):
                 con, shortlist, "best_matches"
             )
 
-            workspace.close()
             best = con.table(self.best_matches_table)
             accepted = _accept_shortlist(
                 con,
@@ -440,6 +445,7 @@ class SplinkStage(MatchingStage):
                     self.acceptance_profile,
                     self._predict_threshold_match_weight,
                     canonical=canonical_addresses,
+                    flat_aliases=flat_aliases,
                     rates_codes=self._rates_codes,
                     source=source_context,
                 )
@@ -464,6 +470,7 @@ class SplinkStage(MatchingStage):
                 match_confidence
                 {audit_columns}
             """)
+            workspace.close()
             completed = True
             return result
         finally:

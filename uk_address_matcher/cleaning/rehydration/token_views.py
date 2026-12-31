@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from duckdb import DuckDBPyRelation
+from duckdb import DuckDBPyConnection, DuckDBPyRelation
 
 from uk_address_matcher.cleaning.address_vocabulary import _ADDRESS_VOCABULARY as vocab
 from uk_address_matcher.cleaning.steps.token_parsing import (
@@ -23,6 +23,20 @@ def create_address_without_numeric(expr: str) -> str:
         f"{expr}, '{ADDRESS_WITHOUT_NUMERIC_REGEX_PATTERN}', '', 'g'), "
         "'\\s+', ' ', 'g')), '')"
     )
+
+
+def _with_flat_comparison_text(
+    con: DuckDBPyConnection, source: DuckDBPyRelation, aliases: DuckDBPyRelation
+) -> DuckDBPyRelation:
+    """Use the supported flat spelling only for Splink's numberless text."""
+    if "ukam_non_numeric_text" in source.columns:
+        return source
+    text = create_address_without_numeric("coalesce(a.flat_text, s.clean_full_address)")
+    return con.sql(f"""
+        SELECT s.*, {text} AS ukam_non_numeric_text
+        FROM ({source.sql_query()}) s
+        LEFT JOIN ({aliases.sql_query()}) a USING (ukam_address_id)
+    """)
 
 
 def _with_comparison_text(relation: DuckDBPyRelation) -> DuckDBPyRelation:
