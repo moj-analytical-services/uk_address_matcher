@@ -337,7 +337,7 @@
           "fix_u_probability": true
         },
         {
-          "sql_condition": "has_flat_indicator_l = TRUE\n    AND has_flat_indicator_r = TRUE\n    AND flat_identity_l IS NOT NULL\n    AND flat_identity_r IS NOT NULL\n    AND flat_identity_l != flat_identity_r\n    AND (\n        (\n            CASE\n                WHEN regexp_matches(UPPER(flat_letter_l), '^[A-Z]$')\n                    THEN unicode(UPPER(flat_letter_l)) - 64\n                ELSE NULL\n            END IS NOT NULL\n            AND TRY_CAST(flat_number_r AS INTEGER) IS NOT NULL\n            AND flat_number_l IS NULL\n            AND flat_letter_r IS NULL\n            AND CASE\n                WHEN regexp_matches(UPPER(flat_letter_l), '^[A-Z]$')\n                    THEN unicode(UPPER(flat_letter_l)) - 64\n                ELSE NULL\n            END = TRY_CAST(flat_number_r AS INTEGER)\n        )\n        OR\n        (\n            CASE\n                WHEN regexp_matches(UPPER(flat_letter_r), '^[A-Z]$')\n                    THEN unicode(UPPER(flat_letter_r)) - 64\n                ELSE NULL\n            END IS NOT NULL\n            AND TRY_CAST(flat_number_l AS INTEGER) IS NOT NULL\n            AND flat_number_r IS NULL\n            AND flat_letter_l IS NULL\n            AND CASE\n                WHEN regexp_matches(UPPER(flat_letter_r), '^[A-Z]$')\n                    THEN unicode(UPPER(flat_letter_r)) - 64\n                ELSE NULL\n            END = TRY_CAST(flat_number_l AS INTEGER)\n        )\n    )",
+          "sql_condition": "has_flat_indicator_l AND has_flat_indicator_r\nAND flat_identity_l <> flat_identity_r AND (\n    (flat_number_l IS NULL AND flat_letter_r IS NULL\n     AND regexp_full_match(upper(flat_letter_l), '[A-Z]')\n     AND unicode(upper(flat_letter_l)) - 64 = try_cast(flat_number_r AS INTEGER))\n OR (flat_number_r IS NULL AND flat_letter_l IS NULL\n     AND regexp_full_match(upper(flat_letter_r), '[A-Z]')\n     AND unicode(upper(flat_letter_r)) - 64 = try_cast(flat_number_l AS INTEGER))\n)",
           "label_for_charts": "Fuzzy flat equivalence",
           "m_probability": 13.089889456582789,
           "u_probability": 1,
@@ -631,14 +631,6 @@
           "tf_adjustment_column": "numeric_token_1",
           "tf_adjustment_weight": 0.1,
           "disable_tf_exact_match_detection": true
-        },
-        {
-          "sql_condition": "(numeric_token_1_l = numeric_token_2_r OR numeric_token_1_r = numeric_token_2_l) AND (len(numeric_tokens_l) = 1 AND len(numeric_tokens_r) = 1\nAND regexp_full_match(numeric_tokens_l[1], '[0-9]+[A-Z]')\nAND regexp_full_match(numeric_tokens_r[1], '[0-9]+[A-Z]')\nAND regexp_extract(numeric_tokens_l[1], '[0-9]+') = regexp_extract(numeric_tokens_r[1], '[0-9]+')\nAND numeric_tokens_l[1] <> numeric_tokens_r[1])",
-          "label_for_charts": "Explicit suffix conflict; exact match inverted numbers",
-          "m_probability": 1,
-          "u_probability": 1.0,
-          "fix_m_probability": true,
-          "fix_u_probability": true
         },
         {
           "sql_condition": "numeric_token_1_l = numeric_token_2_r OR numeric_token_1_r = numeric_token_2_l",
@@ -1152,34 +1144,18 @@
           "is_null_level": true
         },
         {
-          "sql_condition": "(map_extract_value(signature_unique_hits_map_r, CAST(unique_id_l AS VARCHAR)) >= 2 AND numeric_token_1_l = numeric_token_1_r AND NOT (flat_identity_l IS NOT NULL AND flat_identity_r IS NOT NULL AND flat_identity_l != flat_identity_r)) AND coalesce((len(numeric_tokens_l) > 0 AND len(numeric_tokens_r) > 0\nAND regexp_matches(numeric_token_1_l, '[0-9]') AND regexp_matches(numeric_token_1_r, '[0-9]')), false)",
-          "label_for_charts": "2+ unique signature hits + number agreement",
-          "m_probability": 268.43358294132025,
-          "u_probability": 1,
+          "sql_condition": "(map_extract_value(signature_unique_hits_map_r, CAST(unique_id_l AS VARCHAR)) >= 2 AND numeric_token_1_l = numeric_token_1_r AND NOT (flat_identity_l IS NOT NULL AND flat_identity_r IS NOT NULL AND flat_identity_l != flat_identity_r))",
+          "label_for_charts": "2+ unique signature hits with primary token agreement",
+          "m_probability": 536.8671658826405,
+          "u_probability": 2,
           "fix_m_probability": true,
           "fix_u_probability": true
         },
         {
-          "sql_condition": "(map_extract_value(signature_unique_hits_map_r, CAST(unique_id_l AS VARCHAR)) >= 2 AND numeric_token_1_l = numeric_token_1_r AND NOT (flat_identity_l IS NOT NULL AND flat_identity_r IS NOT NULL AND flat_identity_l != flat_identity_r)) AND NOT coalesce((len(numeric_tokens_l) > 0 AND len(numeric_tokens_r) > 0\nAND regexp_matches(numeric_token_1_l, '[0-9]') AND regexp_matches(numeric_token_1_r, '[0-9]')), false)",
-          "label_for_charts": "2+ unique signature hits + lexical or non-numeric primary-token corroboration",
-          "m_probability": 268.43358294132025,
-          "u_probability": 1,
-          "fix_m_probability": true,
-          "fix_u_probability": true
-        },
-        {
-          "sql_condition": "(map_extract_value(signature_unique_hits_map_r, CAST(unique_id_l AS VARCHAR)) >= 1 AND numeric_token_1_l = numeric_token_1_r AND NOT (flat_identity_l IS NOT NULL AND flat_identity_r IS NOT NULL AND flat_identity_l != flat_identity_r)) AND coalesce((len(numeric_tokens_l) > 0 AND len(numeric_tokens_r) > 0\nAND regexp_matches(numeric_token_1_l, '[0-9]') AND regexp_matches(numeric_token_1_r, '[0-9]')), false)",
-          "label_for_charts": "1 unique signature hit + number agreement",
-          "m_probability": 113.52228318895641,
-          "u_probability": 1,
-          "fix_m_probability": true,
-          "fix_u_probability": true
-        },
-        {
-          "sql_condition": "(map_extract_value(signature_unique_hits_map_r, CAST(unique_id_l AS VARCHAR)) >= 1 AND numeric_token_1_l = numeric_token_1_r AND NOT (flat_identity_l IS NOT NULL AND flat_identity_r IS NOT NULL AND flat_identity_l != flat_identity_r)) AND NOT coalesce((len(numeric_tokens_l) > 0 AND len(numeric_tokens_r) > 0\nAND regexp_matches(numeric_token_1_l, '[0-9]') AND regexp_matches(numeric_token_1_r, '[0-9]')), false)",
-          "label_for_charts": "1 unique signature hit + lexical or non-numeric primary-token corroboration",
-          "m_probability": 113.52228318895641,
-          "u_probability": 1,
+          "sql_condition": "(map_extract_value(signature_unique_hits_map_r, CAST(unique_id_l AS VARCHAR)) >= 1 AND numeric_token_1_l = numeric_token_1_r AND NOT (flat_identity_l IS NOT NULL AND flat_identity_r IS NOT NULL AND flat_identity_l != flat_identity_r))",
+          "label_for_charts": "1 unique signature hit with primary token agreement",
+          "m_probability": 227.04456637791282,
+          "u_probability": 2,
           "fix_m_probability": true,
           "fix_u_probability": true
         },

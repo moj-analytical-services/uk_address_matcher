@@ -1,7 +1,11 @@
 import duckdb
 
 from uk_address_matcher.cleaning.chunking_strategies import prepare_data_for_matching
-from uk_address_matcher.linking_model.splink_model import _get_linker
+from uk_address_matcher.linking_model.splink_model import (
+    _get_linker,
+    _get_model_settings_dict,
+)
+from uk_address_matcher.linking_model.training import get_flat_identity_comparison
 from uk_address_matcher.post_linkage.identify_distinguishing_tokens import (
     improve_predictions_using_distinguishing_tokens,
 )
@@ -285,6 +289,30 @@ CARDIFF_ROOM_VS_BUILDING_CANONICAL = [
         "CF22 1AA",
     ),
 ]
+
+
+def test_only_standalone_flat_letters_can_represent_numbers(duck_con):
+    """Flat F can mean flat 6. The F in flat 2F cannot."""
+    bundled = next(
+        c
+        for c in _get_model_settings_dict()["comparisons"]
+        if c["output_column_name"] == "flat_identity"
+    )
+    pairs = duck_con.sql("""
+        SELECT true AS has_flat_indicator_l, true AS has_flat_indicator_r,
+            'F' AS flat_letter_l, NULL::VARCHAR AS flat_letter_r,
+            flat_number_l, '6' AS flat_number_r,
+            NULL::VARCHAR AS flat_positional_l, NULL::VARCHAR AS flat_positional_r,
+            concat(flat_number_l, 'F') AS flat_identity_l, '6' AS flat_identity_r
+        FROM (VALUES (NULL), ('2')) t(flat_number_l)
+    """)
+    for comparison in (get_flat_identity_comparison(), bundled):
+        rule = next(
+            level["sql_condition"]
+            for level in comparison["comparison_levels"]
+            if level["label_for_charts"] == "Fuzzy flat equivalence"
+        )
+        assert pairs.filter(rule).select("flat_identity_l").fetchall() == [("F",)]
 
 
 def test_flat_equivalence_soft_boost():
