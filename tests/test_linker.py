@@ -7,6 +7,7 @@ from splink.internals.testing import is_in_level
 
 from uk_address_matcher import AddressMatcher, SplinkStage
 from uk_address_matcher.cleaning.chunking_strategies import prepare_data_for_matching
+from uk_address_matcher.cleaning.local_keys import _lettered_flat_aliases
 from uk_address_matcher.cleaning.steps.roadlike_places import add_road_blocking_features
 from uk_address_matcher.cleaning.steps.unseen_tokens import _with_unseen_words
 from uk_address_matcher.linking_model.splink_model import (
@@ -259,6 +260,76 @@ def test_comparison_text_preserves_ranges_and_nulls(duck_con):
         assert relation.project(
             "ukam_numeric_shape, ukam_non_numeric_text"
         ).fetchall() == [("# # PINE LANE", "PINE LANE"), ("#B", None), (None, None)]
+
+
+def test_lettered_flat_aliases_require_one_property_on_the_same_road(duck_con):
+    source = duck_con.sql("""
+        SELECT *, 'A' AS flat_letter, '23' AS numeric_token_1,
+            string_split(clean_full_address, ' ') AS clean_full_address_tokens
+        FROM (VALUES
+            (1, 'ZZ1 1AA', 'SAMPLE ROAD', '23A SAMPLE ROAD', ['23A']),
+            (2, 'ZZ1 1AB', 'SAMPLE ROAD', '23A SAMPLE ROAD', ['23A']),
+            (3, 'ZZ1 1AA', 'OTHER ROAD', '23A OTHER ROAD', ['23A']),
+            (4, 'ZZ1 1AA', 'SAMPLE ROAD', '23A SAMPLE ROAD 5', ['23A', '5']),
+            (5, 'ZZ1', 'SAMPLE ROAD', '23A SAMPLE ROAD', ['23A']),
+            (6, 'ZZ1 1AA', 'SAMPLE ROAD', '23A UNIT SAMPLE ROAD', ['23A'])
+        ) s(ukam_address_id, postcode, road_1_norm, clean_full_address, numeric_tokens)
+    """)
+    canonical = duck_con.sql("""
+        SELECT *, 'A' AS flat_letter, '23' AS numeric_token_1, ['23'] AS numeric_tokens,
+            'SAMPLE ROAD' AS road_1_norm,
+            string_split(address, ' ') AS clean_full_address_tokens
+        FROM (VALUES
+            (1, 'ZZ1 1AA', 'FLAT A 23 SAMPLE ROAD'),
+            (1, 'ZZ1 1AA', 'FLAT A 23 SAMPLE ROAD TESTVILLE'),
+            (2, 'ZZ1 1AB', 'FLAT A 23 SAMPLE ROAD'),
+            (3, 'ZZ1 1AB', 'FLAT A 23 SAMPLE ROAD'),
+            (4, 'ZZ1', 'FLAT A 23 SAMPLE ROAD')
+        ) c(unique_id, postcode, address)
+    """)
+    aliases = _lettered_flat_aliases(duck_con, source, canonical)
+    assert aliases.fetchall() == [(1, "FLAT A 23 SAMPLE ROAD")]
+    legacy = canonical.select("* EXCLUDE (road_1_norm)")
+    assert _lettered_flat_aliases(duck_con, source, legacy) is None
+
+
+def test_splink_compares_lettered_flats_without_replacing_literal_addresses(duck_con):
+    canonical = duck_con.sql("""
+        SELECT unique_id, address_concat, 'ZZ1 1AA' AS postcode FROM (VALUES
+            ('flat', 'FLAT A 23 SAMPLE ROAD TESTVILLE'),
+            ('house', '23 SAMPLE ROAD TESTVILLE'),
+            ('other', 'FLAT B 23 SAMPLE ROAD TESTVILLE'),
+            ('rival', 'FLAT A 25 SAMPLE ROAD TESTVILLE'),
+            ('literal', '25A SAMPLE ROAD TESTVILLE')
+        ) t(unique_id, address_concat)
+    """)
+    messy = duck_con.sql("""
+        SELECT unique_id, address_concat, 'ZZ1 1AA' AS postcode FROM (VALUES
+            ('m1', '23a sample road testville'),
+            ('m2', '25a sample road testville')
+        ) t(unique_id, address_concat)
+    """)
+    with AddressMatcher(
+        canonical,
+        messy,
+        con=duck_con,
+        stages=[SplinkStage(retain_intermediate_calculation_columns=True)],
+        show_progress="off",
+    ).match() as result:
+        weights = {
+            (source, candidate): weight
+            for source, candidate, weight in result._splink_predictions()
+            .select("unique_id_r, unique_id_l, mw_address_without_numbers")
+            .fetchall()
+        }
+        assert weights["m1", "flat"] > weights["m1", "house"]
+        assert weights["m2", "literal"] > weights["m2", "rival"]
+        assert result.matches(all_columns=True).order("address_id").select(
+            "canonical_address_id, original_address_concat, clean_full_address"
+        ).fetchall() == [
+            ("flat", "23a sample road testville", "23A SAMPLE ROAD TESTVILLE"),
+            ("literal", "25a sample road testville", "25A SAMPLE ROAD TESTVILLE"),
+        ]
 
 
 def test_align_clean_address_tokens_rejects_string_only_inputs(duck_con):

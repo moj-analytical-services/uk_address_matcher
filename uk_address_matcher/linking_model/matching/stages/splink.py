@@ -6,9 +6,11 @@ from typing import TYPE_CHECKING, ClassVar, Literal
 
 from uk_address_matcher.cleaning.local_keys import (
     _ensure_local_key_evidence,
+    _lettered_flat_aliases,
     _local_key_workspace,
     add_local_key_features,
 )
+from uk_address_matcher.cleaning.rehydration.token_views import _with_flat_comparison_text
 from uk_address_matcher.cleaning.steps.hybrid_blocking import (
     _hybrid_new_blocked_pairs,
 )
@@ -244,6 +246,18 @@ class SplinkStage(MatchingStage):
                 df_unmatched = splink_model._ensure_unseen_evidence(df_unmatched)
                 df_canonical = splink_model._ensure_unseen_evidence(df_canonical)
 
+            flat_aliases = None
+            linker_input = df_unmatched
+            if self.custom_splink_settings is None:
+                flats = _lettered_flat_aliases(con, df_unmatched, df_canonical)
+                if flats is not None:
+                    table = _materialise_splink_table(con, flats, "lettered_flats")
+                    workspace.callback(_drop_table_and_registered_aliases, con, table)
+                    flat_aliases = con.table(table)
+                    linker_input = _with_flat_comparison_text(
+                        con, df_unmatched, flat_aliases
+                    )
+
             defer_addresses = (
                 self._uses_confidence
                 and not self.retain_intermediate_calculation_columns
@@ -251,7 +265,7 @@ class SplinkStage(MatchingStage):
                 and set(linker_columns).issubset(df_canonical.columns)
             )
             linker = splink_model._get_linker(
-                df_addresses_to_match=df_unmatched,
+                df_addresses_to_match=linker_input,
                 df_addresses_to_search_within=df_canonical,
                 con=con,
                 include_full_postcode_block=self._include_full_postcode_block,
@@ -399,7 +413,6 @@ class SplinkStage(MatchingStage):
                 con, shortlist, "best_matches"
             )
 
-            workspace.close()
             best = con.table(self.best_matches_table)
             accepted = _accept_shortlist(
                 con,
@@ -436,6 +449,7 @@ class SplinkStage(MatchingStage):
                     eligibility,
                     self.acceptance_profile,
                     self._predict_threshold_match_weight,
+                    flat_aliases=flat_aliases,
                 )
                 if self.minimum_match_confidence is not None:
                     accepted = accepted.filter(
@@ -458,6 +472,7 @@ class SplinkStage(MatchingStage):
                 match_confidence
                 {audit_columns}
             """)
+            workspace.close()
             completed = True
             return result
         finally:

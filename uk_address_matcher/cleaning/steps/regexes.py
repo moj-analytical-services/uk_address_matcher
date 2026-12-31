@@ -1,6 +1,11 @@
 from typing import Callable, List
 
 
+def has_full_postcode(column: str) -> str:
+    pattern = "(?:GIR 0AA|[A-Z]{1,2}[0-9][A-Z0-9]? [0-9][A-Z]{2})"
+    return f"regexp_full_match(coalesce({column}, ''), '{pattern}')"
+
+
 def remove_commas_periods(input: str):
     return f"regexp_replace({input}, '[,.]', ' ', 'g')"
 
