@@ -262,6 +262,36 @@ def test_comparison_text_preserves_ranges_and_nulls(duck_con):
         ).fetchall() == [("# # PINE LANE", "PINE LANE"), ("#B", None), (None, None)]
 
 
+def test_fuzzy_first_word_offers_only_an_unambiguous_unnumbered_property(duck_con):
+    canonical = duck_con.sql("""
+        SELECT id AS unique_id, txt AS address_concat, 'ZZ1 1AA' AS postcode
+        FROM (VALUES ('1', 'LANTERN COTTAGE'), ('2', 'LANFERN COTTAGE'),
+                     ('3', 'OAKWOOD COTTAGE 2'), ('4', 'PANTERN FARM')) AS t(id, txt)
+        UNION ALL SELECT '5', 'LANTERNS HOUSE', 'ZZ1 1BB'
+    """)
+    source = duck_con.sql("""
+        SELECT * FROM (VALUES
+            ('typo', 'LANTREN COTTAGE', 'ZZ1 1AA'),
+            ('ambiguous', 'LANSERN COTTAGE', 'ZZ1 1AA'),
+            ('exact', 'PANTERN COTTAGE', 'ZZ1 1AA'),
+            ('district', 'LANTERNS COTTAGE', 'ZZ1 1AA'),
+            ('numbered', 'LANTREN COTTAGE 9', 'ZZ1 1AA'),
+            ('lost', 'OAKWODO COTTAGE', 'ZZ1 1AA'),
+            ('second', 'LANTREN FARM', 'ZZ1 1AA'),
+            ('other', 'LANTREN COTTAGE', 'ZZ1 1BB'),
+            ('blank', 'LANTREN COTTAGE', NULL)
+        ) AS t(unique_id, address_concat, postcode)
+    """)
+    matcher = AddressMatcher(
+        canonical, source, con=duck_con, stages=[SplinkStage()], run_mode="low"
+    )
+    with matcher.match() as result:
+        pairs = result._splink_predictions().select(
+            "unique_id_r, unique_id_l, clean_full_address_r"
+        )
+        assert pairs.fetchall() == [("typo", "1", "LANTREN COTTAGE")]
+
+
 def test_lettered_flat_aliases_require_one_property_on_the_same_road(duck_con):
     source = duck_con.sql("""
         SELECT *, 'A' AS flat_letter, '23' AS numeric_token_1,

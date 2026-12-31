@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, ClassVar, Literal, Self
 
 from uk_address_matcher.cleaning.local_keys import (
     _ensure_local_key_evidence,
+    _fuzzy_name_candidates,
     _lettered_flat_aliases,
     _local_key_workspace,
     add_local_key_features,
@@ -227,6 +228,7 @@ class SplinkStage(MatchingStage):
         workspace = ExitStack()
         try:
             source_context = _source_context(con, df_unmatched)
+            incoming = df_unmatched
             canonical_addresses = df_canonical
             if self._local_keys_enabled:
                 workspace.enter_context(_local_key_workspace(con))
@@ -271,6 +273,23 @@ class SplinkStage(MatchingStage):
             if self.custom_splink_settings is None and "road_1_norm" in shared_columns:
                 flat_aliases = _lettered_flat_aliases(con, df_unmatched, df_canonical)
                 linker_input = _with_flat_comparison_text(con, df_unmatched, flat_aliases)
+
+            if self.custom_splink_settings is None:
+                # Compute once, before Splink reads its input for blocking and scoring.
+                candidates = _fuzzy_name_candidates(con, incoming, canonical_addresses)
+                names = _materialise_splink_table(con, candidates, "name_candidates")
+                workspace.callback(_drop_table_and_registered_aliases, con, names)
+                linker_input = con.sql(f"""
+                    SELECT s.* REPLACE (
+                        CASE WHEN f.fuzzy_id IS NULL
+                            OR list_contains(exploding_unique_ids, f.fuzzy_id)
+                            THEN exploding_unique_ids
+                            ELSE list_append(exploding_unique_ids, f.fuzzy_id)
+                        END AS exploding_unique_ids
+                    )
+                    FROM ({linker_input.sql_query()}) s
+                    LEFT JOIN {names} f USING (ukam_address_id)
+                """)
 
             defer_addresses = (
                 self._uses_confidence
