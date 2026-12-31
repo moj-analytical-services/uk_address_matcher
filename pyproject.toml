@@ -2,7 +2,10 @@
 name = "uk_address_matcher"
 version = "1.6.0"
 description = "A package for matching UK addresses using a pretrained Splink model"
-authors = [{name = "Robin Linacre", email = "robinlinacre@hotmail.com"}, {name = "Thomas Hepworth"}]
+authors = [
+    {name = "Robin Linacre", email = "robinlinacre@hotmail.com"},
+    {name = "Tom Hepworth"},
+]
 readme = "readme.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"

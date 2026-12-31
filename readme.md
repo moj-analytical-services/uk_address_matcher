@@ -105,6 +105,25 @@ Example output:
 
 
 
+## Citation
+
+If you use `uk_address_matcher` in your research, please cite the
+[UK Address Matcher article](https://doi.org/10.23889/ijpds.v11i5.3744) and mention the version you used.
+
+```bibtex
+@article{Linacre_Hepworth_2026,
+  title   = {{UK Address Matcher}: High performance free software that uses ensemble techniques to maximise accuracy},
+  author  = {Linacre, Robin and Hepworth, Thomas},
+  year    = {2026},
+  month   = jul,
+  journal = {International Journal of Population Data Science},
+  volume  = {11},
+  number  = {5},
+  doi     = {10.23889/ijpds.v11i5.3744},
+  url     = {https://ijpds.org/article/view/3744}
+}
+```
+
 ## Development
 
 Before proposing changes, read the [contribution guidelines](CONTRIBUTING.md),
