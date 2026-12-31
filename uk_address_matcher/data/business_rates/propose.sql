@@ -78,7 +78,7 @@ WITH requests AS (
    regexp_replace(original,'^(?:[0-9]+ (?:CAR )?(?:PARKING )?SPACES? |(?:CAR )?PARKING SPACES? [0-9]+(?:-[0-9]+)? (?:AT )?)','') parking_core,
    regexp_replace(txt,'^(?:UNITS? [0-9]+ (?:AND )?[0-9]+ |OFFICE [0-9]+ )','') building,
    regexp_extract(txt,'UNITS? ([0-9]+) (?:AND )?([0-9]+) ([A-Z]{{2,}} [A-Z]{{2,}})',['start_unit','end_unit','site_words']) span,
-   regexp_extract(txt,'((?:{floors}) FLOOR (?:FRONT|REAR|NORTH|SOUTH|EAST|WEST) [A-Z]{{3,}} [A-Z]{{3,}})') position,
+   regexp_extract(txt,'((?:{floors}) FLOOR (?:FRONT|REAR|NORTH|SOUTH|EAST|WEST) [A-Z]{{3,}} [A-Z]{{3,}})') AS floor_position,
 
    contains(' '||addr||' ',' '||regexp_replace(txt,'^THE ','')||' ') whole,
    contains(' '||addr||' ',' '||array_to_string(x[:2],' ')||' ') head2,
@@ -187,8 +187,8 @@ WITH requests AS (
        contains(' '||addr||' ',' '||array_to_string(string_split(parking_core,' ')[:3],' ')||' ') THEN 9
    WHEN rk=1 AND same_pc AND span.start_unit<>'' AND
        contains(' '||addr||' ',' UNIT '||span.start_unit||' AND '||span.end_unit||' '||span.site_words||' ') THEN 16
-   WHEN (in_sector OR rk=1) AND (numbers_ok OR starts_with(txt,'OFFICE ') OR vo='CP1') AND position<>'' AND (rk IS NOT NULL OR same_pc) AND
-       contains(' '||addr||' ',' '||position||' ') THEN 17
+   WHEN (in_sector OR rk=1) AND (numbers_ok OR starts_with(txt,'OFFICE ') OR vo='CP1') AND floor_position<>'' AND (rk IS NOT NULL OR same_pc) AND
+       contains(' '||addr||' ',' '||floor_position||' ') THEN 17
    WHEN same_pc AND rk=1 AND common>=3 AND details_n>=2
         AND numbers_ok AND regexp_matches(txt,'^(ADVERTISING RIGHT|STORAGE LAND|STORE ON LAND)\b') THEN 18
    WHEN same_pc AND vo IN ('CO','IFO') AND cls LIKE 'CI%' AND common>=3 AND details_n>=2 AND
