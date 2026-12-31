@@ -138,6 +138,9 @@ class SplinkStage(MatchingStage):
     _reranker_bigram_reward_multiplier: ClassVar[float] = 2.2
     _include_full_postcode_block: ClassVar[bool] = False
     _include_outside_postcode_block: ClassVar[bool] = True
+    _rates_codes: duckdb.DuckDBPyRelation | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
     _local_keys_enabled: bool = field(default=True, init=False, repr=False, compare=False)
     _hybrid_sidecar: _HybridSidecar | None = field(
         default=None, init=False, repr=False, compare=False
@@ -443,6 +446,8 @@ class SplinkStage(MatchingStage):
                     self._predict_threshold_match_weight,
                     canonical=canonical_addresses,
                     flat_aliases=flat_aliases,
+                    rates_codes=self._rates_codes,
+                    source=source_context,
                 )
                 if self.minimum_match_confidence is not None:
                     accepted = accepted.filter(

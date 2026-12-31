@@ -50,6 +50,46 @@ class _AddressVocabulary:
         "WAREHOUSE",
         "STUDIO",
     )
+    commercial_unit_markers: tuple[str, ...] = ("UNIT", "SUITE", "ROOM", "BLOCK")
+    commercial_positions: tuple[str, ...] = ("NORTH", "SOUTH", "EAST", "WEST")
+    commercial_weak_words: tuple[str, ...] = tuple(
+        "LTD LIMITED BUSINESS INDUSTRIAL ESTATE PARK FLOOR FLOORS CENTRE PART SHOP ROOM "
+        "FLAT BLOCK SUITES UNITS".split()
+    )
+    shortlist_units: tuple[str, ...] = ("UNITS", "SUITES", "SHOP", "BAY")
+    shortlist_levels: tuple[str, ...] = ("LOWERGROUND", "MEZZANINE", "UPPER", "LOWER")
+    ancillary_assets: tuple[str, ...] = (
+        "CAR PARKING",
+        "PARKING SPACE",
+        "TELEPHONE KIOSK",
+        "TELEPHONE BOX",
+        "ADVERTISING",
+        "CASH MACHINE",
+        "ATM",
+        "BILLBOARD",
+        "MAST",
+        "CONTAINER",
+    )
+    shortlist_weak_terms: tuple[str, ...] = ("PREMISES", "OFFICES", "WORKS")
+    commercial_sites: tuple[str, ...] = (
+        "INDUSTRIAL ESTATE",
+        "TRADE PARK",
+        "BUSINESS CENTRE",
+        "BUSINESS PARK",
+    )
+    floor_markers: tuple[str, ...] = ("FLOOR", "FLOORS", "BASEMENT", "MEZZANINE")
+    floor_descriptors: tuple[str, ...] = tuple(
+        "SIXTH UPPER LOWER PART OFFICE OFFICES WORKSHOP WORKSHOPS SHOP SHOPS PREMISES "
+        "SIDE AND OF AT".split()
+    )
+    commercial_floor_aliases: tuple[tuple[str, str], ...] = (
+        ("GND", "GROUND"),
+        ("1ST", "FIRST"),
+        ("2ND", "SECOND"),
+        ("3RD", "THIRD"),
+        ("4TH", "FOURTH"),
+        ("5TH", "FIFTH"),
+    )
     floor_prefixes: tuple[str, ...] = (
         "BASEMENT",
         "GROUND",
