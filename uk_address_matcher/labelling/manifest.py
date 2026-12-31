@@ -75,7 +75,8 @@ def _splink_configuration(match_result: MatchResult) -> dict[str, object]:
         "improve_threshold_match_weight": float(stage._improve_threshold_match_weight),
         "improve_top_n_matches": int(stage._improve_top_n_matches),
         "use_relation_marker_reranker": bool(stage._use_relation_marker_reranker),
-        "rerank_candidates": stage.rerank_candidates,
+        "rerank_candidates": stage._reranker_enabled,
+        "classifier_enabled": stage._uses_confidence,
         "acceptance_profile": stage.acceptance_profile,
         "minimum_match_confidence": stage.minimum_match_confidence,
     }
