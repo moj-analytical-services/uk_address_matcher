@@ -11,6 +11,18 @@ export default defineConfig({
       ),
     },
   },
+  plugins: [
+    {
+      name: "final-newline",
+      generateBundle(_, bundle) {
+        for (const file of Object.values(bundle)) {
+          if (file.type === "chunk" && !file.code.endsWith("\n")) {
+            file.code += "\n";
+          }
+        }
+      },
+    },
+  ],
   build: {
     outDir: "static",
     emptyOutDir: true,
