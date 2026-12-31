@@ -46,19 +46,8 @@ def _lettered_flat_aliases(
     con: duckdb.DuckDBPyConnection,
     source: duckdb.DuckDBPyRelation,
     canonical: duckdb.DuckDBPyRelation,
-) -> duckdb.DuckDBPyRelation | None:
+) -> duckdb.DuckDBPyRelation:
     """Expand 23A for comparison only where one local property supports FLAT A 23."""
-    required = {
-        "flat_letter",
-        "numeric_token_1",
-        "numeric_tokens",
-        "road_1_norm",
-        "clean_full_address_tokens",
-        "postcode",
-    }
-    if not required.issubset(source.columns) or not required.issubset(canonical.columns):
-        # Older prepared data can lack the parsed road or flat features.
-        return None
     return con.sql(f"""
         WITH compact AS (
             SELECT ukam_address_id, postcode, road_1_norm, numeric_token_1, flat_letter,

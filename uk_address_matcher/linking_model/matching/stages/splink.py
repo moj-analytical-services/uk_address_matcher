@@ -223,11 +223,10 @@ class SplinkStage(MatchingStage):
                 "road_1_norm",
             )
             linker_columns = list(reranker_columns)
+            shared_columns = set(df_unmatched.columns).intersection(df_canonical.columns)
             range_inputs = NumericRangeRerankerConfig.input_columns
             numeric_range_reranker = None
-            if self.rerank_candidates and set(range_inputs).issubset(
-                set(df_unmatched.columns).intersection(df_canonical.columns)
-            ):
+            if self.rerank_candidates and set(range_inputs).issubset(shared_columns):
                 numeric_range_reranker = NumericRangeRerankerConfig()
                 df_unmatched = ensure_numeric_range_struct(df_unmatched)
                 df_canonical = ensure_numeric_range_struct(df_canonical)
@@ -248,21 +247,14 @@ class SplinkStage(MatchingStage):
 
             flat_aliases = None
             linker_input = df_unmatched
-            if self.custom_splink_settings is None:
-                flats = _lettered_flat_aliases(con, df_unmatched, df_canonical)
-                if flats is not None:
-                    table = _materialise_splink_table(con, flats, "lettered_flats")
-                    workspace.callback(_drop_table_and_registered_aliases, con, table)
-                    flat_aliases = con.table(table)
-                    linker_input = _with_flat_comparison_text(
-                        con, df_unmatched, flat_aliases
-                    )
+            if self.custom_splink_settings is None and "road_1_norm" in shared_columns:
+                flat_aliases = _lettered_flat_aliases(con, df_unmatched, df_canonical)
+                linker_input = _with_flat_comparison_text(con, df_unmatched, flat_aliases)
 
             defer_addresses = (
                 self._uses_confidence
                 and not self.retain_intermediate_calculation_columns
-                and set(linker_columns).issubset(df_unmatched.columns)
-                and set(linker_columns).issubset(df_canonical.columns)
+                and set(linker_columns).issubset(shared_columns)
             )
             linker = splink_model._get_linker(
                 df_addresses_to_match=linker_input,

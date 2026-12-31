@@ -1,9 +1,17 @@
 from typing import Callable, List
 
+_DISTRICT = r"\d[A-Z\d]?"
+_OUTWARD = rf"[A-Z]{{1,2}}{_DISTRICT}"
+_INWARD = r"\d[A-Z]{2}"
+
+# Free text needs a stricter area code than a supplied postcode column.
+POSTCODE_IN_ADDRESS = rf"\b(?:GIR ?0AA|[A-Z][A-HJ-Y]?{_DISTRICT} ?{_INWARD})\b"
+POSTCODE_PARTS = rf"^({_OUTWARD}|GIR)\s*({_INWARD})$"
+
 
 def has_full_postcode(column: str) -> str:
-    pattern = "(?:GIR 0AA|[A-Z]{1,2}[0-9][A-Z0-9]? [0-9][A-Z]{2})"
-    return f"regexp_full_match(coalesce({column}, ''), '{pattern}')"
+    """Require a complete, normalised postcode for local comparisons."""
+    return f"regexp_full_match(coalesce({column}, ''), 'GIR 0AA|{_OUTWARD} {_INWARD}')"
 
 
 def remove_commas_periods(input: str):

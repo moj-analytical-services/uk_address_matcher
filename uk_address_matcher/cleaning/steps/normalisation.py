@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from typing import Final
-
 from uk_address_matcher.cleaning.steps.regexes import (
+    POSTCODE_IN_ADDRESS,
+    POSTCODE_PARTS,
     construct_nested_call,
     expand_ground_floor_shorthand,
     join_room_identifier_suffix,
@@ -66,9 +66,6 @@ def _extract_postcode_from_address() -> str:
     Note: The postcode column must exist before this stage runs. This is ensured
     by _ensure_postcode_column() in pipelines.py at pipeline entry.
     """
-    # UK postcode regex: matches standard formats and GIR 0AA
-    uk_postcode_regex = r"\b(?:GIR ?0AA|[A-Z][A-HJ-Y]?\d[A-Z\d]? ?\d[A-Z]{2})\b"
-
     # Extract postcode from address only when one has not been supplied.
     # When a postcode is supplied, strip postcode-like suffixes only. Running
     # the broad regex over the whole address can remove valid fragments such as
@@ -90,13 +87,13 @@ def _extract_postcode_from_address() -> str:
             CASE
                 WHEN __existing_postcode IS NOT NULL THEN regexp_replace(
                     address_concat,
-                    '\\s+{uk_postcode_regex}$',
+                    '\\s+{POSTCODE_IN_ADDRESS}$',
                     '',
                     'gi'
                 )
                 ELSE regexp_replace(
                     address_concat,
-                    '{uk_postcode_regex}',
+                    '{POSTCODE_IN_ADDRESS}',
                     '',
                     'gi'
                 )
@@ -105,7 +102,7 @@ def _extract_postcode_from_address() -> str:
         CASE
             WHEN __existing_postcode IS NOT NULL THEN __existing_postcode
             ELSE NULLIF(
-                UPPER(regexp_extract(UPPER(address_concat), '{uk_postcode_regex}')),
+                UPPER(regexp_extract(UPPER(address_concat), '{POSTCODE_IN_ADDRESS}')),
                 ''
             )
         END AS postcode
@@ -165,13 +162,12 @@ def _canonicalise_postcode() -> str:
     Ensures that any postcode matching the UK format has a single space
     separating the outward and inward codes. Assumes 'postcode' is trimmed and uppercased.
     """
-    uk_postcode_regex: Final[str] = r"^([A-Z]{1,2}\d[A-Z\d]?|GIR)\s*(\d[A-Z]{2})$"
     sql = f"""
     SELECT
         * EXCLUDE (postcode),
         regexp_replace(
             postcode,
-            '{uk_postcode_regex}',
+            '{POSTCODE_PARTS}',
             '\\1 \\2'
         ) AS postcode
     FROM {{input}}

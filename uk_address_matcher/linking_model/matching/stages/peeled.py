@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
 from uk_address_matcher.cleaning.address_vocabulary import _ADDRESS_VOCABULARY
+from uk_address_matcher.cleaning.steps.regexes import has_full_postcode
 from uk_address_matcher.cleaning.steps.road_resources import (
     suffix_peel_regex_sql_literal as _build_suffix_peel_regex_sql_literal,
 )
@@ -176,13 +177,12 @@ def _peeled_address_matches(*, inward_postcode_levenshtein: int = 0) -> list[CTE
                 = regexp_extract_all(c.raw_text,'[0-9]+')
         GROUP BY m.id HAVING min(c.uid)<>max(c.uid)
     """
-    residual_sql = """
+    residual_sql = f"""
         SELECT m.id,m.postcode AS pc,string_split(m.txt,' ') AS words
-        FROM {national_input} m
-        ANTI JOIN {national_hits} h USING(id)
-        ANTI JOIN {conflicts} x USING(id)
-        WHERE regexp_full_match(m.postcode,
-            '(GIR 0AA|[A-Z][A-Z]?[0-9][A-Z0-9]? [0-9][A-Z][A-Z])')
+        FROM {{national_input}} m
+        ANTI JOIN {{national_hits}} h USING(id)
+        ANTI JOIN {{conflicts}} x USING(id)
+        WHERE {has_full_postcode("m.postcode")}
     """
     # Only expand canonical rows that start with a possible input stem.
     reference_sql = f"""

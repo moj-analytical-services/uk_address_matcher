@@ -272,7 +272,8 @@ def test_lettered_flat_aliases_require_one_property_on_the_same_road(duck_con):
             (3, 'ZZ1 1AA', 'OTHER ROAD', '23A OTHER ROAD', ['23A']),
             (4, 'ZZ1 1AA', 'SAMPLE ROAD', '23A SAMPLE ROAD 5', ['23A', '5']),
             (5, 'ZZ1', 'SAMPLE ROAD', '23A SAMPLE ROAD', ['23A']),
-            (6, 'ZZ1 1AA', 'SAMPLE ROAD', '23A UNIT SAMPLE ROAD', ['23A'])
+            (6, 'ZZ1 1AA', 'SAMPLE ROAD', '23A UNIT SAMPLE ROAD', ['23A']),
+            (7, 'ZZ1 1AA', NULL, '23A SAMPLE ROAD', ['23A'])
         ) s(ukam_address_id, postcode, road_1_norm, clean_full_address, numeric_tokens)
     """)
     canonical = duck_con.sql("""
@@ -289,8 +290,6 @@ def test_lettered_flat_aliases_require_one_property_on_the_same_road(duck_con):
     """)
     aliases = _lettered_flat_aliases(duck_con, source, canonical)
     assert aliases.fetchall() == [(1, "FLAT A 23 SAMPLE ROAD")]
-    legacy = canonical.select("* EXCLUDE (road_1_norm)")
-    assert _lettered_flat_aliases(duck_con, source, legacy) is None
 
 
 def test_splink_compares_lettered_flats_without_replacing_literal_addresses(duck_con):
