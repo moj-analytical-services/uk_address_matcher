@@ -98,6 +98,21 @@ def _fake_relation(*, columns: list[str], row_count: int) -> MagicMock:
     return relation
 
 
+def _remote_manifest(con: MagicMock) -> dict:
+    """Run the captured manifest SQL locally so the tests can check fields by name."""
+    (create_manifest,) = [
+        call
+        for call in con.execute.call_args_list
+        if len(call.args) > 1 and "preparation_options" in call.args[0]
+    ]
+    with duckdb.connect() as local:
+        local.execute(*create_manifest.args)
+        [(table_name,)] = local.execute("SHOW TABLES").fetchall()
+        manifest = local.table(table_name)
+        [row] = manifest.fetchall()
+        return dict(zip(manifest.columns, row, strict=True))
+
+
 @pytest.fixture
 def mock_remote_hybrid(monkeypatch):
     hybrid = MagicMock(return_value=({"policy_id": "ukam_hybrid_v1"}, []))
@@ -1702,19 +1717,16 @@ def test_prepare_remote_csv_input_writes_remote_output(
         for call in con.execute.call_args_list
         if call.args
     )
-    manifest_parameters = [
-        call.args[1]
-        for call in con.execute.call_args_list
-        if len(call.args) > 1 and "preparation_options" in str(call.args[0])
-    ]
-    assert json.loads(manifest_parameters[0][4]) == {
+    manifest = _remote_manifest(con)
+    assert manifest["canonical_storage_version"] == 2
+    assert json.loads(manifest["preparation_options"]) == {
         "add_debug_features": add_debug_features,
         "preparation_mode": "high",
         "feature_profile_version": 2,
         "retrieval_policy": "ukam_hybrid_v1",
     }
     assert mock_remote_hybrid.call_args.args[2] == "s3://bucket/output/prepared"
-    assert json.loads(manifest_parameters[0][7]) == {"policy_id": "ukam_hybrid_v1"}
+    assert json.loads(manifest["hybrid"]) == {"policy_id": "ukam_hybrid_v1"}
 
 
 @pytest.mark.parametrize("add_debug_features", [False, True])
@@ -1827,12 +1839,9 @@ def test_prepare_remote_output_writes_chunked_paths(
         "s3://bucket/output/prepared/ukam_canonical_addresses_chunks/"
         "canonical_addresses_chunk_00002_of_00002.parquet"
     )
-    manifest_parameters = [
-        call.args[1]
-        for call in con.execute.call_args_list
-        if len(call.args) > 1 and "preparation_options" in str(call.args[0])
-    ]
-    assert json.loads(manifest_parameters[0][4]) == {
+    manifest = _remote_manifest(con)
+    assert manifest["canonical_storage_version"] == 2
+    assert json.loads(manifest["preparation_options"]) == {
         "add_debug_features": add_debug_features,
         "preparation_mode": "medium",
         "feature_profile_version": 2,
