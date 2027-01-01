@@ -16,7 +16,14 @@ from uk_address_matcher.cleaning.steps.hybrid_blocking import (
 )
 from uk_address_matcher.cleaning.steps.unseen_tokens import _with_unseen_words
 from uk_address_matcher.linking_model import splink_model
-from uk_address_matcher.linking_model.matching.stages.base_stage import MatchingStage
+from uk_address_matcher.linking_model.matching.stages._sql_helpers import run_sql_pipeline
+from uk_address_matcher.linking_model.matching.stages.base_stage import (
+    MatchingStage,
+    _cleanup_matching_input_aliases,
+)
+from uk_address_matcher.linking_model.matching.stages.local_keys import (
+    _local_key_recovery,
+)
 from uk_address_matcher.post_linkage import analyse_results
 from uk_address_matcher.post_linkage.distinguishing_features import (
     learned_reranking,
@@ -202,6 +209,47 @@ class SplinkStage(MatchingStage):
                 force_non_splink_table=True
             )
         self._owned_splink_frames = ()
+
+    def run(
+        self,
+        con: duckdb.DuckDBPyConnection,
+        stage_name: str,
+        results_table: str,
+        df_unmatched: duckdb.DuckDBPyRelation,
+        df_canonical: duckdb.DuckDBPyRelation,
+        debug_options: DebugOptions | None = None,
+        explain: bool = False,
+    ) -> None:
+        super().run(
+            con,
+            stage_name,
+            results_table,
+            df_unmatched,
+            df_canonical,
+            debug_options,
+            explain,
+        )
+        if (
+            explain
+            or not self._local_keys_enabled
+            or not self._uses_confidence
+            or self.acceptance_profile != "balanced"
+            or self.minimum_match_confidence is not None
+            or "local_key_index" not in df_canonical.columns
+        ):
+            return
+
+        # The runner's lazy unmatched relation now excludes accepted Splink rows.
+        matches = run_sql_pipeline(
+            con,
+            [_local_key_recovery(results_table)],
+            "local_key",
+            df_unmatched,
+            df_canonical,
+            debug_options,
+        )
+        self._write_matches_to_results(con, "local_key", results_table, matches)
+        _cleanup_matching_input_aliases(con)
 
     def find_matches(
         self,
