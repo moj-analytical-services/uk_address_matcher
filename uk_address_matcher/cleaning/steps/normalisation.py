@@ -403,16 +403,21 @@ def _normalise_abbreviations_and_units() -> list[CTEStep]:
 
     # 3) Vectorised transform over token list, then join back to a string
     cleaned_sql = """
+    WITH tokenised AS (
+        SELECT * EXCLUDE (clean_full_address),
+            string_split(COALESCE(clean_full_address, ''), ' ') AS __abbr_tokens
+        FROM {input}
+    )
     SELECT
-      address.* EXCLUDE (clean_full_address),
-      array_to_string(
-        list_transform(
-        string_split(COALESCE(address.clean_full_address, ''), ' '),
-        lambda x: COALESCE(map_extract(m.abbr_map, x)[1], x)
-        ),
-        ' '
-      ) AS clean_full_address
-    FROM {input} address
+        address.* EXCLUDE (__abbr_tokens),
+        array_to_string(list_transform(__abbr_tokens, lambda word, i:
+            CASE
+                WHEN word = 'CO' AND __abbr_tokens[i + 1] = 'OP' THEN word
+                WHEN word = 'PEN' AND __abbr_tokens[i + 1] IN ('Y', 'YR') THEN word
+                ELSE COALESCE(map_extract(m.abbr_map, word)[1], word)
+            END
+        ), ' ') AS clean_full_address
+    FROM tokenised address
     CROSS JOIN {abbr_map} m
     """
 

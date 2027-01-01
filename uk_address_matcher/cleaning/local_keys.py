@@ -42,6 +42,42 @@ def _local_key_workspace(con: duckdb.DuckDBPyConnection) -> Iterator[None]:
             con.execute(f"DROP {kind} temp.main.{_quote_identifier(name)}").fetchall()
 
 
+def _fuzzy_name_candidates(
+    con: duckdb.DuckDBPyConnection,
+    source: duckdb.DuckDBPyRelation,
+    canonical: duckdb.DuckDBPyRelation,
+) -> duckdb.DuckDBPyRelation:
+    """Offer one local property only if the district lacks the original spelling."""
+    return con.sql(f"""
+        WITH names AS (
+            SELECT ukam_address_id, postcode, clean_full_address_tokens[1] AS word,
+                clean_full_address_tokens[2] AS second_word,
+                split_part(postcode, ' ', 1) AS district
+            FROM ({source.sql_query()}) s
+            WHERE {has_full_postcode("postcode")} AND second_word IS NOT NULL
+                AND regexp_full_match(word, '[A-Z]{{4,}}')
+                AND NOT regexp_matches(clean_full_address, '[0-9]')
+        ), aliases AS (
+            SELECT unique_id, postcode, clean_full_address_tokens[1] AS word,
+                clean_full_address_tokens[2] AS second_word, clean_full_address,
+                split_part(postcode, ' ', 1) AS district
+            FROM ({canonical.sql_query()}) c
+            WHERE district IN (SELECT district FROM names)
+        ), unresolved AS (
+            SELECT n.* FROM names n ANTI JOIN aliases USING (district, word)
+        )
+        SELECT n.ukam_address_id, min(c.unique_id) AS fuzzy_id
+        FROM unresolved n JOIN aliases c USING (postcode)
+        WHERE abs(len(n.word) - len(c.word)) <= 1
+            AND damerau_levenshtein(n.word, c.word) = 1
+        GROUP BY n.ukam_address_id
+        HAVING count(DISTINCT c.unique_id) = 1
+            AND bool_or(n.second_word = c.second_word
+                AND regexp_full_match(c.word, '[A-Z]{{4,}}')
+                AND NOT regexp_matches(c.clean_full_address, '[0-9]'))
+    """)
+
+
 def _lettered_flat_aliases(
     con: duckdb.DuckDBPyConnection,
     source: duckdb.DuckDBPyRelation,
