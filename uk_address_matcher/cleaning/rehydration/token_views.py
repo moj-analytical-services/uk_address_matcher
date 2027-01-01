@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from duckdb import DuckDBPyRelation
+from duckdb import ColumnExpression, ConstantExpression, DuckDBPyRelation, StarExpression
 
 from uk_address_matcher.cleaning.address_vocabulary import _ADDRESS_VOCABULARY as vocab
 from uk_address_matcher.cleaning.steps.token_parsing import (
@@ -42,6 +42,26 @@ def _ensure_clean_full_address_views(
     if "clean_full_address_tokens" not in columns:
         relation = relation.select(f"*, {_clean_full_address_tokens_expression()}")
 
+    return relation
+
+
+def _ensure_premise_aliases(relation: DuckDBPyRelation) -> DuckDBPyRelation:
+    """Expose both names for the same premise evidence on old and new rows."""
+    premise_aliases = (
+        ("address_structure_premise_type", "commercial_premise_type", "VARCHAR"),
+        ("address_structure_premise_id", "commercial_premise_id", "VARCHAR"),
+        ("has_address_structure_premise", "has_commercial_premise", "BOOLEAN"),
+    )
+    for generalized, legacy, data_type in premise_aliases:
+        if generalized not in relation.columns:
+            if legacy in relation.columns:
+                expression = ColumnExpression(legacy).cast(data_type).alias(generalized)
+            else:
+                expression = ConstantExpression(None).cast(data_type).alias(generalized)
+            relation = relation.select(StarExpression(), expression)
+        if legacy not in relation.columns:
+            expression = ColumnExpression(generalized).cast(data_type).alias(legacy)
+            relation = relation.select(StarExpression(), expression)
     return relation
 
 

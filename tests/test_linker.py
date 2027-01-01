@@ -20,6 +20,7 @@ from uk_address_matcher.linking_model.splink_model import (
     _get_model_settings_dict,
     _get_production_model_settings,
     _sanitise_null_comparison_levels,
+    _use_prepared_token_counts,
 )
 from uk_address_matcher.sql_pipeline.match_reasons import MatchReason
 
@@ -71,6 +72,52 @@ def test_inline_histogram_keeps_guards_and_strict_thresholds(
     ] == expected
     plan = duck_con.sql("EXPLAIN (FORMAT JSON) " + vectors).fetchall()[0][1]
     assert plan.lower().count("list_reduce(") == 1
+
+
+def test_prepared_histogram_matches_original_comparison(duck_con):
+    def comparison_sql(settings):
+        histogram = next(
+            c
+            for c in settings["comparisons"]
+            if c["output_column_name"] == "token_rel_freq_arr_hist"
+        )
+        creator = SettingsCreator(link_type="link_only", comparisons=[histogram])
+        return creator.get_settings("duckdb").comparisons[0]._case_statement
+
+    settings = _get_model_settings_dict()
+    original = comparison_sql(settings)
+    _use_prepared_token_counts(settings)
+    compact = comparison_sql(settings)
+    pairs = duck_con.sql("""
+        SELECT id, 'AB1' AS postcode_l, 'AB1' AS postcode_r, eligible AS lk_eligible_r,
+               ['BETA', 'ALPHA', 'ALPHA'] AS clean_full_address_tokens_l,
+               CASE WHEN indexed THEN [0, copies, copies]::UTINYINT[] END
+                   AS ukam_token_counts_l,
+               CASE WHEN copies IS NOT NULL
+                    THEN map([struct_pack(tok := 'ALPHA', rel_freq := frequency)],
+                             [copies::UBIGINT])
+               END AS token_rel_freq_arr_hist_l,
+               CASE WHEN incoming IS NOT NULL
+                    THEN map([struct_pack(tok := token, rel_freq := frequency)],
+                             [incoming::UBIGINT])
+               END AS token_rel_freq_arr_hist_r
+        FROM (VALUES
+            (1, false, true,  'ALPHA', 1,    1,    1e-29::DOUBLE),
+            (2, false, true,  'ALPHA', 2,    3,    1e-9::DOUBLE),
+            (3, false, true,  'ALPHA', 2,    1,    1e-9::DOUBLE),
+            (4, false, true,  'BETA',  2,    1,    1e-9::DOUBLE),
+            (5, false, false, 'ALPHA', 256,  1,    1e-9::DOUBLE),
+            (6, false, false, 'ALPHA', NULL, 1,    1e-9::DOUBLE),
+            (7, false, true,  'ALPHA', 2,    NULL, 1e-9::DOUBLE),
+            (8, true,  true,  'ALPHA', 1,    1,    1e-30::DOUBLE)
+        ) t(id, eligible, indexed, token, copies, incoming, frequency)
+    """)
+    expected = pairs.project(f"id, {original}").order("id").fetchall()
+    stored = pairs.project("""
+        * REPLACE (CASE WHEN ukam_token_counts_l IS NULL THEN token_rel_freq_arr_hist_l
+                        END AS token_rel_freq_arr_hist_l)
+    """)
+    assert stored.project(f"id, {compact}").order("id").fetchall() == expected
 
 
 @pytest.fixture
