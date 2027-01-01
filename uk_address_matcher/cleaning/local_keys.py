@@ -82,15 +82,24 @@ def _lettered_flat_aliases(
     con: duckdb.DuckDBPyConnection,
     source: duckdb.DuckDBPyRelation,
     canonical: duckdb.DuckDBPyRelation,
+    *,
+    missing_postcode: bool = False,
 ) -> duckdb.DuckDBPyRelation:
-    """Expand 23A for comparison only where one local property supports FLAT A 23."""
+    """Expand 23A for comparison only where one property supports FLAT A 23."""
+    keys = "road_1_norm, numeric_token_1, flat_letter"
+    if missing_postcode:
+        eligible = """nullif(trim(postcode), '') IS NULL
+            AND sub_premise_role = 'FLAT' AND sub_premise_identifier = flat_letter"""
+    else:
+        eligible = has_full_postcode("postcode")
+        keys = "postcode, " + keys
     return con.sql(f"""
         WITH compact AS (
             SELECT ukam_address_id, postcode, road_1_norm, numeric_token_1, flat_letter,
                 concat_ws(' ', '{vocab.flat_forms[0]}', flat_letter, numeric_token_1,
                     array_to_string(clean_full_address_tokens[2:], ' ')) AS flat_text
             FROM ({source.sql_query()}) s
-            WHERE {has_full_postcode("postcode")} AND road_1_norm <> ''
+            WHERE {eligible} AND road_1_norm <> ''
                 AND numeric_tokens = [clean_full_address_tokens[1]]
                 AND clean_full_address_tokens[1] = numeric_token_1 || flat_letter
                 AND starts_with(clean_full_address || ' ',
@@ -98,7 +107,7 @@ def _lettered_flat_aliases(
         )
         SELECT s.ukam_address_id, s.flat_text
         FROM compact s JOIN ({canonical.sql_query()}) c
-            USING (postcode, road_1_norm, numeric_token_1, flat_letter)
+            USING ({keys})
         WHERE len(c.numeric_tokens) = 1
         GROUP BY s.ukam_address_id, s.flat_text
         -- Count literal suffix properties too, even when a flat spelling exists.
