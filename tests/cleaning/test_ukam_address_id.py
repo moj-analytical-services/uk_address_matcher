@@ -6,6 +6,7 @@ import uk_address_matcher.cleaning.chunking_strategies as chunking_strategies
 from uk_address_matcher.cleaning.chunking_strategies import (
     clean_data_pre_term_frequencies,
 )
+from uk_address_matcher.cleaning.materialisation import _CanonicalIntermediates
 
 
 def test_duplicate_records_get_unique_ukam_address_id(duck_con):
@@ -347,3 +348,19 @@ def test_single_chunk_skips_hash_partition_materialisation(duck_con):
         (1, "1"),
         (2, "2"),
     ]
+
+
+def test_parquet_chunk_ids_are_contiguous_without_input_staging(duck_con):
+    addresses = duck_con.sql("""
+        SELECT i::VARCHAR AS unique_id, i || ' HIGH STREET' AS address_concat,
+               'SW1A 2AA' AS postcode
+        FROM range(32) AS t(i)
+    """)
+    with _CanonicalIntermediates(duck_con) as storage:
+        with patch.object(storage, "write", wraps=storage.write) as write:
+            cleaned = clean_data_pre_term_frequencies(
+                addresses, duck_con, num_of_chunks=4, _storage=storage
+            )
+        assert write.call_count == 5  # One partitioned input and four cleaned chunks.
+        ids = cleaned.select("ukam_address_id").fetchall()
+        assert [i for (i,) in ids] == list(range(1, 33))

@@ -180,10 +180,21 @@ class _CanonicalIntermediates:
         append: bool = False,
         partition_by: str | None = None,
         order_by: str | None = None,
+        replace_row_id: tuple[str, int] | None = None,
     ) -> DuckDBPyRelation:
+        if replace_row_id is not None:
+            if append or partition_by is not None:
+                raise ValueError("Row numbering requires a single unpartitioned write")
+            column, offset = replace_row_id
+            identifier = _quote_identifier(column)
         if not all(_parquet_preserves_type(kind) for kind in relation.types):
             if name in self._files:
                 raise TypeError("Cannot append incompatible types to Parquet storage")
+            if replace_row_id is not None:
+                relation = relation.project(
+                    f"* REPLACE (CAST({offset} + ROW_NUMBER() OVER () "
+                    f"AS INTEGER) AS {identifier})"
+                )
             if append:
                 relation.insert_into(name)
             else:
@@ -234,9 +245,23 @@ class _CanonicalIntermediates:
                         "Intermediate Parquet schema did not round-trip exactly"
                     )
             files = [*previous, *paths]
+            if replace_row_id is not None and len(files) != 1:
+                raise ValueError("Row numbering requires a single Parquet file")
             stored = self.con.read_parquet(
-                [str(path) for path in files], hive_partitioning=False
-            ).project(", ".join(map(_quote_identifier, relation.columns)))
+                [str(path) for path in files],
+                hive_partitioning=False,
+                file_row_number=replace_row_id is not None,
+            )
+            if replace_row_id is not None:
+                stored = stored.project(
+                    "* EXCLUDE (file_row_number) REPLACE ("
+                    f"CAST({offset} + file_row_number + 1 AS INTEGER) "
+                    f"AS {identifier})"
+                )
+            else:
+                stored = stored.project(
+                    ", ".join(map(_quote_identifier, relation.columns))
+                )
             self.con.execute(
                 f"CREATE {'OR REPLACE ' if append else ''}TEMPORARY VIEW "
                 f"{_quote_identifier(name)} AS {stored.sql_query()}"
