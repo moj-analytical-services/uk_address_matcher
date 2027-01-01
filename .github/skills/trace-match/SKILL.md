@@ -8,7 +8,9 @@ description: "Explain one wrong, missing or surprising UK address match. Trace a
 Start with the input ID, actual decision, expected property ID or expected
 abstention, run and revision. If truth is unknown explain the decision and
 leave correctness open. Use authorised data locally. Keep addresses, IDs and
-private results out of shared output. Use stable aliases A and B.
+private results out of shared output. Sanitise reports and DuckDB rows locally
+before any tool output. Emit only the evidence needed, using stable aliases
+A and B. Never print raw rows, reports or waterfall labels.
 
 ## Reproduce before explaining
 
@@ -26,13 +28,15 @@ private results out of shared output. Use stable aliases A and B.
    connection open, use available helpers locally, for example
 
    ```python
-   report = result._messy_id_report(messy_id, charts_as_text=True)
+   report = result._messy_id_report(
+       messy_id, display_output=False, charts_as_text=True
+   )
    rows = result._splink_results_for_messy_id(messy_id).fetchall()
    ```
 
 4. For unmatched rows skip both helpers above. They can reject any final
    reason other than Splink. Check whether Splink ran, then inspect
-   `result._splink_predictions(ukam_ids=[messy_id]).fetchall()` if retained.
+   `rows = result._splink_predictions(ukam_ids=[messy_id]).fetchall()` if retained.
    Trace missing pairs upstream to the unfiltered retrieval output. For an
    earlier deterministic decision inspect that stage instead.
 

@@ -36,15 +36,21 @@ Do not infer labelling impact from the word "label" in benchmark data.
 | Change | Local checks |
 |---|---|
 | Prose or skill instructions alone | Check links, examples and any changed commands. No matcher pytest. |
-| Isolated change or test | Run affected tests with `uv run --locked pytest <paths-or-node-ids>`. Include a downstream consumer for a changed stage. |
+| Isolated change or test in the normal suite | Run affected tests with `uv run --locked pytest <paths-or-node-ids>`. Include a downstream consumer for a changed stage. |
 | Cleaning, blocking, model, ordering or acceptance | Exercise changed stages with materialised results, old inputs where relevant, and a matching regression. Run normal suite for shared behaviour, defaults or broad effects. |
 | Shared API, schema, dependencies, test infrastructure or unclear reach | `uv run --locked pytest` plus affected specialist suites. Check workflow path filters for shared dependencies. |
 | Benchmark tooling or tests | `uv run --locked pytest -m benchmarking` |
 | Training pipeline or tests | `uv run --locked --group model-training pytest -o addopts="" -m model_training` |
 | Labelling backend, frontend, bundle contract, browser tests or shared changes affecting them | Run the labelling procedure below. |
 
-Normal pytest excludes specialist suites. Check .github/workflows/labelling.yml
-for CI triggers including splink.py, tests/conftest.py and dependency files.
+The default pytest command excludes specialist suites. To target a specialist
+test, start with its suite command. Keep the dependency groups, markers,
+`addopts` overrides and environment variables. Replace the suite path with
+the test path or node ID, or append it if no path is set. For example, run
+`uv run --locked pytest -m benchmarking tests/test_benchmarking_sources.py`.
+
+Check .github/workflows/labelling.yml for CI triggers including splink.py,
+tests/conftest.py and dependency files.
 For shared triggers inspect what changed. If the labeller cannot be affected,
 state why and leave browser coverage to CI. If uncertain, run it locally.
 Reserve Chromium for labelling impact or an explicit all-suite run.
