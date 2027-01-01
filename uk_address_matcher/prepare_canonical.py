@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import shutil
@@ -8,12 +7,18 @@ import warnings
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING
 from uuid import uuid4
 
+import duckdb
 from duckdb import IOException
 
 from uk_address_matcher._typing import PrepareCanonicalInput
+from uk_address_matcher.cleaning.checkpoints import (
+    _CHECKPOINT_DIR,
+    MANIFEST_FILENAME,
+    _PreparationCheckpoints,
+    _sha256_file as _sha256_file,
+)
 from uk_address_matcher.cleaning.materialisation import (
     _CanonicalIntermediates,
     _input_has_collation,
@@ -55,9 +60,6 @@ from uk_address_matcher.memory_profiles import (
 from uk_address_matcher.run_modes import RunMode, _run_profile, _RunProfile
 from uk_address_matcher.sql_pipeline.helpers import _register_input_relation_once
 
-if TYPE_CHECKING:
-    import duckdb
-
 logger = logging.getLogger("uk_address_matcher")
 
 PREPARED_ADDRESSES_FILENAME = "ukam_canonical_addresses.parquet"
@@ -68,7 +70,6 @@ PREPARED_MINHASH_INDEX_FILENAME = "ukam_minhash_index.parquet"
 PREPARED_MINHASH_WORDS_FILENAME = "ukam_minhash_words.parquet"
 ROADLIKE_PLACES_FILENAME = "roadlike_places.parquet"
 DISTRICT_ENDINGS_FILENAME = "ukam_district_endings.parquet"
-MANIFEST_FILENAME = "ukam_manifest.json"
 CHUNK_FILE_INDEX_DIGITS = 5
 MAX_CHUNK_COUNT = (10**CHUNK_FILE_INDEX_DIGITS) - 1
 
@@ -81,6 +82,7 @@ _LEGACY_MINHASH_FILES = (PREPARED_MINHASH_INDEX_FILENAME, PREPARED_MINHASH_WORDS
 
 # All files managed by the preparation step (parquets + manifest + temps)
 _MANAGED_FILES = [
+    _CHECKPOINT_DIR,
     PREPARED_ADDRESSES_FILENAME,
     PREPARED_ADDRESSES_CHUNK_DIRNAME,
     *REQUIRED_FILES,
@@ -207,7 +209,8 @@ def _write_parquet_artefact(
         c for c in settings.sort_columns if c in columns
     )
     order_clause = (" ORDER BY " + ", ".join(order_terms)) if order_terms else ""
-    escaped_path = _escape_sql_string(str(path))
+    pending = path.with_name(f".{path.name}.tmp") if isinstance(path, Path) else None
+    escaped_path = _escape_sql_string(str(pending or path))
     original_threads = None
     if settings.max_threads is not None:
         original_threads = int(
@@ -226,6 +229,8 @@ def _write_parquet_artefact(
             f"COMPRESSION_LEVEL {settings.compression_level}, "
             f"ROW_GROUP_SIZE {settings.row_group_size})"
         ).fetchall()
+        if pending is not None:
+            pending.replace(path)
     finally:
         if original_threads is not None:
             con.execute("SET threads = ?", [original_threads]).fetchall()
@@ -246,9 +251,8 @@ def _coerce_prepare_input_to_relation(
     con: duckdb.DuckDBPyConnection,
 ) -> duckdb.DuckDBPyRelation:
     """Coerce supported canonical input types into a DuckDB relation."""
-    import duckdb as _duckdb
 
-    if isinstance(data, _duckdb.DuckDBPyRelation):
+    if isinstance(data, duckdb.DuckDBPyRelation):
         rel = _register_input_relation_once(data, con=con, role="prepare_canonical")
         return normalise_and_validate_raw_canonical(rel)
 
@@ -572,19 +576,12 @@ def _load_prepared_canonical_data_remote(
     )
 
 
-def _sha256_file(path: Path) -> str:
-    """Return the hex SHA-256 digest of a file."""
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(8192), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
 def _clear_stale_artefacts(folder: Path) -> None:
     """Remove all known artefacts and temp files from a previous run."""
     for name in _MANAGED_FILES:
         p = folder / name
+        if name.endswith(".parquet"):
+            p.with_name(f".{name}.tmp").unlink(missing_ok=True)
         if p.exists():
             if p.is_dir():
                 shutil.rmtree(p)
@@ -712,6 +709,14 @@ def prepare_canonical_folder(
     - `ukam_hybrid/` — gram dictionary and prefix and MinHash postings (medium and high)
     - `ukam_manifest.json` — provenance metadata (version, row counts, hashes)
 
+    Local runs checkpoint completed stages in `ukam_manifest.json`. After an
+    interruption, repeat the call with the same data, output folder and feature
+    settings, leaving `overwrite=False`. You can change the memory profile or
+    cleaning chunk count. A retry verifies the input and saved files, then builds
+    missing or stale artefacts. Compatible updates within a UKAM major version
+    can reuse these checkpoints. Older folders without checkpoints require a
+    fresh build. Use one writer per folder and wait for completion before matching.
+
     The prepared-data loader reconstructs adjacent tokens and local-key text
     from the compact canonical Parquet.
 
@@ -747,8 +752,8 @@ def prepare_canonical_folder(
             `ukam_canonical_addresses_chunks/`.
         derive_distinguishing_wrt_adjacent_records: Whether to derive canonical
             leading tokens that distinguish suffix-similar nearby records.
-        overwrite: Whether to overwrite existing files in the folder. Local
-            writes remove known artefacts first. Remote writes replace the
+        overwrite: Set to True to discard local checkpoints and rebuild from
+            scratch. Remote writes with this option replace the
             objects being published and do not delete other objects. Do not
             match against a folder while it is being overwritten.
         add_debug_features: Retain additional canonical fields used for
@@ -763,8 +768,11 @@ def prepare_canonical_folder(
             progress output.
 
     Raises:
-        FileExistsError: If the output folder already contains prepared files
-            and `overwrite` is `False`.
+        FileExistsError: If the folder is already complete and up to date,
+            or contains prepared files without a supported checkpoint, and
+            `overwrite` is `False`.
+        ValueError: If the input, settings or UKAM major version have changed
+            since the checkpoint was written.
     """
     resolved_profile = _resolve_memory_profile(con, memory_profile)
     resolved_chunks = (
@@ -851,6 +859,28 @@ def _prepare_canonical_folder(
         canonical_drop_columns.extend(DEBUG_ONLY_CANONICAL_COLUMNS)
     canonical_drop_columns = tuple(canonical_drop_columns)
 
+    outputs = {
+        "term_frequencies": [PREPARED_TERM_FREQUENCIES_FILENAME],
+        "inverted_index": [PREPARED_INVERTED_INDEX_FILENAME],
+        "canonical_addresses": (
+            [PREPARED_ADDRESSES_FILENAME]
+            if output_chunk_count == 1
+            else [
+                f"{PREPARED_ADDRESSES_CHUNK_DIRNAME}/"
+                f"{_chunk_file_name(i, output_chunk_count)}"
+                for i in range(output_chunk_count)
+            ]
+        ),
+    }
+    if profile.postcode_features:
+        outputs["roadlike_places"] = [ROADLIKE_PLACES_FILENAME]
+        outputs["district_endings"] = [DISTRICT_ENDINGS_FILENAME]
+    if profile.hybrid_retrieval:
+        outputs["hybrid"] = []  # The hybrid writer chooses its generation and shards.
+
+    row_counts = {"canonical_output_chunks": output_chunk_count}
+    preparation_options = {"add_debug_features": add_debug_features, **profile.manifest}
+    checkpoints = None
     if output_is_remote:
         assert output_folder_uri is not None
         if not overwrite and _remote_output_exists(output_folder_uri, con=con):
@@ -860,339 +890,287 @@ def _prepare_canonical_folder(
             )
     else:
         assert output_folder_path is not None
-        if output_folder_path.exists() and not overwrite:
-            existing = [
-                f
-                for f in (
-                    *REQUIRED_FILES,
-                    DISTRICT_ENDINGS_FILENAME,
-                    *_LEGACY_MINHASH_FILES,
-                    _HYBRID_DIRNAME,
-                )
-                if (output_folder_path / f).exists()
-            ]
-            if _resolve_canonical_parquet_paths(output_folder_path):
-                existing.append("canonical_addresses")
-            if existing:
-                raise FileExistsError(
-                    f"Output folder '{output_folder_path}' already contains prepared "
-                    f"files: {existing}. Set overwrite=True to replace them."
-                )
-
         output_folder_path.mkdir(parents=True, exist_ok=True)
-
         if overwrite:
             _clear_stale_artefacts(output_folder_path)
-
-    # Derive artefacts / cleaned canonical data for export
-    logger.debug("Cleaning canonical addresses before term-frequency derivation")
-    owned_chunks: dict[str, int] = {}
-    preclean_drop_columns = (
-        (
-            "original_address_concat",
-            "numeric_role_keys",
-            "numeric_broad_roles",
-            "address_tokens",
+        elif (output_folder_path / MANIFEST_FILENAME).exists():
+            logger.info(
+                "Found an existing canonical folder at '%s'. Checking %s.",
+                output_folder_path,
+                MANIFEST_FILENAME,
+            )
+        elif any(
+            (output_folder_path / name).exists()
+            for name in _MANAGED_FILES
+            if not name.endswith(".tmp")
+        ):
+            raise FileExistsError(
+                "Prepared files without a manifest cannot be resumed. "
+                "Use a new folder or overwrite=True to rebuild."
+            )
+        existing = {
+            p.relative_to(output_folder_path).as_posix()
+            for p in _resolve_canonical_parquet_paths(output_folder_path)
+        }
+        if existing.difference(outputs["canonical_addresses"]):
+            raise FileExistsError(
+                "Unexpected canonical files. Rebuild with overwrite=True."
+            )
+        preparation_options.update(
+            output_chunk_count=output_chunk_count,
+            derive_distinguishing_wrt_adjacent_records=derive_distinguishing_wrt_adjacent_records,
         )
-        if not add_debug_features
-        else ()
-    )
-    precleaned = clean_data_pre_term_frequencies(
-        data,
-        con=con,
-        num_of_chunks=num_of_chunks,
-        _drop_columns=preclean_drop_columns,
-        _owned_chunks=owned_chunks,
-        show_progress=progress_mode,
-        _storage=_storage,
-    )
-    logger.debug("Deriving term frequencies from pre-cleaned canonical data")
-    tf_table = _derive_term_frequencies_from_precleaned(precleaned, con)
+        checkpoints = _PreparationCheckpoints(
+            output_folder_path,
+            con,
+            _build_manifest(
+                created_with_duckdb_version=duckdb.__version__,
+                files_meta={},
+                row_counts=row_counts,
+                preparation_options=preparation_options,
+            ),
+            data,
+            profile,
+            outputs,
+        )
+        if not checkpoints.pending:
+            checkpoints.finish()
+            return
 
-    logger.debug("Applying term frequencies to canonical addresses")
-    df_clean = prepare_data_for_matching(
-        precleaned,
-        con=con,
-        num_of_chunks=num_of_chunks,
-        term_frequency_lookup=tf_table,
-        derive_distinguishing_wrt_adjacent_records=(
-            derive_distinguishing_wrt_adjacent_records
-        ),
-        dataset_role="canonical",
-        _precleaned_addresses=True,
-        _drop_columns=canonical_drop_columns,
-        _owned_chunks=owned_chunks,
-        _profile=profile,
-        show_progress=progress_mode,
-        _storage=_storage,
+    pending = checkpoints.pending if checkpoints else set(outputs)
+    artefact_columns: dict[str, list[str]] = {}
+    artefact_paths: list[str] = []
+    remote_tables: dict[
+        str, tuple[duckdb.DuckDBPyRelation, _ParquetArtefactSettings]
+    ] = {}
+
+    def reuse(stage: str) -> duckdb.DuckDBPyRelation | None:
+        return checkpoints.read(stage) if checkpoints else None
+
+    def export(
+        stage: str,
+        relation: duckdb.DuckDBPyRelation,
+        settings: _ParquetArtefactSettings = _STANDARD_PARQUET_SETTINGS,
+    ) -> None:
+        row_counts[stage] = relation.count("*").fetchall()[0][0]
+        (name,) = outputs[stage]
+        if checkpoints:
+            path = checkpoints.folder / name
+            _write_parquet_artefact(con, relation, path, settings=settings)
+            checkpoints.record(stage, [path])
+        else:
+            remote_tables[name] = (relation, settings)
+
+    # The compact canonical file retains the tokens needed to repair lookups.
+    stored = reuse("canonical_addresses")
+    df_clean = (
+        _ensure_clean_full_address_views(stored)
+        if stored is not None
+        else reuse("cleaned")
     )
-    pre_artefact_drop_columns = tuple(
-        column for column in canonical_drop_columns if column in df_clean.columns
-    )
-    if pre_artefact_drop_columns:
-        df_clean = df_clean.select(f"* EXCLUDE ({', '.join(pre_artefact_drop_columns)})")
-    logger.debug("Building inverted index")
-    inverted_index = derive_inverted_index(
-        df_clean,
-        con=con,
-        num_of_chunks=num_of_chunks,
-        strategies=_physical_indexes(profile),
-        show_progress=progress_mode,
-        _storage=_storage,
-    )
-    base_inverted_index_rows = inverted_index.count("*").fetchall()[0][0]
-    roadlike_places = district_endings = None
-    if profile.postcode_features:
-        (
-            roadlike_places,
-            local_features,
-            updated_inverted_index,
-            district_endings,
-        ) = _derive_postcode_features(
+    owned_chunks: dict[str, int] = {}
+    if df_clean is None:
+        precleaned = reuse("precleaned")
+        if precleaned is None:
+            preclean_drop_columns = (
+                (
+                    "original_address_concat",
+                    "numeric_role_keys",
+                    "numeric_broad_roles",
+                    "address_tokens",
+                )
+                if not add_debug_features
+                else ()
+            )
+            precleaned = clean_data_pre_term_frequencies(
+                data,
+                con=con,
+                num_of_chunks=num_of_chunks,
+                _drop_columns=preclean_drop_columns,
+                _owned_chunks=owned_chunks,
+                show_progress=progress_mode,
+                _storage=_storage,
+            )
+            if checkpoints:
+                checkpoints.snapshot("precleaned", _storage, list(owned_chunks))
+        else:
+            # The finishing step uses the table name to release the source.
+            name = f"__ukam_chunked_addresses_{uuid4().hex}"
+            con.register(name, precleaned)
+            if _storage is not None:
+                _storage.retain_view(name)
+            precleaned = con.table(name)
+    if "term_frequencies" in pending:
+        tf_table = _derive_term_frequencies_from_precleaned(
+            precleaned if df_clean is None else df_clean, con
+        )
+        export("term_frequencies", tf_table)
+    elif df_clean is None:
+        tf_table = reuse("term_frequencies")
+
+    if df_clean is None:
+        df_clean = prepare_data_for_matching(
+            precleaned,
+            con=con,
+            num_of_chunks=num_of_chunks,
+            term_frequency_lookup=tf_table,
+            derive_distinguishing_wrt_adjacent_records=(
+                derive_distinguishing_wrt_adjacent_records
+            ),
+            dataset_role="canonical",
+            _precleaned_addresses=True,
+            _drop_columns=canonical_drop_columns,
+            _owned_chunks=owned_chunks,
+            _profile=profile,
+            show_progress=progress_mode,
+            _storage=_storage,
+        )
+        if checkpoints:
+            checkpoints.snapshot("cleaned", _storage, [df_clean.alias])
+    if stored is None:
+        pre_artefact_drop_columns = tuple(
+            column for column in canonical_drop_columns if column in df_clean.columns
+        )
+        if pre_artefact_drop_columns:
+            df_clean = df_clean.select(
+                f"* EXCLUDE ({', '.join(pre_artefact_drop_columns)})"
+            )
+
+    base_index = None
+    if "inverted_index" in pending:
+        base_index = reuse("base_index")
+        if base_index is None:
+            base_index = derive_inverted_index(
+                df_clean,
+                con=con,
+                num_of_chunks=num_of_chunks,
+                strategies=_physical_indexes(profile),
+                show_progress=progress_mode,
+                _storage=_storage,
+            )
+            if checkpoints and profile.postcode_features:
+                checkpoints.snapshot("base_index", _storage, [base_index.alias])
+    inverted_index = base_index
+    if profile.postcode_features and pending.intersection(
+        {"canonical_addresses", "inverted_index", "roadlike_places", "district_endings"}
+    ):
+        roads, local_features, updated_index, endings = _derive_postcode_features(
             df_clean,
             con,
-            include_local_keys=True,
-            singleton_trigram_index=inverted_index,
+            include_local_keys=stored is None,
+            include_road_catalogue="roadlike_places" in pending,
+            include_district_endings="district_endings" in pending,
+            singleton_trigram_index=base_index,
             num_of_chunks=num_of_chunks,
             show_progress=progress_mode,
             _storage=_storage,
         )
-        if updated_inverted_index is not None:
-            inverted_index = updated_inverted_index
-        road_features = _add_canonical_road_blocking_keys(
-            df_clean,
-            con,
-            num_of_chunks=num_of_chunks,
-            roadlike_places=roadlike_places,
-            _stored_unique_address_ids=True,
-            _storage=_storage,
-        )
-        df_clean = _attach_canonical_features(
-            df_clean,
-            con,
-            local_features.alias,
-            road_features=road_features,
-            batch_rows=memory_profile_settings.attach_batch_rows,
-            _storage=_storage,
-        )
-    canonical_output_relation = df_clean
-    canonical_storage_relation = _canonical_storage_relation(canonical_output_relation)
-    canonical_storage_columns = [
-        column
-        for column in canonical_storage_relation.columns
-        if column not in canonical_drop_columns
-    ]
-    addr_count = df_clean.count("*").fetchall()[0][0]
-
-    # Write parquet files
-    tf_path = artefact_path(PREPARED_TERM_FREQUENCIES_FILENAME)
-    idx_path = artefact_path(PREPARED_INVERTED_INDEX_FILENAME)
-    roadlike_places_path = artefact_path(ROADLIKE_PLACES_FILENAME)
-    district_endings_path = artefact_path(DISTRICT_ENDINGS_FILENAME)
-
-    _write_parquet_artefact(con, tf_table, tf_path)
-    _write_parquet_artefact(
-        con,
-        inverted_index,
-        idx_path,
-        settings=_INVERTED_INDEX_PARQUET_SETTINGS,
-    )
-    if roadlike_places is not None:
-        _write_parquet_artefact(con, roadlike_places, roadlike_places_path)
-    if district_endings is not None:
-        _write_parquet_artefact(con, district_endings, district_endings_path)
-
-    canonical_parquet_settings = replace(
-        _CANONICAL_PARQUET_SETTINGS,
-        max_threads=memory_profile_settings.export_max_threads,
-    )
-
-    canonical_paths: list[str | Path]
-    chunk_output_location: str | Path | None = None
-    if output_chunk_count == 1:
-        addr_path = artefact_path(PREPARED_ADDRESSES_FILENAME)
-        _write_parquet_artefact(
-            con,
-            canonical_storage_relation,
-            addr_path,
-            settings=canonical_parquet_settings,
-            drop_columns=canonical_drop_columns,
-        )
-        canonical_paths = [addr_path]
-    else:
-        chunk_dir = artefact_path(PREPARED_ADDRESSES_CHUNK_DIRNAME)
-        chunk_output_location = chunk_dir
-        if not output_is_remote:
-            Path(chunk_dir).mkdir(parents=True, exist_ok=True)
-
-        output_chunk_size = (addr_count + output_chunk_count - 1) // output_chunk_count
-        canonical_paths = []
-        for chunk_index in range(output_chunk_count):
-            first_id = chunk_index * output_chunk_size + 1
-            last_id = min(
-                (chunk_index + 1) * output_chunk_size,
-                addr_count,
+        if roads is not None:
+            export("roadlike_places", roads)
+        if endings is not None:
+            export("district_endings", endings)
+        if updated_index is not None:
+            inverted_index = updated_index
+        if base_index is not None:
+            row_counts[TRIGRAM_SINGLETON_DISTRICT_INDEX.name] = (
+                inverted_index.count("*").fetchall()[0][0]
+                - base_index.count("*").fetchall()[0][0]
             )
-            chunk_query = con.sql(f"""
-                SELECT *
-                FROM ({canonical_storage_relation.sql_query()}) AS canonical
-                WHERE canonical.ukam_address_id BETWEEN {first_id} AND {last_id}
-            """)
-            filename = _chunk_file_name(chunk_index, output_chunk_count)
-            chunk_path = artefact_path(f"{PREPARED_ADDRESSES_CHUNK_DIRNAME}/{filename}")
+    if inverted_index is not None:
+        export("inverted_index", inverted_index, _INVERTED_INDEX_PARQUET_SETTINGS)
+
+    canonical_paths = [
+        str(artefact_path(name)) for name in outputs["canonical_addresses"]
+    ]
+    if stored is None:
+        addr_count = df_clean.count("*").fetchall()[0][0]
+        row_counts["canonical_addresses"] = addr_count
+        if profile.postcode_features:
+            road_features = _add_canonical_road_blocking_keys(
+                df_clean,
+                con,
+                num_of_chunks=num_of_chunks,
+                roadlike_places=roads if roads is not None else reuse("roadlike_places"),
+                _stored_unique_address_ids=True,
+                _storage=_storage,
+            )
+            df_clean = _attach_canonical_features(
+                df_clean,
+                con,
+                local_features.alias,
+                road_features=road_features,
+                batch_rows=memory_profile_settings.attach_batch_rows,
+                _storage=_storage,
+            )
+        canonical = _canonical_storage_relation(df_clean)
+        # Object stores still publish only after feature computation finishes.
+        for name, (relation, settings) in remote_tables.items():
+            path = artefact_path(name)
+            _write_parquet_artefact(con, relation, path, settings=settings)
+            artefact_columns[name] = relation.columns
+            artefact_paths.append(str(path))
+        settings = replace(
+            _CANONICAL_PARQUET_SETTINGS,
+            max_threads=memory_profile_settings.export_max_threads,
+        )
+        if output_folder_path is not None and output_chunk_count > 1:
+            (output_folder_path / PREPARED_ADDRESSES_CHUNK_DIRNAME).mkdir(exist_ok=True)
+        chunk_size = (addr_count + output_chunk_count - 1) // output_chunk_count
+        for i, name in enumerate(outputs["canonical_addresses"]):
+            chunk = canonical
+            if output_chunk_count > 1:
+                first_id = i * chunk_size + 1
+                last_id = min((i + 1) * chunk_size, addr_count)
+                chunk = con.sql(f"""
+                    SELECT * FROM ({canonical.sql_query()}) AS canonical
+                    WHERE canonical.ukam_address_id BETWEEN {first_id} AND {last_id}
+                """)
             _write_parquet_artefact(
                 con,
-                chunk_query,
-                chunk_path,
-                settings=canonical_parquet_settings,
+                chunk,
+                artefact_path(name),
+                settings=settings,
                 drop_columns=canonical_drop_columns,
             )
-            chunk_count = last_id - first_id + 1
-            canonical_paths.append(chunk_path)
-            logger.debug(
-                "Wrote canonical output chunk %d/%d to '%s' (%d rows)",
-                chunk_index + 1,
-                output_chunk_count,
-                chunk_path,
-                chunk_count,
-            )
+            artefact_columns[name] = [
+                c for c in canonical.columns if c not in canonical_drop_columns
+            ]
+        if checkpoints:
+            checkpoints.record("canonical_addresses", [Path(p) for p in canonical_paths])
+        artefact_paths.extend(canonical_paths)
 
-    # Compute row counts once (avoids repeated full scans)
-    tf_count = tf_table.count("*").fetchall()[0][0]
-    idx_count = inverted_index.count("*").fetchall()[0][0]
-
-    logger.debug(
-        "Wrote artefacts to '%s': %d addresses, %d term frequencies, %d index rows",
-        output_folder,
-        addr_count,
-        tf_count,
-        idx_count,
-    )
-
-    if output_chunk_count > 1:
-        logger.debug(
-            "Wrote %d canonical output chunks to '%s'",
-            output_chunk_count,
-            chunk_output_location,
-        )
-
-    artefact_columns: dict[str, list[str]] = {
-        PREPARED_TERM_FREQUENCIES_FILENAME: tf_table.columns,
-        PREPARED_INVERTED_INDEX_FILENAME: inverted_index.columns,
-    }
-    if roadlike_places is not None:
-        artefact_columns[ROADLIKE_PLACES_FILENAME] = roadlike_places.columns
-    for canonical_path in canonical_paths:
-        relative_name = (
-            relative_remote_path(output_folder_uri, str(canonical_path))
-            if output_is_remote
-            else str(Path(canonical_path).relative_to(output_folder_path))
-        )
-        artefact_columns[relative_name] = [
-            c for c in canonical_storage_columns if c not in canonical_drop_columns
-        ]
-
-    manifest_row_counts = {
-        "canonical_addresses": addr_count,
-        "term_frequencies": tf_count,
-        "inverted_index": idx_count,
-        "canonical_output_chunks": output_chunk_count,
-    }
-    preparation_options = {"add_debug_features": add_debug_features, **profile.manifest}
-    artefact_paths: list[str | Path] = [
-        *canonical_paths,
-        tf_path,
-        idx_path,
-    ]
-    if district_endings is not None:
-        artefact_paths.append(district_endings_path)
-        artefact_columns[DISTRICT_ENDINGS_FILENAME] = district_endings.columns
-        manifest_row_counts["district_endings"] = district_endings.count("*").fetchall()[
-            0
-        ][0]
-        manifest_row_counts[TRIGRAM_SINGLETON_DISTRICT_INDEX.name] = (
-            idx_count - base_inverted_index_rows
-        )
-    if roadlike_places is not None:
-        roadlike_count = roadlike_places.count("*").fetchall()[0][0]
-        manifest_row_counts["roadlike_places"] = roadlike_count
-        artefact_paths.append(roadlike_places_path)
     hybrid = None
-    if profile.hybrid_retrieval:
+    if "hybrid" in pending:
         logger.info("Building canonical character retrieval indexes (%s)", profile.mode)
         hybrid, hybrid_paths = _write_hybrid_sidecar(
             con,
-            [str(path) for path in canonical_paths],
+            canonical_paths,
             output_folder,
             config=_profile_hybrid_config(profile),
         )
-        artefact_paths.extend(hybrid_paths)
+        if checkpoints:
+            hybrid["snapshot_sha256"] = {
+                name: checkpoints.files[name]["sha256"]
+                for name in outputs["canonical_addresses"]
+            }
+            checkpoints.manifest["hybrid"] = hybrid
+            checkpoints.record("hybrid", [Path(p) for p in hybrid_paths])
+        else:
+            artefact_paths.extend(map(str, hybrid_paths))
 
-    if output_is_remote:
+    if checkpoints:
+        checkpoints.finish()
+    else:
         _write_manifest_remote(
             output_folder_uri,
             con=con,
-            artefact_paths=[str(path) for path in artefact_paths],
+            artefact_paths=artefact_paths,
             artefact_columns=artefact_columns,
-            row_counts=manifest_row_counts,
+            row_counts=row_counts,
             preparation_options=preparation_options,
             hybrid=hybrid,
         )
-    else:
-        _write_manifest_local(
-            output_folder_path,
-            con=con,
-            artefact_paths=[Path(path) for path in artefact_paths],
-            artefact_columns=artefact_columns,
-            row_counts=manifest_row_counts,
-            preparation_options=preparation_options,
-            hybrid=hybrid,
-        )
-
     logger.info("Prepared canonical artefacts written to '%s'", output_folder)
-
-
-def _write_manifest_local(
-    folder: Path,
-    *,
-    con: duckdb.DuckDBPyConnection,
-    artefact_paths: list[Path],
-    artefact_columns: dict[str, list[str]],
-    row_counts: dict[str, int],
-    preparation_options: dict[str, object],
-    hybrid: dict[str, object] | None = None,
-) -> None:
-    """Write a JSON manifest recording provenance information.
-
-    The manifest is written atomically via a temp file to guard against
-    truncation if the process is interrupted.
-    """
-    import duckdb as _duckdb
-
-    files_meta = {}
-    for p in artefact_paths:
-        name = str(p.relative_to(folder))
-        stat = p.stat()
-        files_meta[name] = {
-            "size_bytes": stat.st_size,
-            "sha256": _sha256_file(p),
-            "columns": artefact_columns.get(name, []),
-        }
-
-    manifest = _build_manifest(
-        created_with_duckdb_version=_duckdb.__version__,
-        files_meta=files_meta,
-        row_counts=row_counts,
-        preparation_options=preparation_options,
-        hybrid=hybrid,
-    )
-
-    # Atomic write: write to a temp file then replace
-    tmp = folder / f"{MANIFEST_FILENAME}.tmp"
-    tmp.write_text(json.dumps(manifest, indent=2))
-    tmp.replace(folder / MANIFEST_FILENAME)
-
-    logger.debug("Manifest written to '%s'", folder / MANIFEST_FILENAME)
 
 
 def _write_manifest_remote(
@@ -1206,7 +1184,6 @@ def _write_manifest_remote(
     hybrid: dict[str, object] | None = None,
 ) -> None:
     """Write a JSON manifest to a remote folder via DuckDB COPY."""
-    import duckdb as _duckdb
 
     files_meta = {}
     for path in artefact_paths:
@@ -1218,7 +1195,7 @@ def _write_manifest_remote(
         }
 
     manifest = _build_manifest(
-        created_with_duckdb_version=_duckdb.__version__,
+        created_with_duckdb_version=duckdb.__version__,
         files_meta=files_meta,
         row_counts=row_counts,
         preparation_options=preparation_options,
@@ -1291,6 +1268,22 @@ def _check_manifest(folder: Path, manifest: dict[str, object] | None = None) -> 
             )
             return
 
+    if "checkpoint_version" in manifest:
+        if manifest.get("status") != "complete":
+            raise ValueError(
+                "Canonical preparation is incomplete. Re-run prepare_canonical_folder() "
+                "with the same input and folder to resume."
+            )
+        actual = [
+            path.relative_to(folder).as_posix()
+            for path in _resolve_canonical_parquet_paths(folder)
+        ]
+        stages = manifest.get("stages")
+        if not isinstance(stages, dict) or stages.get("canonical_addresses") != actual:
+            raise ValueError(
+                "Canonical files differ from the manifest. Re-run "
+                "prepare_canonical_folder() to repair the folder."
+            )
     prepared_version = manifest.get("ukam_version")
     if prepared_version and prepared_version != __version__:
         warnings.warn(
