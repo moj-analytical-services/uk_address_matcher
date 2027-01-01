@@ -757,6 +757,30 @@ def _shortlist_sql(hits: str, queries: str, aliases: str, config: _HybridConfig)
     """
 
 
+def _missing_postcode_unit_hits(
+    source: DuckDBPyRelation, canonical: DuckDBPyRelation
+) -> str | None:
+    """Find properties by an explicit unit on the same numbered road."""
+    keys = (
+        "road_1_norm",
+        "numeric_token_1",
+        "sub_premise_role",
+        "sub_premise_identifier",
+    )
+    if "postcode" not in source.columns or not set(keys).issubset(
+        set(source.columns).intersection(canonical.columns)
+    ):
+        return None
+    return f"""
+        SELECT DISTINCT s.ukam_address_id AS q, c.unique_id AS u, true AS unit_hit
+        FROM ({source.sql_query()}) s
+        JOIN ({canonical.sql_query()}) c USING ({", ".join(keys)})
+        WHERE nullif(trim(s.postcode), '') IS NULL
+          AND s.road_1_norm <> '' AND s.numeric_token_1 <> ''
+          AND s.sub_premise_role <> '' AND s.sub_premise_identifier <> ''
+    """
+
+
 def _hybrid_new_blocked_pairs(
     con: DuckDBPyConnection,
     source: DuckDBPyRelation,
@@ -775,6 +799,7 @@ def _hybrid_new_blocked_pairs(
         _materialise_relation(con, con.sql(sql), name, temporary=True)
         return name
 
+    unit_hits = _missing_postcode_unit_hits(source, canonical)
     source = source.project(f"ukam_address_id AS id, {_COMPACT_ADDRESS} AS t")
     queries = materialise(
         "queries",
@@ -788,7 +813,11 @@ def _hybrid_new_blocked_pairs(
         "ukam_address_id AS aid, unique_id AS u, clean_full_address_tokens"
     )
     canonical_sql = f"({projected.sql_query()})"
-    hits = materialise("hits", f"SELECT 0::BIGINT AS q, u FROM {canonical_sql} LIMIT 0")
+    hits = materialise(
+        "hits",
+        unit_hits
+        or f"SELECT 0::BIGINT AS q, u, false AS unit_hit FROM {canonical_sql} LIMIT 0",
+    )
     size = con.table(queries).count("*").fetchall()[0][0]
     for channel, index, cap in (
         ("prefix", sidecar.prefix, config.prefix_cap),
@@ -816,7 +845,7 @@ def _hybrid_new_blocked_pairs(
         con.execute(f"""
             INSERT INTO {hits}
             WITH keys AS (SELECT unnest(ks) AS k, ids FROM {postings})
-            SELECT DISTINCT id AS q, unnest(ids) AS u
+            SELECT DISTINCT id AS q, unnest(ids) AS u, false AS unit_hit
             FROM keys JOIN {probes} USING (k)
         """).fetchall()
     aliases = materialise(
@@ -835,11 +864,18 @@ def _hybrid_new_blocked_pairs(
             FROM ({known_pairs.sql_query()}) b JOIN {aliases} c
                 ON c.aid = try_cast(split_part(join_key_l, '-__-', 2) AS BIGINT)
         )
-        SELECT DISTINCT q, u FROM {hits} ANTI JOIN known USING (q, u)
+        SELECT DISTINCT q, u, unit_hit FROM {hits} ANTI JOIN known USING (q, u)
     """,
     )
+    # Exact unit hits do not consume the prefix and MinHash shortlist budget.
+    text_hits = f"(SELECT q, u FROM {novel} WHERE NOT unit_hit)"
     return con.sql(f"""
+        WITH properties AS (
+            SELECT q, u FROM ({_shortlist_sql(text_hits, queries, aliases, config)})
+            UNION
+            SELECT q, u FROM {novel} WHERE unit_hit
+        )
         SELECT '99'::VARCHAR AS match_key,
             'c_-__-' || aid::VARCHAR AS join_key_l, 'm_-__-' || q::VARCHAR AS join_key_r
-        FROM ({_shortlist_sql(novel, queries, aliases, config)}) JOIN {aliases} USING (u)
+        FROM properties JOIN {aliases} USING (u)
     """)

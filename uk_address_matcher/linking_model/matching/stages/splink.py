@@ -455,6 +455,18 @@ class SplinkStage(MatchingStage):
                     source_context,
                     self._improve_threshold_match_weight,
                 )
+                if (
+                    self._hybrid_sidecar is not None
+                    and flat_aliases is not None
+                    and {"sub_premise_role", "sub_premise_identifier"} <= shared_columns
+                ):
+                    # Without a postcode the alternate spelling is evidence for
+                    # contextual review only. Keep the original Splink comparison.
+                    flat_aliases = flat_aliases.union(
+                        _lettered_flat_aliases(
+                            con, df_unmatched, df_canonical, missing_postcode=True
+                        )
+                    )
                 accepted = _apply_contextual_acceptance(
                     con,
                     best,

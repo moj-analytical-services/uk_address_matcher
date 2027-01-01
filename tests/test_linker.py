@@ -292,6 +292,37 @@ def test_lettered_flat_aliases_require_one_property_on_the_same_road(duck_con):
     assert aliases.fetchall() == [(1, "FLAT A 23 SAMPLE ROAD")]
 
 
+def test_unpostcoded_flat_comparison_requires_unique_support_across_postcodes(duck_con):
+    source = duck_con.sql("""
+        SELECT *, 'A' AS flat_letter, '23' AS numeric_token_1, ['23A'] AS numeric_tokens,
+            '23A ' || road_1_norm AS clean_full_address,
+            string_split(clean_full_address, ' ') AS clean_full_address_tokens
+        FROM (VALUES
+            (1, NULL, 'SAMPLE ROAD', 'FLAT', 'A'),
+            (2, '', 'OTHER ROAD', 'FLAT', 'A'),
+            (3, NULL, 'SAMPLE ROAD', 'BUSINESS_UNIT', 'A'),
+            (4, 'ZZ1', 'SAMPLE ROAD', 'FLAT', 'A'),
+            (5, NULL, 'SAMPLE ROAD', 'FLAT', 'B'),
+            (6, NULL, 'LAST ROAD', 'FLAT', 'A')
+        ) s(ukam_address_id, postcode, road_1_norm, sub_premise_role,
+            sub_premise_identifier)
+    """)
+    canonical = duck_con.sql("""
+        SELECT *, 'A' AS flat_letter, '23' AS numeric_token_1, ['23'] AS numeric_tokens,
+            string_split(address, ' ') AS clean_full_address_tokens
+        FROM (VALUES
+            (11, 'ZZ1 1AA', 'SAMPLE ROAD', 'FLAT A 23 SAMPLE ROAD'),
+            (11, 'ZZ1 1AA', 'SAMPLE ROAD', '23A SAMPLE ROAD'),
+            (12, 'ZZ1 1AA', 'OTHER ROAD', 'FLAT A 23 OTHER ROAD'),
+            (13, 'ZZ2 2BB', 'OTHER ROAD', '23A OTHER ROAD'),
+            (14, 'ZZ1 1AA', 'LAST ROAD', '23A LAST ROAD')
+        ) c(unique_id, postcode, road_1_norm, address)
+    """)
+    assert _lettered_flat_aliases(duck_con, source, canonical).fetchall() == []
+    aliases = _lettered_flat_aliases(duck_con, source, canonical, missing_postcode=True)
+    assert aliases.fetchall() == [(1, "FLAT A 23 SAMPLE ROAD")]
+
+
 def test_splink_compares_lettered_flats_without_replacing_literal_addresses(duck_con):
     canonical = duck_con.sql("""
         SELECT unique_id, address_concat, 'ZZ1 1AA' AS postcode FROM (VALUES

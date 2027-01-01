@@ -226,6 +226,57 @@ def test_shortlist_cutoff_preserves_numeric_adjustments(con):
     )
 
 
+def test_missing_postcode_units_expand_only_new_properties(con, tmp_path):
+    canonical = con.sql("""
+        SELECT *, string_split(address, ' ') AS clean_full_address_tokens
+        FROM (VALUES
+            (11, 101, 'FLAT A 23 SAMPLE ROAD', 'SAMPLE ROAD', '23', 'FLAT', 'A'),
+            (12, 101, '23A SAMPLE ROAD', 'SAMPLE ROAD', '23', 'FLAT', 'A'),
+            (13, 101, 'ALIAS HOUSE', NULL, NULL, NULL, NULL),
+            (14, 102, 'UNIT A 23 SAMPLE ROAD', 'SAMPLE ROAD', '23', 'BUSINESS_UNIT', 'A'),
+            (15, 103, 'FLAT B 23 SAMPLE ROAD', 'SAMPLE ROAD', '23', 'FLAT', 'B'),
+            (16, 104, '23 SAMPLE ROAD', 'SAMPLE ROAD', '23', NULL, '23'),
+            (17, 105, 'FLAT A 24 SAMPLE ROAD', 'SAMPLE ROAD', '24', 'FLAT', 'A'),
+            (18, 106, 'FLAT A 23 OTHER ROAD', 'OTHER ROAD', '23', 'FLAT', 'A')
+        ) c(ukam_address_id, unique_id, address, road_1_norm, numeric_token_1,
+            sub_premise_role, sub_premise_identifier)
+    """)
+    source = con.sql("""
+        SELECT *, CASE ukam_address_id
+            WHEN 7 THEN ['FLAT', 'A', '23', 'SAMPLE', 'ROAD']
+            WHEN 8 THEN ['FLAT', 'B', '23', 'SAMPLE', 'ROAD']
+            ELSE ['DIFFERENT', 'TEXT'] END AS clean_full_address_tokens,
+            'SAMPLE ROAD' AS road_1_norm, '23' AS numeric_token_1
+        FROM (VALUES (1, NULL, 'FLAT', 'A'), (2, '  ', 'BUSINESS_UNIT', 'A'),
+                     (3, 'ZZ1 1AA', 'FLAT', 'A'), (4, NULL, NULL, '23'),
+                     (5, NULL, 'FLAT', 'A'), (6, 'ZZ1', 'FLAT', 'A'),
+                     (7, '', 'FLAT', 'A'), (8, NULL, 'FLAT', 'A'))
+        s(ukam_address_id, postcode, sub_premise_role, sub_premise_identifier)
+    """)
+    known = con.sql("""
+        SELECT '0' AS match_key, 'c_-__-13' AS join_key_l, 'm_-__-5' AS join_key_r
+    """)
+    sidecar, _ = _build(con, canonical, tmp_path)
+    with ExitStack() as workspace:
+        pairs = _hybrid_new_blocked_pairs(
+            con, source, canonical, known, sidecar, workspace=workspace
+        )
+        assert pairs.order("join_key_r, join_key_l").fetchall() == [
+            ("99", "c_-__-11", "m_-__-1"),
+            ("99", "c_-__-12", "m_-__-1"),
+            ("99", "c_-__-13", "m_-__-1"),
+            ("99", "c_-__-14", "m_-__-2"),
+            # A shared hit expands once. A different text winner keeps its slot.
+            ("99", "c_-__-11", "m_-__-7"),
+            ("99", "c_-__-12", "m_-__-7"),
+            ("99", "c_-__-13", "m_-__-7"),
+            ("99", "c_-__-11", "m_-__-8"),
+            ("99", "c_-__-12", "m_-__-8"),
+            ("99", "c_-__-13", "m_-__-8"),
+            ("99", "c_-__-15", "m_-__-8"),
+        ]
+
+
 def test_lookup_shortlist(con, tmp_path):
     canonical = con.sql("""
         SELECT aid AS ukam_address_id, u AS unique_id, tokens AS clean_full_address_tokens
