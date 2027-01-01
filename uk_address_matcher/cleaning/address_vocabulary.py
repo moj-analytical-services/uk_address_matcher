@@ -35,6 +35,9 @@ class _AddressVocabulary:
         "GARAGE",
         "CHALET",
     )
+    local_exclusions: tuple[str, ...] = ("EXCLUDING", "EXCEPT", "EXCL")
+    local_components: tuple[str, ...] = ("UNIT", "GARAGE", "REAR", "LAND", "PART")
+    local_prefixes: tuple[str, ...] = ("THE", "GROUND")
     flat_forms: tuple[str, ...] = ("FLAT", "FFLAT")
     protected_endings: tuple[str, ...] = tuple(
         "UNIT APARTMENT BASEMENT GROUND UPPER LOWER REAR FRONT FLOOR ROOM COTTAGE "

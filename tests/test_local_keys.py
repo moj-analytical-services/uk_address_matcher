@@ -16,6 +16,10 @@ from uk_address_matcher.cleaning.local_keys import (
     prepare_source_local_keys,
 )
 from uk_address_matcher.cleaning.steps.token_parsing import _derive_local_key_tokens
+from uk_address_matcher.linking_model.matching.stages._sql_helpers import run_sql_pipeline
+from uk_address_matcher.linking_model.matching.stages.local_keys import (
+    _local_key_recovery,
+)
 from uk_address_matcher.linking_model.splink_model import (
     _align_postcode_name_columns,
     _get_model_settings_dict,
@@ -23,6 +27,7 @@ from uk_address_matcher.linking_model.splink_model import (
 from uk_address_matcher.post_linkage.distinguishing_features.name_aliases import (
     _preserve_anchored_name_aliases as preserve_anchored_name_aliases,
 )
+from uk_address_matcher.sql_pipeline.match_reasons import MatchReason
 from uk_address_matcher.sql_pipeline.runner import create_sql_pipeline
 
 
@@ -1389,3 +1394,45 @@ def test_spacing_fallback_relief_requires_an_exact_leading_name(
         bool(pair.filter(rule["sql_condition"]).count("*").fetchall()[0][0]) == expected
     )
     assert rule["m_probability"] < rule["u_probability"]
+
+
+def test_recover_only_unclaimed_unambiguous_postcode_keys(duck_con):
+    canonical = duck_con.sql("""
+        SELECT *, string_split(clean_full_address, ' ') AS clean_full_address_tokens
+        FROM (VALUES
+            ('a', 1, 'BLACKBERRY HOUSE', 'ZZ1 1AA'),
+            ('a', 2, 'BLACKBERRY HOUSE HILL ROAD', 'ZZ1 1AA'),
+            ('b', 3, 'MILL BLUE MEWS', 'ZZ1 1AA'),
+            ('c', 4, 'FLAT 7 COFFEE HOUSE', 'ZZ1 1AA'),
+            ('d', 5, 'GLENWOOD COTTAGE', 'ZZ1 1AA'),
+            ('e', 6, 'GLENWOD LODGE', 'ZZ1 1AA'),
+            ('f', 7, 'ROSEBANK VILLA', 'ZZ1 1AA'),
+            ('g', 8, 'ROSEBARK EAST FARM', 'ZZ1 1AA'),
+            ('h', 9, 'BLACKBERRY HOUSE', 'ZZ1 1BB')
+        ) AS t(unique_id, ukam_address_id, clean_full_address, postcode)
+    """)
+    reference = prepare_canonical_local_keys(duck_con, canonical)
+    source = duck_con.sql("""
+        SELECT *, 'ZZ1 1AA' AS postcode, false AS has_business_unit,
+            starts_with(clean_full_address, 'FLAT ') AS has_flat_indicator
+        FROM (VALUES
+            (1, 'BLACKBARY HOUSE'), (2, 'MILL OLD BLUE'),
+            (3, '7 COFFEE HOUSE'), (4, 'BLACKBARY LODGE'),
+            (5, 'GLENWOOD COTTAGE'), (6, 'FLAT 7 COFFEE HOUSE 12'),
+            (7, 'BLACKBERY HOUSE EXCLUDING GARAGE'), (8, 'ROSEBARK VILLA'),
+            (9, 'BLACKBERY HOUSE'), (10, 'MILL MILL')
+        ) AS t(ukam_address_id, clean_full_address)
+    """)
+    duck_con.execute("CREATE TEMP TABLE claims (resolved_canonical_id VARCHAR)")
+    duck_con.execute("INSERT INTO claims VALUES (NULL), ('d')")
+    matches = run_sql_pipeline(
+        duck_con, [_local_key_recovery("claims")], "local_key", source, reference
+    )
+    assert matches.order("ukam_address_id").fetchall() == [
+        (1, "a", 1, MatchReason.LOCAL_KEY.value),
+        (2, "b", 3, MatchReason.LOCAL_KEY.value),
+        (3, "c", 4, MatchReason.LOCAL_KEY.value),
+        (9, "a", 1, MatchReason.LOCAL_KEY.value),
+    ]
+    duck_con.execute("INSERT INTO claims VALUES ('a'), ('b'), ('c')")
+    assert matches.fetchall() == []

@@ -336,11 +336,11 @@ def add_local_key_features(
         SELECT * {"".join(defaults)} FROM "{raw_source}"
     """).fetchall()
     source = prepare_source_local_keys(con, con.table(source_input))
-    gate = """
+    gate = f"""
         clean_full_address IS NOT NULL
         AND NOT regexp_matches(clean_full_address, '[0-9]')
         AND NOT regexp_matches(
-            clean_full_address, '(^| )(EXCLUDING|EXCEPT|EXCL)( |$)'
+            clean_full_address, '(^| )({vocab.alternation("local_exclusions")})( |$)'
         )
         AND resolved_canonical_id IS NULL
         AND has_flat_indicator IS FALSE AND has_business_unit IS FALSE
@@ -453,7 +453,7 @@ def add_local_key_features(
                         OR (source.pos <= source.first_word_position AND (
                             canonical.pos = 1 OR (canonical.pos = 2 AND (
                                 split_part(canonical.leading_tokens, ' ', 1)
-                                    IN ('THE', 'GROUND')
+                                    IN ({vocab.sql_values("local_prefixes")})
                                 OR regexp_full_match(
                                     split_part(canonical.leading_tokens, ' ', 1),
                                     '[0-9]+[A-Z]?'
