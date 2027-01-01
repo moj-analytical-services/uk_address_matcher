@@ -7,6 +7,7 @@ from splink.internals.testing import is_in_level
 
 from uk_address_matcher import AddressMatcher, SplinkStage
 from uk_address_matcher.cleaning.chunking_strategies import prepare_data_for_matching
+from uk_address_matcher.cleaning.local_keys import _lettered_flat_aliases
 from uk_address_matcher.cleaning.steps.roadlike_places import add_road_blocking_features
 from uk_address_matcher.cleaning.steps.unseen_tokens import _with_unseen_words
 from uk_address_matcher.linking_model.splink_model import (
@@ -21,6 +22,7 @@ from uk_address_matcher.linking_model.splink_model import (
     _get_production_model_settings,
     _sanitise_null_comparison_levels,
 )
+from uk_address_matcher.linking_model.training import array_reduce_by_freq
 from uk_address_matcher.sql_pipeline.match_reasons import MatchReason
 
 
@@ -40,6 +42,11 @@ def test_inline_histogram_keeps_guards_and_strict_thresholds(
         for comparison in _get_model_settings_dict()["comparisons"]
         if comparison.get("output_column_name") == "token_rel_freq_arr_hist"
     )
+    product = "".join(array_reduce_by_freq("token_rel_freq_arr_hist").split())
+    for level in histogram["comparison_levels"]:
+        condition = level["sql_condition"]
+        if condition != "ELSE":
+            assert product in "".join(condition.split())
     if removed_level is not None:
         del histogram["comparison_levels"][removed_level]
     settings = SettingsCreator(link_type="link_only", comparisons=[histogram])
@@ -71,6 +78,22 @@ def test_inline_histogram_keeps_guards_and_strict_thresholds(
     ] == expected
     plan = duck_con.sql("EXPLAIN (FORMAT JSON) " + vectors).fetchall()[0][1]
     assert plan.lower().count("list_reduce(") == 1
+
+
+def test_histogram_product_uses_shared_counts_and_exact_keys(duck_con):
+    product = array_reduce_by_freq("hist")
+    assert duck_con.sql(f"""
+        WITH keys AS (
+            SELECT struct_pack(tok := 'A', rel_freq := 0.25::DOUBLE) AS a,
+                   struct_pack(tok := 'B', rel_freq := 0.25::DOUBLE) AS b,
+                   struct_pack(tok := 'A', rel_freq := 0.5::DOUBLE) AS other
+        ), pairs AS (
+            SELECT map([a, b], [3, 4]) AS hist_l, map([other, a], [1, 2]) AS hist_r
+            FROM keys
+            UNION ALL SELECT map(), map([a], [1]) FROM keys
+        )
+        SELECT {product} AS score FROM pairs ORDER BY score
+    """).fetchall() == [(0.25**2,), (1.0,)]
 
 
 @pytest.fixture
@@ -224,6 +247,149 @@ def test_align_distinguishing_tokens_adds_typed_empty_and_preserves_values(duck_
     assert (
         aligned_canonical.project("distinguishing_adj_start_tokens").limit(1).fetchall()
     )[0] == (["FLAT", "A"],)
+
+
+def test_comparison_text_preserves_ranges_and_nulls(duck_con):
+    rows = duck_con.sql("""
+        SELECT addr AS clean_full_address,
+               string_split(addr, ' ') AS clean_full_address_tokens
+        FROM (VALUES ('12-14 PINE LANE'), ('2B'), (NULL)) AS t(addr)
+    """)
+    messy, canonical = _align_clean_address_token_columns(rows, rows)
+    for relation in (messy, canonical):
+        assert relation.project(
+            "ukam_numeric_shape, ukam_non_numeric_text"
+        ).fetchall() == [("# # PINE LANE", "PINE LANE"), ("#B", None), (None, None)]
+
+
+def test_fuzzy_first_word_offers_only_an_unambiguous_unnumbered_property(duck_con):
+    canonical = duck_con.sql("""
+        SELECT id AS unique_id, txt AS address_concat, 'ZZ1 1AA' AS postcode
+        FROM (VALUES ('1', 'LANTERN COTTAGE'), ('2', 'LANFERN COTTAGE'),
+                     ('3', 'OAKWOOD COTTAGE 2'), ('4', 'PANTERN FARM')) AS t(id, txt)
+        UNION ALL SELECT '5', 'LANTERNS HOUSE', 'ZZ1 1BB'
+    """)
+    source = duck_con.sql("""
+        SELECT * FROM (VALUES
+            ('typo', 'LANTREN COTTAGE', 'ZZ1 1AA'),
+            ('ambiguous', 'LANSERN COTTAGE', 'ZZ1 1AA'),
+            ('exact', 'PANTERN COTTAGE', 'ZZ1 1AA'),
+            ('district', 'LANTERNS COTTAGE', 'ZZ1 1AA'),
+            ('numbered', 'LANTREN COTTAGE 9', 'ZZ1 1AA'),
+            ('lost', 'OAKWODO COTTAGE', 'ZZ1 1AA'),
+            ('second', 'LANTREN FARM', 'ZZ1 1AA'),
+            ('other', 'LANTREN COTTAGE', 'ZZ1 1BB'),
+            ('blank', 'LANTREN COTTAGE', NULL)
+        ) AS t(unique_id, address_concat, postcode)
+    """)
+    matcher = AddressMatcher(
+        canonical, source, con=duck_con, stages=[SplinkStage()], run_mode="low"
+    )
+    with matcher.match() as result:
+        pairs = result._splink_predictions().select(
+            "unique_id_r, unique_id_l, clean_full_address_r"
+        )
+        assert pairs.fetchall() == [("typo", "1", "LANTREN COTTAGE")]
+
+
+def test_lettered_flat_aliases_require_one_property_on_the_same_road(duck_con):
+    source = duck_con.sql("""
+        SELECT *, 'A' AS flat_letter, '23' AS numeric_token_1,
+            string_split(clean_full_address, ' ') AS clean_full_address_tokens
+        FROM (VALUES
+            (1, 'ZZ1 1AA', 'SAMPLE ROAD', '23A SAMPLE ROAD', ['23A']),
+            (2, 'ZZ1 1AB', 'SAMPLE ROAD', '23A SAMPLE ROAD', ['23A']),
+            (3, 'ZZ1 1AA', 'OTHER ROAD', '23A OTHER ROAD', ['23A']),
+            (4, 'ZZ1 1AA', 'SAMPLE ROAD', '23A SAMPLE ROAD 5', ['23A', '5']),
+            (5, 'ZZ1', 'SAMPLE ROAD', '23A SAMPLE ROAD', ['23A']),
+            (6, 'ZZ1 1AA', 'SAMPLE ROAD', '23A UNIT SAMPLE ROAD', ['23A']),
+            (7, 'ZZ1 1AA', NULL, '23A SAMPLE ROAD', ['23A'])
+        ) s(ukam_address_id, postcode, road_1_norm, clean_full_address, numeric_tokens)
+    """)
+    canonical = duck_con.sql("""
+        SELECT *, 'A' AS flat_letter, '23' AS numeric_token_1, ['23'] AS numeric_tokens,
+            'SAMPLE ROAD' AS road_1_norm,
+            string_split(address, ' ') AS clean_full_address_tokens
+        FROM (VALUES
+            (1, 'ZZ1 1AA', 'FLAT A 23 SAMPLE ROAD'),
+            (1, 'ZZ1 1AA', 'FLAT A 23 SAMPLE ROAD TESTVILLE'),
+            (2, 'ZZ1 1AB', 'FLAT A 23 SAMPLE ROAD'),
+            (3, 'ZZ1 1AB', 'FLAT A 23 SAMPLE ROAD'),
+            (4, 'ZZ1', 'FLAT A 23 SAMPLE ROAD')
+        ) c(unique_id, postcode, address)
+    """)
+    aliases = _lettered_flat_aliases(duck_con, source, canonical)
+    assert aliases.fetchall() == [(1, "FLAT A 23 SAMPLE ROAD")]
+
+
+def test_unpostcoded_flat_comparison_requires_unique_support_across_postcodes(duck_con):
+    source = duck_con.sql("""
+        SELECT *, 'A' AS flat_letter, '23' AS numeric_token_1, ['23A'] AS numeric_tokens,
+            '23A ' || road_1_norm AS clean_full_address,
+            string_split(clean_full_address, ' ') AS clean_full_address_tokens
+        FROM (VALUES
+            (1, NULL, 'SAMPLE ROAD', 'FLAT', 'A'),
+            (2, '', 'OTHER ROAD', 'FLAT', 'A'),
+            (3, NULL, 'SAMPLE ROAD', 'BUSINESS_UNIT', 'A'),
+            (4, 'ZZ1', 'SAMPLE ROAD', 'FLAT', 'A'),
+            (5, NULL, 'SAMPLE ROAD', 'FLAT', 'B'),
+            (6, NULL, 'LAST ROAD', 'FLAT', 'A')
+        ) s(ukam_address_id, postcode, road_1_norm, sub_premise_role,
+            sub_premise_identifier)
+    """)
+    canonical = duck_con.sql("""
+        SELECT *, 'A' AS flat_letter, '23' AS numeric_token_1, ['23'] AS numeric_tokens,
+            string_split(address, ' ') AS clean_full_address_tokens
+        FROM (VALUES
+            (11, 'ZZ1 1AA', 'SAMPLE ROAD', 'FLAT A 23 SAMPLE ROAD'),
+            (11, 'ZZ1 1AA', 'SAMPLE ROAD', '23A SAMPLE ROAD'),
+            (12, 'ZZ1 1AA', 'OTHER ROAD', 'FLAT A 23 OTHER ROAD'),
+            (13, 'ZZ2 2BB', 'OTHER ROAD', '23A OTHER ROAD'),
+            (14, 'ZZ1 1AA', 'LAST ROAD', '23A LAST ROAD')
+        ) c(unique_id, postcode, road_1_norm, address)
+    """)
+    assert _lettered_flat_aliases(duck_con, source, canonical).fetchall() == []
+    aliases = _lettered_flat_aliases(duck_con, source, canonical, missing_postcode=True)
+    assert aliases.fetchall() == [(1, "FLAT A 23 SAMPLE ROAD")]
+
+
+def test_splink_compares_lettered_flats_without_replacing_literal_addresses(duck_con):
+    canonical = duck_con.sql("""
+        SELECT unique_id, address_concat, 'ZZ1 1AA' AS postcode FROM (VALUES
+            ('flat', 'FLAT A 23 SAMPLE ROAD TESTVILLE'),
+            ('house', '23 SAMPLE ROAD TESTVILLE'),
+            ('other', 'FLAT B 23 SAMPLE ROAD TESTVILLE'),
+            ('rival', 'FLAT A 25 SAMPLE ROAD TESTVILLE'),
+            ('literal', '25A SAMPLE ROAD TESTVILLE')
+        ) t(unique_id, address_concat)
+    """)
+    messy = duck_con.sql("""
+        SELECT unique_id, address_concat, 'ZZ1 1AA' AS postcode FROM (VALUES
+            ('m1', '23a sample road testville'),
+            ('m2', '25a sample road testville')
+        ) t(unique_id, address_concat)
+    """)
+    with AddressMatcher(
+        canonical,
+        messy,
+        con=duck_con,
+        stages=[SplinkStage(retain_intermediate_calculation_columns=True)],
+        show_progress="off",
+    ).match() as result:
+        weights = {
+            (source, candidate): weight
+            for source, candidate, weight in result._splink_predictions()
+            .select("unique_id_r, unique_id_l, mw_address_without_numbers")
+            .fetchall()
+        }
+        assert weights["m1", "flat"] > weights["m1", "house"]
+        assert weights["m2", "literal"] > weights["m2", "rival"]
+        assert result.matches(all_columns=True).order("address_id").select(
+            "canonical_address_id, original_address_concat, clean_full_address"
+        ).fetchall() == [
+            ("flat", "23a sample road testville", "23A SAMPLE ROAD TESTVILLE"),
+            ("literal", "25a sample road testville", "25A SAMPLE ROAD TESTVILLE"),
+        ]
 
 
 def test_align_clean_address_tokens_rejects_string_only_inputs(duck_con):
@@ -530,7 +696,32 @@ def test_whole_input_phrase_name_agreement(duck_con, overrides, expected):
     assert label == (expected if eligible else selected_level(include_trial=False)[1])
 
 
-def test_packaged_inferred_road_comparison_rewards_agreement():
+def test_ordered_text_support_needs_matching_numbers(duck_con):
+    strong, other = next(
+        c["comparison_levels"]
+        for c in _get_model_settings_dict()["comparisons"]
+        if c["output_column_name"] == "ordered_address_text"
+    )
+    assert strong["m_probability"] / strong["u_probability"] == 4
+    assert other["m_probability"] == other["u_probability"]
+    pairs = duck_con.sql("""
+        SELECT * FROM (VALUES
+            ('ORCHARD ROAD', 'ORCHRAD ROAD', ['7'], ['7'], true),
+            ('ASH END NORTH', 'ASH END SOUTHERN FARMHOUSE', ['7'], ['7'], true),
+            ('ASH END', 'ASH ENDING WEST', ['7'], ['7'], false),
+            ('ASH', 'ASH COTTAGE', ['7'], ['7'], false),
+            ('ORCHARD ROAD', 'ORCHARD ROAD', ['7'], ['7', '2'], false),
+            ('ORCHARD ROAD', 'ORCHARD ROAD', [], [], false),
+            (NULL, 'ORCHARD ROAD', ['7'], ['7'], false)
+        ) AS t(ukam_non_numeric_text_l, ukam_non_numeric_text_r,
+               numeric_tokens_l, numeric_tokens_r, supported)
+    """)
+    assert not pairs.filter(
+        f"(({strong['sql_condition']}) IS TRUE) <> supported"
+    ).fetchall()
+
+
+def test_packaged_inferred_road_comparison_rewards_agreement(duck_con):
     settings = _get_model_settings_dict()
     comparison = next(
         comparison
@@ -542,11 +733,33 @@ def test_packaged_inferred_road_comparison_rewards_agreement():
     assert [level["label_for_charts"] for level in levels] == [
         "Inferred road unavailable",
         "Exact inferred road agreement",
+        "One edit in road name, same road type",
         "No exact inferred road agreement",
     ]
     assert levels[0]["is_null_level"]
-    assert levels[1]["m_probability"] > levels[1]["u_probability"]
-    assert levels[2]["m_probability"] <= levels[2]["u_probability"]
+    exact, near, other = [
+        math.log2(level["m_probability"] / level["u_probability"]) for level in levels[1:]
+    ]
+    assert exact > near > 0 > other
+    assert near - other == pytest.approx(2)
+
+    roads = duck_con.sql("""
+        SELECT * FROM (VALUES
+            ('ORCHARD ROAD', 'ORCHRAD ROAD'),
+            ('ORCHARD ROAD', 'ORCHAD ROAD'),
+            ('ORCHARD ROAD', 'ORCHARD ROAD'),
+            ('ORCHARD ROAD', 'ORCHARD ROADS'),
+            ('ORCHARD ROAD', 'ORCHESTRAL ROAD'),
+            ('OAK ROAD', 'OAT ROAD'),
+            ('ORCHARD ROAD', NULL)
+        ) AS t(road_1_norm_l, road_1_norm_r)
+    """)
+    assert roads.filter(levels[2]["sql_condition"]).select(
+        "road_1_norm_r"
+    ).fetchall() == [
+        ("ORCHRAD ROAD",),
+        ("ORCHAD ROAD",),
+    ]
 
 
 def test_legacy_canonical_gets_neutral_inferred_road_columns(duck_con):
@@ -720,7 +933,7 @@ def test_primary_numeric_comparison_refines_plain_and_bare_suffix_scores(duck_co
     assert actual_weights == pytest.approx(expected_weights)
 
 
-def test_packaged_address_model_uses_inline_address_signatures():
+def test_packaged_address_model_reuses_address_signatures():
     settings = _get_model_settings_dict()
     blocking_rules = settings["blocking_rules_to_generate_predictions"]
     assert not any(
@@ -730,39 +943,17 @@ def test_packaged_address_model_uses_inline_address_signatures():
         for rule in blocking_rules
     )
 
-    numeric_context = next(
-        comparison
-        for comparison in settings["comparisons"]
-        if comparison["output_column_name"] == "address_structure_numeric_context"
-    )
-    numeric_conditions = [
-        level["sql_condition"]
-        for level in numeric_context["comparison_levels"]
-        if "regexp_replace(regexp_replace(clean_full_address_l" in level["sql_condition"]
-    ]
-    assert len(numeric_conditions) == 2
-    assert all(
-        "clean_full_address_numeric_context" not in condition
-        for condition in numeric_conditions
-    )
-    assert all("clean_full_address_r" in condition for condition in numeric_conditions)
-
     numberless = next(
         comparison
         for comparison in settings["comparisons"]
         if comparison["output_column_name"] == "address_without_numbers"
     )
-    numberless_conditions = [
-        level["sql_condition"]
-        for level in numberless["comparison_levels"]
-        if level["sql_condition"] != "ELSE"
-    ]
-    assert len(numberless_conditions) == 5
-    assert all("regexp_replace" in condition for condition in numberless_conditions)
-    assert all(
-        "clean_full_address_without_numbers" not in condition
-        for condition in numberless_conditions
-    )
+    for level in numberless["comparison_levels"]:
+        condition = level["sql_condition"]
+        if condition != "ELSE":
+            assert "ukam_non_numeric_text_l" in condition
+            assert "ukam_non_numeric_text_r" in condition
+            assert "regexp_replace" not in condition
 
 
 @pytest.mark.parametrize(

@@ -272,10 +272,8 @@ class AddressMatcher:
         )
 
         table_name = f"__ukam__inverted_index_{_uid()}"
-        # A view avoids keeping the full prepared index resident across matching chunks.
-        storage = "TABLE"
-        if self.matching_num_chunks > 1 and isinstance(self._raw_canonical, (str, Path)):
-            storage = "TEMP VIEW"
+        # Prepared postings can be scanned directly from Parquet during cleaning.
+        storage = "TEMP VIEW" if isinstance(self._raw_canonical, (str, Path)) else "TABLE"
         self.con.execute(
             f"CREATE {storage} "
             + table_name

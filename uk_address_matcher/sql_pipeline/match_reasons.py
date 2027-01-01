@@ -22,7 +22,9 @@ class MatchReason(Enum):
         "peeled_address_partial_postcode: match after peeling with an outward "
         "postcode match and an inward Levenshtein distance within the cap"
     )
+    LOCAL_KEY = "local_key: unique unclaimed property in postcode"
     SPLINK = "splink: probabilistic match"
+    RATES_PREMISE = "rates_premise: unique commercial sub-premise phrase"
     UNIQUE_TRIGRAM = "unique_trigram: unique trigram match"
 
     def __str__(self) -> str:  # pragma: no cover - for convenience only

@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 from uk_address_matcher.cleaning.address_vocabulary import _ADDRESS_VOCABULARY as vocab
+from uk_address_matcher.cleaning.steps.regexes import has_full_postcode
 from uk_address_matcher.cleaning.steps.token_parsing import _derive_local_key_tokens
 from uk_address_matcher.sql_pipeline.helpers import _quote_identifier, _uid
 from uk_address_matcher.sql_pipeline.runner import create_sql_pipeline
@@ -39,6 +40,81 @@ def _local_key_workspace(con: duckdb.DuckDBPyConnection) -> Iterator[None]:
     finally:
         for kind, name in temporary_names() - existing:
             con.execute(f"DROP {kind} temp.main.{_quote_identifier(name)}").fetchall()
+
+
+def _fuzzy_name_candidates(
+    con: duckdb.DuckDBPyConnection,
+    source: duckdb.DuckDBPyRelation,
+    canonical: duckdb.DuckDBPyRelation,
+) -> duckdb.DuckDBPyRelation:
+    """Offer one local property only if the district lacks the original spelling."""
+    return con.sql(f"""
+        WITH names AS (
+            SELECT ukam_address_id, postcode, clean_full_address_tokens[1] AS word,
+                clean_full_address_tokens[2] AS second_word,
+                split_part(postcode, ' ', 1) AS district
+            FROM ({source.sql_query()}) s
+            WHERE {has_full_postcode("postcode")} AND second_word IS NOT NULL
+                AND regexp_full_match(word, '[A-Z]{{4,}}')
+                AND NOT regexp_matches(clean_full_address, '[0-9]')
+        ), aliases AS (
+            SELECT unique_id, postcode, clean_full_address_tokens[1] AS word,
+                clean_full_address_tokens[2] AS second_word, clean_full_address,
+                split_part(postcode, ' ', 1) AS district
+            FROM ({canonical.sql_query()}) c
+            WHERE district IN (SELECT district FROM names)
+        ), unresolved AS (
+            SELECT n.* FROM names n ANTI JOIN aliases USING (district, word)
+        )
+        SELECT n.ukam_address_id, min(c.unique_id) AS fuzzy_id
+        FROM unresolved n JOIN aliases c USING (postcode)
+        WHERE abs(len(n.word) - len(c.word)) <= 1
+            AND damerau_levenshtein(n.word, c.word) = 1
+        GROUP BY n.ukam_address_id
+        HAVING count(DISTINCT c.unique_id) = 1
+            AND bool_or(n.second_word = c.second_word
+                AND regexp_full_match(c.word, '[A-Z]{{4,}}')
+                AND NOT regexp_matches(c.clean_full_address, '[0-9]'))
+    """)
+
+
+def _lettered_flat_aliases(
+    con: duckdb.DuckDBPyConnection,
+    source: duckdb.DuckDBPyRelation,
+    canonical: duckdb.DuckDBPyRelation,
+    *,
+    missing_postcode: bool = False,
+) -> duckdb.DuckDBPyRelation:
+    """Expand 23A for comparison only where one property supports FLAT A 23."""
+    keys = "road_1_norm, numeric_token_1, flat_letter"
+    if missing_postcode:
+        eligible = """nullif(trim(postcode), '') IS NULL
+            AND sub_premise_role = 'FLAT' AND sub_premise_identifier = flat_letter"""
+    else:
+        eligible = has_full_postcode("postcode")
+        keys = "postcode, " + keys
+    return con.sql(f"""
+        WITH compact AS (
+            SELECT ukam_address_id, postcode, road_1_norm, numeric_token_1, flat_letter,
+                concat_ws(' ', '{vocab.flat_forms[0]}', flat_letter, numeric_token_1,
+                    array_to_string(clean_full_address_tokens[2:], ' ')) AS flat_text
+            FROM ({source.sql_query()}) s
+            WHERE {eligible} AND road_1_norm <> ''
+                AND numeric_tokens = [clean_full_address_tokens[1]]
+                AND clean_full_address_tokens[1] = numeric_token_1 || flat_letter
+                AND starts_with(clean_full_address || ' ',
+                    clean_full_address_tokens[1] || ' ' || road_1_norm || ' ')
+        )
+        SELECT s.ukam_address_id, s.flat_text
+        FROM compact s JOIN ({canonical.sql_query()}) c
+            USING ({keys})
+        WHERE len(c.numeric_tokens) = 1
+        GROUP BY s.ukam_address_id, s.flat_text
+        -- Count literal suffix properties too, even when a flat spelling exists.
+        HAVING count(DISTINCT c.unique_id) = 1 AND bool_or(
+            c.clean_full_address_tokens[1] IN ({vocab.sql_values("flat_forms")})
+            AND c.clean_full_address_tokens[2:3] = [s.flat_letter, s.numeric_token_1])
+    """)
 
 
 def _premises_suffix_sql(canonical: duckdb.DuckDBPyRelation) -> str:
@@ -269,11 +345,11 @@ def add_local_key_features(
         SELECT * {"".join(defaults)} FROM "{raw_source}"
     """).fetchall()
     source = prepare_source_local_keys(con, con.table(source_input))
-    gate = """
+    gate = f"""
         clean_full_address IS NOT NULL
         AND NOT regexp_matches(clean_full_address, '[0-9]')
         AND NOT regexp_matches(
-            clean_full_address, '(^| )(EXCLUDING|EXCEPT|EXCL)( |$)'
+            clean_full_address, '(^| )({vocab.alternation("local_exclusions")})( |$)'
         )
         AND resolved_canonical_id IS NULL
         AND has_flat_indicator IS FALSE AND has_business_unit IS FALSE
@@ -386,7 +462,7 @@ def add_local_key_features(
                         OR (source.pos <= source.first_word_position AND (
                             canonical.pos = 1 OR (canonical.pos = 2 AND (
                                 split_part(canonical.leading_tokens, ' ', 1)
-                                    IN ('THE', 'GROUND')
+                                    IN ({vocab.sql_values("local_prefixes")})
                                 OR regexp_full_match(
                                     split_part(canonical.leading_tokens, ' ', 1),
                                     '[0-9]+[A-Z]?'

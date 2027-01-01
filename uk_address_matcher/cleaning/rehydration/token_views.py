@@ -2,12 +2,60 @@
 
 from __future__ import annotations
 
-from duckdb import DuckDBPyRelation
+from duckdb import DuckDBPyConnection, DuckDBPyRelation
 
 from uk_address_matcher.cleaning.address_vocabulary import _ADDRESS_VOCABULARY as vocab
 from uk_address_matcher.cleaning.steps.token_parsing import (
     _DISTINGUISHING_MARKER_VALUES,
 )
+
+ADDRESS_WITHOUT_NUMERIC_REGEX_PATTERN = (
+    r"\b"
+    r"(\d{1,5}-\d{1,5}|[A-Za-z]?\d{1,5}[A-Za-z]?)"
+    r"\b"
+)
+
+
+def create_address_without_numeric(expr: str) -> str:
+    """Strip numbers and use NULL for empty strings that jaccard rejects."""
+    return (
+        "nullif(trim(regexp_replace(regexp_replace("  # remove numbers and tidy spaces
+        f"{expr}, '{ADDRESS_WITHOUT_NUMERIC_REGEX_PATTERN}', '', 'g'), "
+        "'\\s+', ' ', 'g')), '')"
+    )
+
+
+def _with_flat_comparison_text(
+    con: DuckDBPyConnection, source: DuckDBPyRelation, aliases: DuckDBPyRelation
+) -> DuckDBPyRelation:
+    """Use the supported flat spelling only for Splink's numberless text."""
+    if "ukam_non_numeric_text" in source.columns:
+        return source
+    text = create_address_without_numeric("coalesce(a.flat_text, s.clean_full_address)")
+    return con.sql(f"""
+        SELECT s.*, {text} AS ukam_non_numeric_text
+        FROM ({source.sql_query()}) s
+        LEFT JOIN ({aliases.sql_query()}) a USING (ukam_address_id)
+    """)
+
+
+def _with_comparison_text(relation: DuckDBPyRelation) -> DuckDBPyRelation:
+    """Derive text comparisons once per address before Splink pairs rows."""
+    fields = [
+        vocab.semantic_types_sql("clean_full_address_tokens")
+        + " AS address_semantic_types"
+    ]
+    if "ukam_numeric_shape" not in relation.columns:
+        fields.append(
+            "regexp_replace(regexp_replace(clean_full_address, '[0-9]+', '#', 'g'), "
+            "'[^A-Z#]+', ' ', 'g') AS ukam_numeric_shape"
+        )
+    if "ukam_non_numeric_text" not in relation.columns:
+        fields.append(
+            create_address_without_numeric("clean_full_address")
+            + " AS ukam_non_numeric_text"
+        )
+    return relation.project("*, " + ", ".join(fields))
 
 
 # TODO(ThomasHepworth): remove these views when we release v2.0.0 with a warning to users

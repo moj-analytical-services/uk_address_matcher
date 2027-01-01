@@ -11,6 +11,7 @@ from typing import (
     Optional,
     ParamSpec,
     Tuple,
+    TypeGuard,
     Union,
 )
 
@@ -44,42 +45,33 @@ class CTEStep:
             return (ret,)
 
         if isinstance(ret, (list, tuple)):
-            # Treat a 2-tuple of strings as a single step
-            if (
-                isinstance(ret, tuple)
-                and len(ret) == 2
-                and all(isinstance(x, str) for x in ret)
-            ):
-                name, sql_text = ret  # type: ignore[misc]
-                return (cls(name=name, sql=sql_text),)
-
-            converted: List[CTEStep] = []
-            for idx, item in enumerate(ret):
-                if isinstance(item, CTEStep):
-                    converted.append(item)
-                elif (
-                    isinstance(item, tuple)
-                    and len(item) == 2
-                    and all(isinstance(x, str) for x in item)
-                ):
-                    n, s = item  # type: ignore[misc]
-                    converted.append(cls(name=n, sql=s))
-                else:
-                    raise TypeError(
-                        (
-                            "Stage return iterable items must be CTEStep or "
-                            "(name, sql) tuple; "
-                        )
-                        + f"got {item!r} at index {idx}"
-                    )
-            if not converted:
-                raise ValueError("Stage returned an empty iterable of steps")
-            return tuple(converted)
+            return tuple(cls._from_items(ret))
 
         raise TypeError(
             "Unsupported stage return type. Expected one of: str, CTEStep, (str,str), "
             "or iterable of these"
         )
+
+    @classmethod
+    def _from_items(cls, items: Iterable[object]) -> list[CTEStep]:
+        """Convert named SQL fragments and existing steps, preserving their order."""
+        if _is_named_sql(items):
+            return [cls(name=items[0], sql=items[1])]
+
+        steps = []
+        for index, item in enumerate(items):
+            if isinstance(item, CTEStep):
+                steps.append(item)
+            elif _is_named_sql(item):
+                steps.append(cls(name=item[0], sql=item[1]))
+            else:
+                raise TypeError(
+                    "Stage return iterable items must be CTEStep or (name, sql) tuple; "
+                    f"got {item!r} at index {index}"
+                )
+        if not steps:
+            raise ValueError("Stage returned an empty iterable of steps")
+        return steps
 
     def __hash__(self) -> int:
         return hash((self.name, self.sql))
@@ -213,39 +205,21 @@ SQLSpec = Union[str, Iterable[Tuple[str, str]], Iterable[CTEStep]]
 P = ParamSpec("P")
 
 
+def _is_named_sql(value: object) -> TypeGuard[tuple[str, str]]:
+    return (
+        isinstance(value, tuple)
+        and len(value) == 2
+        and all(isinstance(part, str) for part in value)
+    )
+
+
 def _normalise_sql_step(spec: SQLSpec) -> List[CTEStep]:
     if isinstance(spec, str):
         return [CTEStep("frag_00", spec)]
-    # Treat a 2-tuple of strings as a single (name, sql) specification
-    if (
-        isinstance(spec, tuple)
-        and len(spec) == 2
-        and all(isinstance(x, str) for x in spec)
-    ):
-        return [CTEStep(spec[0], spec[1])]
-
     if spec is None:
         raise TypeError("Stage callable returned None; expected SQL specification.")
 
-    out: List[CTEStep] = []
-    for i, item in enumerate(spec):
-        if isinstance(item, CTEStep):
-            out.append(item)
-        elif (
-            isinstance(item, tuple)
-            and len(item) == 2
-            and all(isinstance(x, str) for x in item)
-        ):
-            out.append(CTEStep(item[0], item[1]))
-        else:
-            raise TypeError(
-                "Stage return iterable items must be CTEStep or (name, sql) tuple; "
-                f"got {item!r} at index {i}"
-            )
-
-    if not out:
-        raise ValueError("Stage returned an empty iterable of steps")
-
+    out = CTEStep._from_items(spec)
     # basic duplicate check
     names = [s.name for s in out]
     if len(names) != len(set(names)):

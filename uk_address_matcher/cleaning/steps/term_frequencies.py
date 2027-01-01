@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from uk_address_matcher.cleaning.address_vocabulary import _FLOOR_TOKEN_ALIASES_SQL
+from uk_address_matcher.cleaning.steps.regexes import has_full_postcode
 from uk_address_matcher.sql_pipeline.helpers import package_resource_read_sql
 from uk_address_matcher.sql_pipeline.steps import CTEStep, pipeline_stage
 
@@ -12,17 +12,6 @@ from uk_address_matcher.sql_pipeline.steps import CTEStep, pipeline_stage
 )
 def _add_term_frequencies_to_address_tokens():
     """Compute token-level relative frequencies and attach them to each record."""
-
-    base_sql = """
-    SELECT * FROM {input}
-    """
-
-    token_input_sql = """
-    SELECT
-        ukam_address_id,
-        address_without_numbers_tokenised
-    FROM {base}
-    """
 
     rel_tok_freq_cte_sql = """
     SELECT
@@ -36,71 +25,7 @@ def _add_term_frequencies_to_address_tokens():
     GROUP BY token
     """
 
-    # 1. Explode to rows - we only need ID, Token, and Index
-    exploded_tokens_sql = """
-    SELECT
-        ukam_address_id,
-        UNNEST(address_without_numbers_tokenised) AS token,
-        GENERATE_SUBSCRIPTS(address_without_numbers_tokenised, 1) AS token_idx
-    FROM {token_input}
-    """
-
-    # 2. Join to frequencies - we ONLY keep the Frequency (Float) and the Index (Int)
-    # We drop the Token string here. It is dead weight for the sort.
-    joined_scalars_sql = """
-    SELECT
-        e.ukam_address_id,
-        e.token_idx,
-        COALESCE(f.rel_freq, 5e-5) AS rel_freq
-    FROM {exploded_tokens} e
-    LEFT JOIN {rel_tok_freq_cte} f
-        ON e.token = f.token
-    """
-
-    # 3. Aggregate the frequencies back into a per-address array.
-    # A plain `list(rel_freq ORDER BY token_idx)` forces DuckDB to run an
-    # ordered list aggregate, which sorts within every group during the
-    # aggregation and dominates the cleaning plan. Instead we collect a single
-    # `list(struct(idx, freq))` (one aggregate, so idx/freq stay aligned) and
-    # sort it once with `list_sort` (token_idx is the leading struct field and
-    # is unique within a group). This is ~3x faster with identical output.
-    reaggregated_freqs_sql = """
-    SELECT
-        ukam_address_id,
-        list_transform(
-            list_sort(list(struct_pack(idx := token_idx, freq := rel_freq))),
-            lambda s: s.freq
-        ) AS freq_arr
-    FROM {joined_scalars}
-    GROUP BY ukam_address_id
-    """
-
-    # 4. Zip the sorted frequencies back to the ORIGINAL token list
-    # This guarantees order (because the original list is the source of truth)
-    # and constructs the Structs at the very last moment
-    final_sql = """
-    SELECT
-        base.* EXCLUDE (address_without_numbers_tokenised),
-        list_transform(
-            list_zip(base.address_without_numbers_tokenised, agg.freq_arr),
-            lambda x: struct_pack(tok := x[1], rel_freq := x[2])
-        ) AS token_rel_freq_arr
-    FROM {base} AS base
-    INNER JOIN {reaggregated_freqs} AS agg
-        ON base.ukam_address_id = agg.ukam_address_id
-    """
-
-    steps = [
-        CTEStep("base", base_sql),
-        CTEStep("token_input", token_input_sql),
-        CTEStep("rel_tok_freq_cte", rel_tok_freq_cte_sql),
-        CTEStep("exploded_tokens", exploded_tokens_sql),
-        CTEStep("joined_scalars", joined_scalars_sql),
-        CTEStep("reaggregated_freqs", reaggregated_freqs_sql),
-        CTEStep("final", final_sql),
-    ]
-
-    return steps
+    return _token_frequency_steps(rel_tok_freq_cte_sql)
 
 
 @pipeline_stage(
@@ -111,6 +36,11 @@ def _add_term_frequencies_to_address_tokens():
 def _add_term_frequencies_to_address_tokens_using_registered_df():
     """Attach precomputed token frequencies from ``__ukam__tmp_rel_tok_freq``."""
 
+    return _token_frequency_steps()
+
+
+def _token_frequency_steps(frequency_sql: str | None = None) -> list[CTEStep]:
+    """Attach frequencies from the input distribution or the registered lookup."""
     base_sql = """
     SELECT * FROM {input}
     """
@@ -122,7 +52,6 @@ def _add_term_frequencies_to_address_tokens_using_registered_df():
     FROM {base}
     """
 
-    # 1. Explode to rows - we only need ID, Token, and Index
     exploded_tokens_sql = """
     SELECT
         ukam_address_id,
@@ -131,18 +60,18 @@ def _add_term_frequencies_to_address_tokens_using_registered_df():
     FROM {token_input}
     """
 
-    # 2. Join to frequencies - keep only the frequency and token position.
-    joined_scalars_sql = """
+    lookup = "{rel_tok_freq_cte}" if frequency_sql else "__ukam__tmp_rel_tok_freq"
+    joined_scalars_sql = f"""
     SELECT
         e.ukam_address_id,
         e.token_idx,
-        COALESCE(__ukam__tmp_rel_tok_freq.rel_freq, 5e-5) AS rel_freq
-    FROM {exploded_tokens} e
-    LEFT JOIN __ukam__tmp_rel_tok_freq
-        ON e.token = __ukam__tmp_rel_tok_freq.token
+        COALESCE(f.rel_freq, 5e-5) AS rel_freq
+    FROM {{exploded_tokens}} e
+    LEFT JOIN {lookup} f
+        ON e.token = f.token
     """
 
-    # 3. Aggregate frequencies back into each address's original token order.
+    # Sort indices and frequencies together before zipping with the original tokens.
     reaggregated_freqs_sql = """
     SELECT
         ukam_address_id,
@@ -154,7 +83,6 @@ def _add_term_frequencies_to_address_tokens_using_registered_df():
     GROUP BY ukam_address_id
     """
 
-    # 4. Zip the frequencies back to the original token list.
     final_sql = """
     SELECT
         base.* EXCLUDE (address_without_numbers_tokenised),
@@ -167,16 +95,16 @@ def _add_term_frequencies_to_address_tokens_using_registered_df():
         ON base.ukam_address_id = agg.ukam_address_id
     """
 
-    steps = [
-        CTEStep("base", base_sql),
-        CTEStep("token_input", token_input_sql),
+    steps = [CTEStep("base", base_sql), CTEStep("token_input", token_input_sql)]
+    if frequency_sql:
+        steps.append(CTEStep("rel_tok_freq_cte", frequency_sql))
+    return [
+        *steps,
         CTEStep("exploded_tokens", exploded_tokens_sql),
         CTEStep("joined_scalars", joined_scalars_sql),
         CTEStep("reaggregated_freqs", reaggregated_freqs_sql),
         CTEStep("final", final_sql),
     ]
-
-    return steps
 
 
 @pipeline_stage(
@@ -305,9 +233,7 @@ def _annotate_locality_endings(
     )
     return f"""
         WITH source AS (
-            SELECT *, regexp_full_match(coalesce(postcode, ''),
-                '(?:GIR 0AA|[A-Z]{{1,2}}[0-9][A-Z0-9]? [0-9][A-Z]{{2}})'
-            ) AS has_full_postcode
+            SELECT *, {has_full_postcode("postcode")} AS has_full_postcode
             FROM {{input}}
         )
         SELECT source.* EXCLUDE (has_full_postcode),
@@ -384,67 +310,31 @@ def _use_first_unusual_token_if_no_numeric_token():
 def _separate_unusual_tokens():
     """Split token list into frequency bands for matching heuristics."""
 
-    sql = """
+    ordered_tokens = """
+        list_select(
+            token_rel_freq_arr,
+            list_grade_up(list_transform(
+                token_rel_freq_arr,
+                lambda x, i: struct_pack(rel_freq := x.rel_freq, token_idx := i)
+            ))
+        )
+    """
+    return f"""
     SELECT
         *,
         list_transform(
             list_filter(
-                list_select(
-                    token_rel_freq_arr,
-                    list_grade_up(
-                        list_transform(
-                            token_rel_freq_arr,
-                            lambda x, i: struct_pack(
-                                rel_freq := x.rel_freq, token_idx := i
-                            )
-                        )
-                    )
-                ),
+                {ordered_tokens},
                 lambda x: x.rel_freq < 1e-4 AND x.rel_freq >= 5e-5
             ),
             lambda x: x.tok
         ) AS unusual_tokens_arr,
         list_transform(
-            list_filter(
-                list_select(
-                    token_rel_freq_arr,
-                    list_grade_up(
-                        list_transform(
-                            token_rel_freq_arr,
-                            lambda x, i: struct_pack(
-                                rel_freq := x.rel_freq, token_idx := i
-                            )
-                        )
-                    )
-                ),
-                lambda x: x.rel_freq < 1e-7
-            ),
+            list_filter({ordered_tokens}, lambda x: x.rel_freq < 1e-7),
             lambda x: x.tok
         ) AS extremely_unusual_tokens_arr
-    FROM {input}
-    """
-    return sql
-
-
-@pipeline_stage(
-    name="generalised_token_aliases",
-    description="Apply token aliasing/normalisation over distinguishing tokens",
-    tags="token_transformation",
-)
-def _generalised_token_aliases():
-    """Apply token aliasing/normalisation over distinguishing tokens."""
-
-    sql = f"""
-    SELECT
-        *,
-        flatten(
-            list_transform(distinguishing_adj_start_tokens, lambda token:
-               {_FLOOR_TOKEN_ALIASES_SQL}
-            )
-        ) AS distinguishing_adj_token_aliases
     FROM {{input}}
     """
-    return sql
 
 
 @pipeline_stage(

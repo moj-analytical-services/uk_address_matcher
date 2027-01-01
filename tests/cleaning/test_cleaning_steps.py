@@ -8,6 +8,8 @@ from uk_address_matcher.cleaning.chunking_strategies import (
     prepare_data_for_matching,
 )
 from uk_address_matcher.cleaning.steps import (
+    _add_term_frequencies_to_address_tokens,
+    _add_term_frequencies_to_address_tokens_using_registered_df,
     _derive_numeric_range,
     _parse_out_address_structure_premise,
     _parse_out_numbers,
@@ -217,6 +219,24 @@ def test_parse_out_numbers_excludes_road_references():
         )
         assert result.count("*").fetchall()[0][0] == 21
         assert "__numeric_token_address" not in result.columns
+
+
+def test_token_frequencies_preserve_repetitions_and_use_the_selected_lookup(duck_con):
+    tokens = duck_con.sql("""
+        SELECT 1 AS ukam_address_id, ['A', 'B', 'A'] AS address_without_numbers_tokenised
+    """)
+    duck_con.execute("""
+        CREATE TEMP TABLE __ukam__tmp_rel_tok_freq AS
+        SELECT 'A' AS token, 0.25::DOUBLE AS rel_freq
+    """)
+    for stage, expected in (
+        (_add_term_frequencies_to_address_tokens, [2 / 3, 1 / 3, 2 / 3]),
+        (_add_term_frequencies_to_address_tokens_using_registered_df, [0.25, 5e-5, 0.25]),
+    ):
+        result = _run_single_stage(stage, tokens, duck_con)
+        [(values,)] = result.project("token_rel_freq_arr").fetchall()
+        assert [item["tok"] for item in values] == ["A", "B", "A"]
+        assert [item["rel_freq"] for item in values] == expected
 
 
 def test_separate_unusual_tokens_preserves_source_order_for_frequency_ties():

@@ -653,6 +653,29 @@ def test_letter_dash_split_is_enabled_by_default(duck_con):
     assert pipeline.run().fetchall()[0][0] == "PEN Y GRAIG"
 
 
+@pytest.mark.parametrize(
+    ("address", "expected"),
+    [
+        ("Pen y Fan", "PEN Y FAN"),
+        ("Pen-y-Fan Rd", "PEN Y FAN ROAD"),
+        ("Pen yr Allt", "PEN YR ALLT"),
+        ("Fable Pen Rd", "FABLE PENINSULA ROAD"),
+        ("Co Op Stores", "CO OP STORES"),
+        ("Co-Op Stores", "CO OP STORES"),
+        ("Fable Co Op Rd", "FABLE CO OP ROAD"),
+        ("Fable Co Office", "FABLE COMPANY OFFICE"),
+    ],
+)
+def test_full_cleaning_queue_preserves_names(duck_con, address, expected):
+    source = duck_con.sql(
+        "SELECT '1' AS unique_id, 1 AS ukam_address_id, ? AS address_concat, "
+        "NULL AS postcode",
+        params=[address],
+    )
+    cleaned = create_sql_pipeline(duck_con, source, QUEUE_CLEAN_FULL_ADDRESS).run()
+    assert cleaned.select("clean_full_address").fetchall() == [(expected,)]
+
+
 def test_full_cleaning_queue_normalises_preschool_spellings(duck_con):
     input_rel = duck_con.sql(
         """

@@ -1,13 +1,13 @@
 from __future__ import annotations
 
-import json
-import re
 from dataclasses import dataclass
-from functools import lru_cache
-from importlib.resources import files
 from typing import TYPE_CHECKING, Optional
 
 from uk_address_matcher.cleaning.address_vocabulary import _ADDRESS_VOCABULARY
+from uk_address_matcher.cleaning.steps.regexes import has_full_postcode
+from uk_address_matcher.cleaning.steps.road_resources import (
+    suffix_peel_regex_sql_literal as _build_suffix_peel_regex_sql_literal,
+)
 from uk_address_matcher.linking_model.matching.input_filters import (
     _restrict_canonical_to_messy_postcodes,
     _validate_inward_postcode_levenshtein,
@@ -177,13 +177,12 @@ def _peeled_address_matches(*, inward_postcode_levenshtein: int = 0) -> list[CTE
                 = regexp_extract_all(c.raw_text,'[0-9]+')
         GROUP BY m.id HAVING min(c.uid)<>max(c.uid)
     """
-    residual_sql = """
+    residual_sql = f"""
         SELECT m.id,m.postcode AS pc,string_split(m.txt,' ') AS words
-        FROM {national_input} m
-        ANTI JOIN {national_hits} h USING(id)
-        ANTI JOIN {conflicts} x USING(id)
-        WHERE regexp_full_match(m.postcode,
-            '(GIR 0AA|[A-Z][A-Z]?[0-9][A-Z0-9]? [0-9][A-Z][A-Z])')
+        FROM {{national_input}} m
+        ANTI JOIN {{national_hits}} h USING(id)
+        ANTI JOIN {{conflicts}} x USING(id)
+        WHERE {has_full_postcode("m.postcode")}
     """
     # Only expand canonical rows that start with a possible input stem.
     reference_sql = f"""
@@ -222,46 +221,6 @@ def _peeled_address_matches(*, inward_postcode_levenshtein: int = 0) -> list[CTE
         CTEStep("suffix_winners", _suffix_winners()),
         CTEStep("peeled_address_matches", final_sql),
     ]
-
-
-def _normalise_end_token(token: str) -> str:
-    return " ".join(token.strip().upper().split())
-
-
-@lru_cache(maxsize=1)
-def _load_end_tokens_for_regex() -> tuple[str, ...]:
-    data_path = files("uk_address_matcher.data").joinpath("common_uk_end_tokens.json")
-    data = json.loads(data_path.read_text(encoding="utf-8"))
-
-    aliases = data.get("aliases", {}) or {}
-    candidates = (
-        list(data.get("single_tokens", []) or [])
-        + list(data.get("multi_tokens", []) or [])
-        + list(aliases.keys())
-        + list(aliases.values())
-    )
-
-    seen: set[str] = set()
-    ordered: list[str] = []
-    for value in candidates:
-        if not isinstance(value, str):
-            continue
-        token = _normalise_end_token(value)
-        if not token or token in seen:
-            continue
-        seen.add(token)
-        ordered.append(token)
-
-    ordered.sort(key=lambda token: (-len(token.split()), -len(token), token))
-    return tuple(ordered)
-
-
-@lru_cache(maxsize=1)
-def _build_suffix_peel_regex_sql_literal() -> str:
-    tokens = _load_end_tokens_for_regex()
-    escaped = "|".join(re.escape(token).replace(r"\ ", " ") for token in tokens)
-    pattern = rf"(?:^|\s+)(?:{escaped})(?:\s+(?:{escaped}))*\s*$"
-    return pattern.replace("'", "''")
 
 
 def _compacted_address_sql(expression: str) -> str:

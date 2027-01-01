@@ -6,22 +6,10 @@ import hashlib
 import mimetypes
 import re
 import webbrowser
-from importlib.resources import files
 from pathlib import Path
 from urllib.parse import unquote
 
-from .app import WASM_EXTENSION_SOURCES
-
-
-def _static_root() -> Path:
-    package_root = Path(str(files("uk_address_matcher.labelling.app")))
-    static_root = package_root / "static"
-    if (static_root / "index.html").is_file():
-        return static_root
-    raise FileNotFoundError(
-        "The labelling app assets are not built. Run `npm ci && npm run build` "
-        "from frontend/labelling first."
-    )
+from .app import WASM_EXTENSION_SOURCES, _static_root
 
 
 def _data_url(path: Path) -> str:

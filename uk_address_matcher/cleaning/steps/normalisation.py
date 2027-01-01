@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from typing import Final
-
 from uk_address_matcher.cleaning.steps.regexes import (
+    POSTCODE_IN_ADDRESS,
+    POSTCODE_PARTS,
     construct_nested_call,
     expand_ground_floor_shorthand,
     join_room_identifier_suffix,
@@ -66,9 +66,6 @@ def _extract_postcode_from_address() -> str:
     Note: The postcode column must exist before this stage runs. This is ensured
     by _ensure_postcode_column() in pipelines.py at pipeline entry.
     """
-    # UK postcode regex: matches standard formats and GIR 0AA
-    uk_postcode_regex = r"\b(?:GIR ?0AA|[A-Z][A-HJ-Y]?\d[A-Z\d]? ?\d[A-Z]{2})\b"
-
     # Extract postcode from address only when one has not been supplied.
     # When a postcode is supplied, strip postcode-like suffixes only. Running
     # the broad regex over the whole address can remove valid fragments such as
@@ -90,13 +87,13 @@ def _extract_postcode_from_address() -> str:
             CASE
                 WHEN __existing_postcode IS NOT NULL THEN regexp_replace(
                     address_concat,
-                    '\\s+{uk_postcode_regex}$',
+                    '\\s+{POSTCODE_IN_ADDRESS}$',
                     '',
                     'gi'
                 )
                 ELSE regexp_replace(
                     address_concat,
-                    '{uk_postcode_regex}',
+                    '{POSTCODE_IN_ADDRESS}',
                     '',
                     'gi'
                 )
@@ -105,7 +102,7 @@ def _extract_postcode_from_address() -> str:
         CASE
             WHEN __existing_postcode IS NOT NULL THEN __existing_postcode
             ELSE NULLIF(
-                UPPER(regexp_extract(UPPER(address_concat), '{uk_postcode_regex}')),
+                UPPER(regexp_extract(UPPER(address_concat), '{POSTCODE_IN_ADDRESS}')),
                 ''
             )
         END AS postcode
@@ -165,13 +162,12 @@ def _canonicalise_postcode() -> str:
     Ensures that any postcode matching the UK format has a single space
     separating the outward and inward codes. Assumes 'postcode' is trimmed and uppercased.
     """
-    uk_postcode_regex: Final[str] = r"^([A-Z]{1,2}\d[A-Z\d]?|GIR)\s*(\d[A-Z]{2})$"
     sql = f"""
     SELECT
         * EXCLUDE (postcode),
         regexp_replace(
             postcode,
-            '{uk_postcode_regex}',
+            '{POSTCODE_PARTS}',
             '\\1 \\2'
         ) AS postcode
     FROM {{input}}
@@ -335,28 +331,6 @@ def _remove_duplicate_end_tokens() -> list[CTEStep]:
 
 
 @pipeline_stage(
-    name="clean_address_string_second_pass",
-    description=(
-        "Apply final cleaning operations to address without numbers: "
-        "remove extra spaces and trim"
-    ),
-    tags=["cleaning"],
-)
-def _clean_address_string_second_pass() -> str:
-    fn_call = construct_nested_call(
-        "address_without_numbers",
-        [remove_multiple_spaces, trim],
-    )
-    sql = f"""
-    SELECT
-        * EXCLUDE (address_without_numbers),
-        {fn_call} AS address_without_numbers
-    FROM {{input}}
-    """
-    return sql
-
-
-@pipeline_stage(
     name="normalise_abbreviations_and_units",
     description=(
         "Normalise address abbreviations (RD->ROAD) and "
@@ -429,16 +403,21 @@ def _normalise_abbreviations_and_units() -> list[CTEStep]:
 
     # 3) Vectorised transform over token list, then join back to a string
     cleaned_sql = """
+    WITH tokenised AS (
+        SELECT * EXCLUDE (clean_full_address),
+            string_split(COALESCE(clean_full_address, ''), ' ') AS __abbr_tokens
+        FROM {input}
+    )
     SELECT
-      address.* EXCLUDE (clean_full_address),
-      array_to_string(
-        list_transform(
-        string_split(COALESCE(address.clean_full_address, ''), ' '),
-        lambda x: COALESCE(map_extract(m.abbr_map, x)[1], x)
-        ),
-        ' '
-      ) AS clean_full_address
-    FROM {input} address
+        address.* EXCLUDE (__abbr_tokens),
+        array_to_string(list_transform(__abbr_tokens, lambda word, i:
+            CASE
+                WHEN word = 'CO' AND __abbr_tokens[i + 1] = 'OP' THEN word
+                WHEN word = 'PEN' AND __abbr_tokens[i + 1] IN ('Y', 'YR') THEN word
+                ELSE COALESCE(map_extract(m.abbr_map, word)[1], word)
+            END
+        ), ' ') AS clean_full_address
+    FROM tokenised address
     CROSS JOIN {abbr_map} m
     """
 

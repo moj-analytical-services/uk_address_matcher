@@ -372,27 +372,11 @@ def test_packaged_settings_include_promoted_commercial_features():
     conflict = numeric_context_levels["Numeric conflict with strong context (-4)"]
     assert conflict["m_probability"] < conflict["u_probability"]
 
-    numeric_context_conditions = [
-        level["sql_condition"]
-        for level in comparisons["address_structure_numeric_context"]["comparison_levels"]
-        if "regexp_replace(regexp_replace(clean_full_address_l" in level["sql_condition"]
-    ]
-    assert len(numeric_context_conditions) == 2
-    assert all(
-        "numeric_tokens_r IS NOT NULL" in condition
-        for condition in numeric_context_conditions
-    )
-    assert all(
-        "lower(clean_full_address" not in condition
-        for condition in numeric_context_conditions
-    )
-    assert all(
-        "clean_full_address_numeric_context" not in condition
-        for condition in numeric_context_conditions
-    )
-    assert all(
-        "clean_full_address_r" in condition for condition in numeric_context_conditions
-    )
+    for level in (exact, conflict):
+        condition = level["sql_condition"]
+        assert "numeric_tokens_r IS NOT NULL" in condition
+        assert "ukam_numeric_shape_l = ukam_numeric_shape_r" in condition
+        assert "regexp_replace" not in condition
 
 
 def test_canonical_preparation_carries_distinguishing_lexical_tokens():

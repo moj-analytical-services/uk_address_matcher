@@ -1,4 +1,5 @@
 import duckdb
+import pytest
 
 from uk_address_matcher import AddressMatcher, SplinkStage
 from uk_address_matcher.post_linkage.distinguishing_features.numeric_range import (
@@ -387,7 +388,8 @@ def test_numeric_range_adjustment_respects_configured_cap():
     con.close()
 
 
-def test_numeric_range_candidate_pool_can_rescue_raw_rank_six():
+@pytest.mark.parametrize("slots, last_id", [(0, "L5"), (1, "L6")])
+def test_numeric_range_candidate_pool_can_rescue_raw_rank_six(slots, last_id):
     con = duckdb.connect()
     empty = f"NULL::{_RANGE_TYPE}"
     candidate_rows = []
@@ -419,7 +421,7 @@ def test_numeric_range_candidate_pool_can_rescue_raw_rank_six():
         relation,
         NumericRangeRerankerConfig(lower_endpoint_tf_weight=0.0),
         top_n_matches=5,
-        numeric_candidate_slots=1,
+        numeric_candidate_slots=slots,
         numeric_search_depth=6,
     )
     rows = (
@@ -432,8 +434,8 @@ def test_numeric_range_candidate_pool_can_rescue_raw_rank_six():
     con.close()
 
     assert len(rows) == 5
-    assert rows[0][0] == "L6"
-    assert {row[0] for row in rows} == {"L1", "L2", "L3", "L4", "L6"}
+    assert rows[0][0] == ("L6" if slots else "L1")
+    assert {row[0] for row in rows} == {"L1", "L2", "L3", "L4", last_id}
 
 
 def test_numeric_window_metadata_is_derived_only_from_supported_tokens():
@@ -449,7 +451,7 @@ def test_numeric_window_metadata_is_derived_only_from_supported_tokens():
         canonical_addresses=addresses,
         addresses_to_match=addresses.limit(1),
         con=con,
-        stages=[SplinkStage(minimum_match_weight=-50)],
+        stages=[SplinkStage()],
         show_progress=False,
     )
     matcher._resolve_canonical_data()
@@ -480,10 +482,7 @@ def test_enabled_splink_path_collapses_intermediate_numeric_columns():
         "('M', '21 HIGH STREET', 'ST1 1AA')"
         ") AS t(unique_id, address_concat, postcode)"
     )
-    stage = SplinkStage(
-        minimum_match_weight=-50,
-        minimum_distinguishability=None,
-    )
+    stage = SplinkStage()
     matcher = AddressMatcher(
         canonical_addresses=canonical,
         addresses_to_match=messy,
@@ -491,8 +490,24 @@ def test_enabled_splink_path_collapses_intermediate_numeric_columns():
         stages=[stage],
         show_progress=False,
     )
-    matcher.match()
-    prediction_columns = con.table(stage.predictions_table).columns
+    result = matcher.match()
+    predictions = result._splink_predictions()
+    prediction_columns = predictions.columns
+    [(raw_table,)] = con.sql("""
+        SELECT table_name FROM duckdb_tables()
+        WHERE starts_with(table_name, '__splink__df_predict_')
+    """).fetchall()
+    stored = con.table(raw_table)
+    assert "mw_numeric_token_1" in stored.columns
+    assert {
+        "numeric_range_l",
+        "clean_full_address_r",
+        "common_end_tokens_hist_l",
+    }.isdisjoint(stored.columns)
+    assert predictions.select(
+        "numeric_range_l.lower, numeric_range_l.upper, "
+        "numeric_range_r, clean_full_address_r"
+    ).fetchall() == [(20, 23, None, "21 HIGH STREET")]
 
     assert "legacy_numeric_bits" not in prediction_columns
     assert "numeric_range_l" in prediction_columns
@@ -519,11 +534,7 @@ def test_enabled_debug_retention_keeps_factors_without_range_bits():
         "('M', '21 HIGH STREET', 'ST1 1AA')"
         ") AS t(unique_id, address_concat, postcode)"
     )
-    stage = SplinkStage(
-        retain_intermediate_calculation_columns=True,
-        minimum_match_weight=-50,
-        minimum_distinguishability=None,
-    )
+    stage = SplinkStage(retain_intermediate_calculation_columns=True)
     matcher = AddressMatcher(
         canonical_addresses=canonical,
         addresses_to_match=messy,
@@ -551,7 +562,7 @@ def test_splink_always_collapses_numeric_factors():
         "('M', '21 HIGH STREET', 'ST1 1AA')"
         ") AS t(unique_id, address_concat, postcode)"
     )
-    stage = SplinkStage(minimum_match_weight=-50)
+    stage = SplinkStage()
     matcher = AddressMatcher(
         canonical_addresses=canonical,
         addresses_to_match=messy,

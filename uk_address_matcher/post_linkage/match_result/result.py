@@ -15,6 +15,7 @@ from uk_address_matcher.analysis.accuracy_analysis import (
 )
 from uk_address_matcher.analysis.accuracy_sql import build_threshold_metrics_sql
 from uk_address_matcher.analysis.accuracy_table import build_accuracy_table
+from uk_address_matcher.analysis.match_flow import build_match_flow_chart_definition
 from uk_address_matcher.analysis.splink_comparison_metrics import (
     SplinkModelComparisonOutput,
     build_splink_model_comparison,
@@ -167,6 +168,7 @@ class MatchResult:
             "match_reason",
             "match_weight",
             "distinguishability",
+            "match_confidence",
         ]
         available = {identifiers.get(column, column) for column in self._relation.columns}
         cols = [c for c in preferred if c in available]
@@ -348,9 +350,17 @@ class MatchResult:
 
         return _calculate_match_metrics(self._relation, order=order)
 
-    def _has_splink(self) -> bool:
-        """True when a Splink stage was configured in the pipeline."""
-        return self._splink_stage is not None
+    def match_flow_chart(self, use_labels: bool = True) -> Any:
+        """Show how many addresses each stage matched and how many remain unmatched.
+
+        With ``ukam_label``, mismatch rates use only matches with a known label.
+        Pass ``use_labels=False`` to show the flow without checking labels.
+        """
+        labelled = use_labels and "ukam_label" in self._relation.columns
+        chart = build_match_flow_chart_definition(
+            self._stage_diagnostics, self._relation if labelled else None
+        )
+        return render_chart_definition(chart)
 
     def _require_splink_stage(self) -> SplinkStage:
         """Return the configured SplinkStage or raise if unavailable."""

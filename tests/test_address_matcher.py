@@ -281,9 +281,9 @@ def test_chunked_splink_reuses_and_cleans_canonical_cache(
     def register_index(index):
         original_register_index(index)
         assert con.sql(
-            "SELECT count(*) FROM duckdb_tables() WHERE table_name = ?",
+            "SELECT temporary FROM duckdb_views() WHERE view_name = ?",
             params=[matcher._inverted_index_table_name],
-        ).fetchall() == [(int(matcher.matching_num_chunks == 1),)]
+        ).fetchall() == [(True,)]
 
     monkeypatch.setattr(matcher, "_register_inverted_index", register_index)
     expected = None if fail_on_second_chunk else matcher.match()
@@ -913,10 +913,7 @@ def test_v1_2_0_prepared_canonical_matches(con):
             stages=[
                 ExactMatchStage(),
                 PeeledAddressStage(),
-                SplinkStage(
-                    minimum_match_weight=12,
-                    retain_intermediate_calculation_columns=True,
-                ),
+                SplinkStage(retain_intermediate_calculation_columns=True),
             ],
             run_mode=run_mode,
         )
@@ -1168,10 +1165,7 @@ def test_match_with_custom_splink_stage(con, canonical_data, messy_data):
         con=con,
         stages=[
             ExactMatchStage(),
-            SplinkStage(
-                minimum_match_weight=5.0,
-                retain_intermediate_calculation_columns=True,
-            ),
+            SplinkStage(retain_intermediate_calculation_columns=True),
         ],
     )
     result = matcher.match()
@@ -1181,7 +1175,7 @@ def test_match_with_custom_splink_stage(con, canonical_data, messy_data):
 
 @pytest.mark.parametrize("mode", ["low", "medium", "high"])
 def test_raw_matching_without_reranking(con, canonical_data, messy_data, mode):
-    stage = SplinkStage(rerank_candidates=False)
+    stage = SplinkStage()._disable_reranker()
     matcher = AddressMatcher(
         canonical_addresses=canonical_data,
         addresses_to_match=messy_data.project("""
@@ -1198,6 +1192,7 @@ def test_raw_matching_without_reranking(con, canonical_data, messy_data, mode):
         assert result.matches().project("address_id, canonical_address_id").order(
             "address_id"
         ).fetchall() == [("M1", "C1"), ("M2", "C2")]
+        assert result.matches().filter("match_confidence IS NOT NULL").fetchall() == []
         raw = con.table(stage.predictions_table)
         unadjusted = con.table(stage.improved_predictions_table)
         columns = "ukam_address_id_l, ukam_address_id_r, match_weight"
@@ -1295,7 +1290,7 @@ def test_splink_matching_preserves_user_tables_with_legacy_internal_names(
         canonical_addresses=canonical_data,
         addresses_to_match=messy_data,
         con=con,
-        stages=[SplinkStage(minimum_match_weight=-20.0)],
+        stages=[SplinkStage()],
     ).match()
 
     assert result.matches().count("*").fetchall()[0][0] == 2
@@ -1323,7 +1318,7 @@ def test_splink_stage_failure_restores_user_tables_and_leaves_no_leftovers(
         canonical_addresses=canonical_data,
         addresses_to_match=messy_data,
         con=con,
-        stages=[SplinkStage(minimum_match_weight=-20.0)],
+        stages=[SplinkStage()],
         matching_num_chunks=matching_num_chunks,
     )
     # Matcher input bindings remain available for retrying a failed run.
@@ -1347,7 +1342,7 @@ def test_splink_stage_failure_restores_user_tables_and_leaves_no_leftovers(
 
 def test_match_result_close_is_scoped_and_idempotent(con, canonical_data, messy_data):
     baseline = _catalogue_snapshot(con)
-    stages = [SplinkStage(minimum_match_weight=-20.0)]
+    stages = [SplinkStage()]
 
     first_result = AddressMatcher(
         canonical_addresses=canonical_data,
@@ -1356,6 +1351,14 @@ def test_match_result_close_is_scoped_and_idempotent(con, canonical_data, messy_
         stages=stages,
     ).match()
 
+    assert not any(
+        name.startswith(("__splink__blocked_id_pairs", "__ukam__splink__hybrid_blocked"))
+        for name in _catalogue_snapshot(con) - baseline
+    )
+    first_view = stages[0].predictions_table
+    assert con.execute(
+        "SELECT temporary FROM duckdb_views() WHERE view_name = ?", [first_view]
+    ).fetchall() == [(True,)]
     first_predictions = first_result._splink_predictions().fetchall()
     second_messy = _make_addresses(
         con,
@@ -1378,6 +1381,7 @@ def test_match_result_close_is_scoped_and_idempotent(con, canonical_data, messy_
     second_predictions = second_result._splink_predictions().fetchall()
     # Closing the earlier result must not break the later live one
     first_result.close()
+    assert first_view not in _catalogue_snapshot(con)
     assert second_result.matches().count("*").fetchall()[0][0] == 1
     assert second_result._splink_predictions().fetchall() == second_predictions
 
@@ -1422,7 +1426,7 @@ def test_file_backed_database_is_clean_after_close(canonical_data, con, tmp_path
             canonical_addresses=canonical,
             addresses_to_match=messy,
             con=file_con,
-            stages=[ExactMatchStage(), SplinkStage(minimum_match_weight=-20.0)],
+            stages=[ExactMatchStage(), SplinkStage()],
         )
         # Input registrations belong to the reusable matcher, not one result.
         baseline = _catalogue_snapshot(file_con)
@@ -1676,7 +1680,7 @@ def test_canonical_address_filter_applies_to_relation(con):
 def test_stage_repr_is_concise_and_informative():
     exact_repr = repr(ExactMatchStage())
     peeled_repr = repr(PeeledAddressStage())
-    splink_repr = repr(SplinkStage(minimum_match_weight=7.0))
+    splink_repr = repr(SplinkStage(minimum_match_confidence=0.95))
     trigram_repr = repr(UniqueTrigramStage(min_unique_hits=2))
 
     assert exact_repr.startswith("ExactMatchStage()")
@@ -1691,7 +1695,7 @@ def test_stage_repr_is_concise_and_informative():
     assert "Match a unique property after peeling locality names." in peeled_repr
     assert "\n  Import:  from uk_address_matcher import PeeledAddressStage" in peeled_repr
 
-    assert splink_repr.startswith("SplinkStage(minimum_match_weight=7.0)")
+    assert splink_repr.startswith("SplinkStage(minimum_match_confidence=0.95)")
     assert "\n  Purpose:" in splink_repr
     assert "Probabilistic matching stage built on Splink." in splink_repr
     assert "\n  Import:  from uk_address_matcher import SplinkStage" in splink_repr

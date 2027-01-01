@@ -16,7 +16,6 @@ from duckdb import (
 from splink import DuckDBAPI, Linker, SettingsCreator, block_on
 from sqlglot import exp, parse_one
 
-from uk_address_matcher.cleaning.address_vocabulary import _ADDRESS_VOCABULARY as vocab
 from uk_address_matcher.cleaning.local_keys import _ensure_local_key_evidence
 from uk_address_matcher.cleaning.materialisation import _parquet_preserves_type
 from uk_address_matcher.cleaning.pipelines import _classify_numericless
@@ -24,6 +23,7 @@ from uk_address_matcher.cleaning.rehydration.token_views import (
     _distinguishing_lexical_tokens_expression,
     _distinguishing_token_parts_view_expressions,
     _ensure_sub_premise_views,
+    _with_comparison_text,
 )
 from uk_address_matcher.post_linkage.distinguishing_features.numeric_range import (
     ensure_numeric_range_struct,
@@ -160,7 +160,7 @@ def _align_clean_address_token_columns(
     df_addresses_to_match: DuckDBPyRelation,
     df_addresses_to_search_within: DuckDBPyRelation,
 ) -> tuple[DuckDBPyRelation, DuckDBPyRelation]:
-    """Validate cleaned-address columns and derive semantic types on both inputs."""
+    """Validate cleaned addresses and derive comparison text on both inputs."""
     required_columns = {"clean_full_address", "clean_full_address_tokens"}
     for relation_name, relation in (
         ("addresses_to_match", df_addresses_to_match),
@@ -172,12 +172,9 @@ def _align_clean_address_token_columns(
                 f"{relation_name} is missing required cleaned address columns: "
                 f"{', '.join(missing_columns)}"
             )
-    semantic_types = SQLExpression(
-        vocab.semantic_types_sql("clean_full_address_tokens")
-    ).alias("address_semantic_types")
     return (
-        df_addresses_to_match.select(StarExpression(), semantic_types),
-        df_addresses_to_search_within.select(StarExpression(), semantic_types),
+        _with_comparison_text(df_addresses_to_match),
+        _with_comparison_text(df_addresses_to_search_within),
     )
 
 

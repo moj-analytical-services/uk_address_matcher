@@ -2,24 +2,41 @@ from __future__ import annotations
 
 from contextlib import ExitStack
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, ClassVar, Literal
+from typing import TYPE_CHECKING, ClassVar, Literal, Self
 
 from uk_address_matcher.cleaning.local_keys import (
     _ensure_local_key_evidence,
+    _fuzzy_name_candidates,
+    _lettered_flat_aliases,
     _local_key_workspace,
     add_local_key_features,
 )
+from uk_address_matcher.cleaning.rehydration.token_views import _with_flat_comparison_text
 from uk_address_matcher.cleaning.steps.hybrid_blocking import (
     _hybrid_new_blocked_pairs,
 )
 from uk_address_matcher.cleaning.steps.unseen_tokens import _with_unseen_words
 from uk_address_matcher.linking_model import splink_model
-from uk_address_matcher.linking_model.matching.stages.base_stage import MatchingStage
+from uk_address_matcher.linking_model.matching.stages._sql_helpers import run_sql_pipeline
+from uk_address_matcher.linking_model.matching.stages.base_stage import (
+    MatchingStage,
+    _cleanup_matching_input_aliases,
+)
+from uk_address_matcher.linking_model.matching.stages.local_keys import (
+    _local_key_recovery,
+)
 from uk_address_matcher.post_linkage import analyse_results
 from uk_address_matcher.post_linkage.distinguishing_features import (
     learned_reranking,
     property_text,
     relation_markers,
+)
+from uk_address_matcher.post_linkage.distinguishing_features.acceptance import (
+    _accept_shortlist,
+    _apply_contextual_acceptance,
+    _contextual_eligibility,
+    _learned_reports_with_support,
+    _source_context,
 )
 from uk_address_matcher.post_linkage.distinguishing_features.name_aliases import (
     _preserve_anchored_name_aliases,
@@ -29,18 +46,13 @@ from uk_address_matcher.post_linkage.distinguishing_features.numeric_range impor
     ensure_numeric_range_struct,
     project_splink_predictions,
 )
-from uk_address_matcher.post_linkage.distinguishing_features.runner_up_acceptance import (
-    _accept_shortlist,
-    _acceptance_conditions,
-    _apply_learned_acceptance,
-    _source_context,
-)
 from uk_address_matcher.post_linkage.identify_distinguishing_tokens import (
     _improve_predictions_using_distinguishing_tokens,
     _rerank_guarded_premise_names,
 )
 from uk_address_matcher.sql_pipeline.helpers import (
     _drop_table_and_registered_aliases,
+    _quote_identifier,
     _uid,
 )
 from uk_address_matcher.sql_pipeline.match_reasons import MatchReason
@@ -53,66 +65,76 @@ if TYPE_CHECKING:
     from uk_address_matcher.sql_pipeline.runner import DebugOptions
 
 
-_RERANKER_COLUMNS = (
-    "common_end_tokens_hist",
-    "clean_full_address",
-    "postcode",
-    "road_1_norm",
-)
-_RANGE_INPUT_COLUMNS = ("numeric_range", "numeric_tokens", "flat_identity")
-_RANGE_AUDIT_COLUMNS = (
-    "legacy_numeric_bits",
-    "numeric_range_relationship",
-    "numeric_range_guard_passed",
-    "numeric_range_guard_reason",
-    "numeric_range_base_bits",
-    "numeric_range_tf_bits",
-    "numeric_range_adjustment",
-)
-
-
 def _materialise_splink_table(
     con: duckdb.DuckDBPyConnection,
     relation: duckdb.DuckDBPyRelation,
     purpose: str,
+    *,
+    storage: Literal["TABLE", "VIEW"] = "TABLE",
 ) -> str:
     name = f"__ukam__splink__{purpose}__{_uid()}"
-    con.execute(f'CREATE TEMP TABLE "{name}" AS {relation.sql_query()}').fetchall()
+    con.execute(f'CREATE TEMP {storage} "{name}" AS {relation.sql_query()}').fetchall()
     return name
+
+
+def _with_prediction_addresses(
+    con: duckdb.DuckDBPyConnection,
+    predictions: duckdb.DuckDBPyRelation,
+    canonical: duckdb.DuckDBPyRelation,
+    messy: duckdb.DuckDBPyRelation,
+    columns: list[str],
+) -> duckdb.DuckDBPyRelation:
+    """Store address evidence once per scored row, preserving Splink's column order."""
+    joins = []
+    for side, addresses in (("l", canonical), ("r", messy)):
+        rows = con.sql(f"""
+            SELECT ukam_address_id, {", ".join(columns)}
+            FROM ({addresses.sql_query()}) AS addresses
+            SEMI JOIN ({predictions.sql_query()}) AS p
+              ON addresses.ukam_address_id = p.ukam_address_id_{side}
+        """)
+        table = _materialise_splink_table(con, rows, f"addresses_{side}")
+        joins.append(
+            f"JOIN {table} {side} ON p.ukam_address_id_{side} = {side}.ukam_address_id"
+        )
+
+    fields = [f"p.{_quote_identifier(column)}" for column in predictions.columns]
+    position = predictions.columns.index("unique_id_l")
+    fields[position:position] = [
+        f"{side}.{column} AS {column}_{side}" for column in columns for side in ("l", "r")
+    ]
+    return con.sql(f"""
+        SELECT {", ".join(fields)}
+        FROM ({predictions.sql_query()}) AS p
+        {" ".join(joins)}
+    """)
 
 
 @dataclass(repr=False, kw_only=True)
 class SplinkStage(MatchingStage):
     """Probabilistic matching stage built on Splink.
 
-    Usually run after deterministic stages. Returns the winner's
-    ``match_weight`` and its lead over the runner-up (``distinguishability``).
+    With the bundled model and reranking, ``match_confidence`` ranges from
+    0 to 1. Higher scores mean stronger support for the chosen property.
 
     Args:
-        acceptance_profile: Sets the cut-off for accepting the top candidate
-            after reranking. ``"balanced"`` is tuned for F1 (balancing precision
-            and recall); ``"precision"`` prioritises fewer false matches. With
-            the bundled model and reranking enabled, precision reports a subset
-            of balanced matches.
-        minimum_match_weight: Minimum ``match_weight`` required after reranking.
-        minimum_distinguishability: Minimum distinguishability required after
-            reranking. Use ``None`` to disable this minimum. When there is no
-            runner-up, this minimum does not apply.
+        acceptance_profile: ``"balanced"`` (default) aims to match more addresses.
+            ``"precision"`` applies stricter checks to reduce incorrect matches.
+        minimum_match_confidence: Optional inclusive minimum from 0 to 1
+            applied after the profile. Requires the bundled model and reranking.
         custom_splink_settings: Optional custom Splink settings. Character
             retrieval is disabled so the custom blocking rules are respected.
             Use ``None`` for the bundled model.
         retain_intermediate_calculation_columns: Retain Splink comparison
             columns needed for debugging and waterfall charts.
-        rerank_candidates: Apply candidate-level reranking to the Splink scores.
-            When disabled, apply rule-based acceptance to the unadjusted scores.
     """
 
     acceptance_profile: Literal["balanced", "precision"] = "balanced"
-    minimum_match_weight: float = -20.0
-    minimum_distinguishability: float | None = 0.1
+    minimum_match_confidence: float | None = None
     custom_splink_settings: SettingsCreator | None = field(default=None, repr=False)
     retain_intermediate_calculation_columns: bool = False
-    rerank_candidates: bool = True
+    _reranker_enabled: bool = field(default=True, init=False)
+    _classifier_enabled: bool = field(default=True, init=False)
 
     _predict_threshold_match_weight: ClassVar[float] = -20
     _improve_threshold_match_weight: ClassVar[float] = -20
@@ -123,6 +145,9 @@ class SplinkStage(MatchingStage):
     _reranker_bigram_reward_multiplier: ClassVar[float] = 2.2
     _include_full_postcode_block: ClassVar[bool] = False
     _include_outside_postcode_block: ClassVar[bool] = True
+    _rates_codes: duckdb.DuckDBPyRelation | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
     _local_keys_enabled: bool = field(default=True, init=False, repr=False, compare=False)
     _hybrid_sidecar: _HybridSidecar | None = field(
         default=None, init=False, repr=False, compare=False
@@ -146,6 +171,38 @@ class SplinkStage(MatchingStage):
         if self.acceptance_profile not in {"balanced", "precision"}:
             raise ValueError("acceptance_profile must be 'balanced' or 'precision'.")
 
+        minimum = self.minimum_match_confidence
+        if minimum is not None:
+            if (
+                isinstance(minimum, bool)
+                or not isinstance(minimum, (float, int))
+                or not 0 <= minimum <= 1
+            ):
+                raise ValueError("minimum_match_confidence must be between 0 and 1.")
+            if not self._uses_confidence:
+                raise ValueError("minimum_match_confidence requires bundled reranking.")
+
+    @property
+    def _uses_confidence(self) -> bool:
+        return (
+            self._reranker_enabled
+            and self._classifier_enabled
+            and self.custom_splink_settings is None
+        )
+
+    def _disable_classifier(self) -> Self:
+        """Use rule-based acceptance on this stage, without calibrated confidence."""
+        if self.minimum_match_confidence is not None:
+            raise ValueError("minimum_match_confidence requires the classifier.")
+        self._classifier_enabled = False
+        return self
+
+    def _disable_reranker(self) -> Self:
+        """Use raw Splink weights. The classifier needs reranked features."""
+        self._disable_classifier()
+        self._reranker_enabled = False
+        return self
+
     def _release_splink_tables(self) -> None:
         """Drop this run's Splink tables via Splink's public API."""
         for frame in self._owned_splink_frames:
@@ -153,6 +210,47 @@ class SplinkStage(MatchingStage):
                 force_non_splink_table=True
             )
         self._owned_splink_frames = ()
+
+    def run(
+        self,
+        con: duckdb.DuckDBPyConnection,
+        stage_name: str,
+        results_table: str,
+        df_unmatched: duckdb.DuckDBPyRelation,
+        df_canonical: duckdb.DuckDBPyRelation,
+        debug_options: DebugOptions | None = None,
+        explain: bool = False,
+    ) -> None:
+        super().run(
+            con,
+            stage_name,
+            results_table,
+            df_unmatched,
+            df_canonical,
+            debug_options,
+            explain,
+        )
+        if (
+            explain
+            or not self._local_keys_enabled
+            or not self._uses_confidence
+            or self.acceptance_profile != "balanced"
+            or self.minimum_match_confidence is not None
+            or "local_key_index" not in df_canonical.columns
+        ):
+            return
+
+        # The runner's lazy unmatched relation now excludes accepted Splink rows.
+        matches = run_sql_pipeline(
+            con,
+            [_local_key_recovery(results_table)],
+            "local_key",
+            df_unmatched,
+            df_canonical,
+            debug_options,
+        )
+        self._write_matches_to_results(con, "local_key", results_table, matches)
+        _cleanup_matching_input_aliases(con)
 
     def find_matches(
         self,
@@ -163,6 +261,8 @@ class SplinkStage(MatchingStage):
         debug_options: DebugOptions | None = None,
         explain: bool = False,
     ) -> duckdb.DuckDBPyRelation | None:
+        if self.minimum_match_confidence is not None and not self._uses_confidence:
+            raise ValueError("minimum_match_confidence requires the classifier.")
         if explain or not df_unmatched.select("1").limit(1).fetchall():
             return None
 
@@ -176,6 +276,7 @@ class SplinkStage(MatchingStage):
         workspace = ExitStack()
         try:
             source_context = _source_context(con, df_unmatched)
+            incoming = df_unmatched
             canonical_addresses = df_canonical
             if self._local_keys_enabled:
                 workspace.enter_context(_local_key_workspace(con))
@@ -186,15 +287,21 @@ class SplinkStage(MatchingStage):
                 df_unmatched = _ensure_local_key_evidence(df_unmatched)
                 df_canonical = _ensure_local_key_evidence(df_canonical)
 
-            linker_columns = list(_RERANKER_COLUMNS)
+            reranker_columns = (
+                "common_end_tokens_hist",
+                "clean_full_address",
+                "postcode",
+                "road_1_norm",
+            )
+            linker_columns = list(reranker_columns)
+            shared_columns = set(df_unmatched.columns).intersection(df_canonical.columns)
+            range_inputs = NumericRangeRerankerConfig.input_columns
             numeric_range_reranker = None
-            if self.rerank_candidates and set(_RANGE_INPUT_COLUMNS).issubset(
-                set(df_unmatched.columns).intersection(df_canonical.columns)
-            ):
+            if self._reranker_enabled and set(range_inputs).issubset(shared_columns):
                 numeric_range_reranker = NumericRangeRerankerConfig()
                 df_unmatched = ensure_numeric_range_struct(df_unmatched)
                 df_canonical = ensure_numeric_range_struct(df_canonical)
-                linker_columns.extend(_RANGE_INPUT_COLUMNS)
+                linker_columns.extend(range_inputs)
 
             if self.custom_splink_settings is None or splink_model._uses_unseen_evidence(
                 self.custom_splink_settings.create_settings_dict("duckdb")
@@ -209,13 +316,41 @@ class SplinkStage(MatchingStage):
                 df_unmatched = splink_model._ensure_unseen_evidence(df_unmatched)
                 df_canonical = splink_model._ensure_unseen_evidence(df_canonical)
 
+            flat_aliases = None
+            linker_input = df_unmatched
+            if self.custom_splink_settings is None and "road_1_norm" in shared_columns:
+                flat_aliases = _lettered_flat_aliases(con, df_unmatched, df_canonical)
+                linker_input = _with_flat_comparison_text(con, df_unmatched, flat_aliases)
+
+            if self.custom_splink_settings is None:
+                # Compute once, before Splink reads its input for blocking and scoring.
+                candidates = _fuzzy_name_candidates(con, incoming, canonical_addresses)
+                names = _materialise_splink_table(con, candidates, "name_candidates")
+                workspace.callback(_drop_table_and_registered_aliases, con, names)
+                linker_input = con.sql(f"""
+                    SELECT s.* REPLACE (
+                        CASE WHEN f.fuzzy_id IS NULL
+                            OR list_contains(exploding_unique_ids, f.fuzzy_id)
+                            THEN exploding_unique_ids
+                            ELSE list_append(exploding_unique_ids, f.fuzzy_id)
+                        END AS exploding_unique_ids
+                    )
+                    FROM ({linker_input.sql_query()}) s
+                    LEFT JOIN {names} f USING (ukam_address_id)
+                """)
+
+            defer_addresses = (
+                self._uses_confidence
+                and not self.retain_intermediate_calculation_columns
+                and set(linker_columns).issubset(shared_columns)
+            )
             linker = splink_model._get_linker(
-                df_addresses_to_match=df_unmatched,
+                df_addresses_to_match=linker_input,
                 df_addresses_to_search_within=df_canonical,
                 con=con,
                 include_full_postcode_block=self._include_full_postcode_block,
                 include_outside_postcode_block=self._include_outside_postcode_block,
-                additional_columns_to_retain=linker_columns,
+                additional_columns_to_retain=[] if defer_addresses else linker_columns,
                 retain_intermediate_calculation_columns=True,
                 retain_signature_map_columns=(
                     self.retain_intermediate_calculation_columns
@@ -230,7 +365,10 @@ class SplinkStage(MatchingStage):
             self.linker = linker
 
             blocked_pairs = linker.inference.compute_blocked_pairs_for_predict_chunk()
-            owned_frames.append(blocked_pairs)
+            blocking = workspace.enter_context(ExitStack())
+            blocking.callback(
+                blocked_pairs.drop_table_from_database_and_remove_from_cache
+            )
 
             if self._hybrid_sidecar is not None:
                 # Retrieval excludes already-blocked properties before expansion.
@@ -248,19 +386,24 @@ class SplinkStage(MatchingStage):
                         f"SELECT * FROM ({extra_pairs.sql_query()})"
                     )
                     name = _materialise_splink_table(con, combined, "hybrid_blocked")
-                workspace.callback(_drop_table_and_registered_aliases, con, name)
+                blocking.close()
+                blocking.callback(_drop_table_and_registered_aliases, con, name)
                 blocked_pairs = linker.table_management.register_table(name, name)
-                owned_frames.append(blocked_pairs)
+                blocking.callback(
+                    blocked_pairs.drop_table_from_database_and_remove_from_cache,
+                    force_non_splink_table=True,
+                )
             linker.table_management.register_blocked_pairs_for_predict(blocked_pairs)
             df_predict = linker.inference.predict(
                 threshold_match_weight=self._predict_threshold_match_weight
             )
             owned_frames.append(df_predict)
+            blocking.close()
             raw_prediction_ddb = df_predict.as_duckdbpyrelation()
-            # The fitted model needs both bundled comparisons and reranker evidence.
-            use_learned_acceptance = (
-                self.rerank_candidates and self.custom_splink_settings is None
-            )
+            if defer_addresses:
+                raw_prediction_ddb = _with_prediction_addresses(
+                    con, raw_prediction_ddb, df_canonical, df_unmatched, linker_columns
+                )
 
             prediction_output = project_splink_predictions(
                 con,
@@ -269,10 +412,11 @@ class SplinkStage(MatchingStage):
                     self.retain_intermediate_calculation_columns
                 ),
             )
+            # The result owns df_predict for the lifetime of this inspection view.
             self.predictions_table = _materialise_splink_table(
-                con, prediction_output, "predictions"
+                con, prediction_output, "predictions", storage="VIEW"
             )
-            if self.rerank_candidates:
+            if self._reranker_enabled:
                 prediction_columns = set(prediction_output.columns)
                 df_predict_for_improvement = _preserve_anchored_name_aliases(
                     con, raw_prediction_ddb, df_unmatched
@@ -295,7 +439,7 @@ class SplinkStage(MatchingStage):
                     BIGRAM_REWARD_MULTIPLIER=self._reranker_bigram_reward_multiplier,
                     additional_columns_to_retain=[
                         column
-                        for column in _RERANKER_COLUMNS
+                        for column in reranker_columns
                         if {f"{column}_l", f"{column}_r"} <= prediction_columns
                     ]
                     or None,
@@ -305,7 +449,7 @@ class SplinkStage(MatchingStage):
                     _projection=(
                         "full" if self.retain_intermediate_calculation_columns else "lean"
                     ),
-                    _retain_acceptance_features=use_learned_acceptance,
+                    _retain_acceptance_features=self._uses_confidence,
                 )
                 workspace.callback(
                     _drop_table_and_registered_aliases, con, df_improved.alias
@@ -329,7 +473,7 @@ class SplinkStage(MatchingStage):
                     con,
                     adjusted,
                     source_context,
-                    _retain_acceptance_features=use_learned_acceptance,
+                    _retain_acceptance_features=self._uses_confidence,
                 )
             else:
                 adjusted = con.table(self.predictions_table).project(
@@ -350,43 +494,68 @@ class SplinkStage(MatchingStage):
             )
 
             best = con.table(self.best_matches_table)
-            eligibility_profile = (
-                "balanced" if use_learned_acceptance else self.acceptance_profile
-            )
             accepted = _accept_shortlist(
                 con,
                 best,
                 source_context,
-                _acceptance_conditions(
-                    eligibility_profile,
-                    self.minimum_match_weight,
-                    self.minimum_distinguishability,
-                ),
-                third_contender_floor=(
-                    self.minimum_match_weight
-                    if eligibility_profile == "balanced"
-                    else None
-                ),
+                self._improve_threshold_match_weight,
+                profile="balanced" if self._uses_confidence else self.acceptance_profile,
             )
-            if use_learned_acceptance:
+            if self._uses_confidence:
                 evidence = con.table(self.improved_predictions_table)
                 if numeric_range_reranker is None:
                     evidence = evidence.project(
                         "*, 0.0::DOUBLE AS numeric_range_adjustment"
                     )
-                accepted = _apply_learned_acceptance(
+                reports = _learned_reports_with_support(
                     con,
                     accepted,
                     best,
                     evidence,
                     raw_prediction_ddb,
-                    self.acceptance_profile,
                     canonical=canonical_addresses,
                 )
+                frozen = _materialise_splink_table(con, reports, "first_pass")
+                eligibility = _contextual_eligibility(
+                    con,
+                    best,
+                    source_context,
+                    self._improve_threshold_match_weight,
+                )
+                if (
+                    self._hybrid_sidecar is not None
+                    and flat_aliases is not None
+                    and {"sub_premise_role", "sub_premise_identifier"} <= shared_columns
+                ):
+                    # Without a postcode the alternate spelling is evidence for
+                    # contextual review only. Keep the original Splink comparison.
+                    flat_aliases = flat_aliases.union(
+                        _lettered_flat_aliases(
+                            con, df_unmatched, df_canonical, missing_postcode=True
+                        )
+                    )
+                accepted = _apply_contextual_acceptance(
+                    con,
+                    best,
+                    con.table(frozen),
+                    eligibility,
+                    self.acceptance_profile,
+                    self._predict_threshold_match_weight,
+                    canonical=canonical_addresses,
+                    flat_aliases=flat_aliases,
+                    rates_codes=self._rates_codes,
+                    source=source_context,
+                )
+                if self.minimum_match_confidence is not None:
+                    accepted = accepted.filter(
+                        f"match_confidence >= {float(self.minimum_match_confidence)}"
+                    )
+            else:
+                accepted = accepted.project("*, NULL::DOUBLE AS match_confidence")
             audit_columns = "".join(
                 f", {column}"
-                for column in _RANGE_AUDIT_COLUMNS
-                if column in shortlist.columns
+                for column in NumericRangeRerankerConfig.audit_columns
+                if column in best.columns
             )
             result = accepted.project(f"""
                 ukam_address_id_r AS ukam_address_id,
@@ -394,7 +563,8 @@ class SplinkStage(MatchingStage):
                 ukam_address_id_l AS canonical_ukam_address_id,
                 '{MatchReason.SPLINK.value}' AS match_reason,
                 match_weight,
-                distinguishability
+                distinguishability,
+                match_confidence
                 {audit_columns}
             """)
             workspace.close()

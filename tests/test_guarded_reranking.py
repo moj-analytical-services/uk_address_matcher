@@ -385,6 +385,24 @@ def _candidate(
     return row
 
 
+@pytest.mark.parametrize(("other_id", "delta"), [(10, -1.0), (12, 0.0)])
+def test_leading_pair_penalty_needs_supporting_rival(
+    monkeypatch, other_id, delta
+) -> None:
+    monkeypatch.setattr(
+        "uk_address_matcher.post_linkage.distinguishing_features."
+        "learned_reranking.MODEL_DELTA_SQL",
+        "0.0",
+    )
+    with duckdb.connect() as con:
+        candidates = _learned_input(
+            con, [_candidate("first", 11, 20.0), _candidate("other", other_id, 18.0)]
+        )
+        rows = _learned_rows(con, learned_reranker_relation(con, candidates))
+    assert rows["first"] == (20.0 + delta, delta)
+    assert rows["other"] == (18.0, 0.0)
+
+
 def test_learned_score_only_updates_guarded_same_postcode_candidates() -> None:
     with duckdb.connect() as con:
         candidates = _learned_input(
@@ -546,11 +564,7 @@ def test_splink_stage_materialises_adjusted_scores_for_acceptance(
                 ('m1', 'FLAT 2B SILVER WOOD COTTAGE PINE LANE', 'AB1 2CD')
             ) AS addresses(unique_id, address_concat, postcode)
         """)
-        stage = SplinkStage(
-            minimum_match_weight=-50,
-            minimum_distinguishability=None,
-            retain_intermediate_calculation_columns=retain_diagnostics,
-        )
+        stage = SplinkStage(retain_intermediate_calculation_columns=retain_diagnostics)
         stage._use_relation_marker_reranker = relation_markers
         matched = AddressMatcher(
             canonical_addresses=canonical,
@@ -587,17 +601,18 @@ def test_splink_stage_materialises_adjusted_scores_for_acceptance(
 
 
 @pytest.mark.parametrize(
-    "classification,profile,expected",
+    "classification,profile,first_pass_ids,expected",
     [
-        ("CC04", "balanced", "a"),
-        ("RD02", "balanced", None),
-        (None, "balanced", None),
-        ("CC04", "precision", None),
+        ("CC04", "balanced", ["a"], "a"),
+        ("RD02", "balanced", [], "a"),
+        (None, "balanced", [], "a"),
+        ("CC04", "precision", ["a"], None),
     ],
 )
 def test_premises_recovery_preserves_the_original_winner(
     classification: str | None,
     profile: Literal["balanced", "precision"],
+    first_pass_ids: list[str],
     expected: str | None,
 ) -> None:
     with duckdb.connect() as con:
@@ -627,6 +642,15 @@ def test_premises_recovery_preserves_the_original_winner(
             assert stage.best_matches_table is not None
             best = con.table(stage.best_matches_table).filter("candidate_rank = 1")
             assert best.project("unique_id_l").fetchall() == [("a",)]
+
+            # Premises recovery runs before contextual review can pick the same winner.
+            [(reports,)] = con.sql("""
+                SELECT table_name FROM duckdb_tables()
+                WHERE starts_with(table_name, '__ukam__splink__first_pass__')
+            """).fetchall()
+            assert con.table(reports).project("unique_id_l").fetchall() == [
+                (uid,) for uid in first_pass_ids
+            ]
             assert result.matches().project("canonical_address_id").fetchall() == [
                 (expected,)
             ]
@@ -655,11 +679,7 @@ def test_numericless_flag_is_internal_to_cleaned_messy_data() -> None:
                 is_numericless
             )
         """)
-        stage = SplinkStage(
-            minimum_match_weight=-50,
-            minimum_distinguishability=None,
-            retain_intermediate_calculation_columns=True,
-        )
+        stage = SplinkStage(retain_intermediate_calculation_columns=True)
         stage._include_full_postcode_block = True
         stage._include_outside_postcode_block = False
         matcher = AddressMatcher(

@@ -2,3 +2,258 @@
 html:has(.md-header__button.md-logo[href="."]) .md-content__inner > h1:first-of-type {
   display: none;
 }
+
+/* Keep the address comparisons legible in both colour schemes. */
+.md-typeset code mark {
+  background: #ffe477;
+  color: #302500;
+  border-radius: .12em;
+}
+
+.splink-steps .tabbed-labels label {
+  flex: 1;
+  text-align: center;
+}
+.md-typeset .splink-steps .tabbed-labels :is(label, a) { padding-inline: .1em; }
+
+.splink-steps .md-typeset__table { display: block; }
+.md-typeset .splink-steps table:not([class]) { display: table; width: 100%; }
+
+.block-demo { cursor: pointer; accent-color: var(--splink); }
+.tabbed-block:has(.block-demo input:not(:checked)) code mark { background: none; color: inherit; }
+.tabbed-block:has(.block-demo input:checked) tbody tr:has(.excluded) { display: none; }
+
+/* Both traces use the same scale, from −30 to +20. */
+.waterfall { --candidate-a: #246795; --candidate-b: #a33e68; }
+[data-md-color-scheme="slate"] .waterfall { --candidate-a: #8ecaf3; --candidate-b: #ffa2c5; }
+.waterfall :is(.candidate-a, .candidate-b) {
+  display: inline-block;
+  width: 1.65em;
+  line-height: 1.65;
+  margin: .12em .4em .12em 0;
+  border-radius: 50%;
+  text-align: center;
+  font-weight: bold;
+  color: var(--md-default-bg-color);
+  background: var(--candidate-a);
+}
+.waterfall .candidate-b { background: var(--candidate-b); }
+.waterfall tbody tr { position: relative; cursor: help; }
+.waterfall button {
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  text-decoration: underline dotted;
+  text-underline-offset: .2em;
+  cursor: help;
+}
+.waterfall [role="tooltip"] {
+  position: absolute;
+  z-index: 1;
+  pointer-events: none;
+  bottom: 100%;
+  left: 0;
+  width: min(24em, 100%);
+  padding: .7em 1em;
+  background: #17334a;
+  color: white;
+  border-radius: .45em;
+  box-shadow: var(--md-shadow-z2);
+}
+.waterfall [role="tooltip"].below { top: 100%; bottom: auto; }
+.waterfall [role="tooltip"] strong { display: block; margin-top: .35em; color: #bcf0ef; }
+.waterfall td b {
+  display: block;
+  height: 1.5em;
+  background:
+    linear-gradient(var(--candidate-a), var(--candidate-a)) left top / var(--a, 0%) .55em no-repeat,
+    linear-gradient(var(--candidate-b), var(--candidate-b)) left bottom / var(--b, 0%) .55em no-repeat;
+}
+.waterfall .md-typeset__table { display: block; }
+.waterfall .md-typeset__scrollwrap { overflow: visible; }
+.md-typeset .waterfall table:not([class]) {
+  display: table;
+  overflow: visible;
+  width: 100%;
+  font-size: 1em;
+  font-variant-numeric: tabular-nums;
+}
+.md-typeset .waterfall table:not([class]) :is(th, td) {
+  padding: .55em .5em;
+  min-width: 0;
+  vertical-align: middle;
+}
+.waterfall :is(th, td):nth-child(3), .waterfall i { color: var(--candidate-a); }
+.waterfall :is(th, td):nth-child(4), .waterfall i + i { color: var(--candidate-b); }
+.waterfall tr:has(td > strong) { background: var(--md-code-bg-color); }
+.waterfall td:nth-child(2) {
+  position: relative;
+  width: 50%;
+}
+.waterfall td:has(i) {
+  background: linear-gradient(var(--md-default-fg-color--light), var(--md-default-fg-color--light)) 60% / 1px 100% no-repeat;
+}
+.waterfall i {
+  --start: calc((30 + var(--from)) * 100% / 50);
+  --end: calc((30 + var(--to)) * 100% / 50);
+  --y: 32%;
+  position: absolute;
+  inset: -1px 0 0;
+  background:
+    linear-gradient(currentColor, currentColor) var(--start) top / 1px var(--up, var(--y)) no-repeat,
+    linear-gradient(currentColor, currentColor) var(--end) bottom / 1px var(--down, calc(100% - var(--y))) no-repeat;
+}
+.waterfall i + i { --y: 68%; }
+.waterfall tbody tr:first-child { --up: 0; }
+.waterfall tbody tr:last-child { --down: 0; }
+.waterfall i::before, .waterfall i::after {
+  content: "";
+  position: absolute;
+  top: var(--y);
+  background: currentColor;
+}
+.waterfall i::before {
+  left: min(var(--start), var(--end));
+  right: calc(100% - max(var(--start), var(--end)));
+  height: .5em;
+  transform: translateY(-50%);
+  opacity: .55;
+}
+.waterfall i::after {
+  left: var(--end);
+  transform: translate(-50%, -50%);
+  width: .73em;
+  height: .73em;
+  border-radius: 50%;
+}
+
+.md-typeset {
+  --rule: #087354;
+  --splink: #2466b3;
+}
+[data-md-color-scheme="slate"] .md-typeset {
+  --rule: #64d7ae;
+  --splink: #89baff;
+}
+#deterministic-stages, #exact-match, #peeled-address, #unique-trigram { color: var(--rule); }
+#probabilistic-matching-with-splink { color: var(--splink); }
+
+.match-flow {
+  --wire: var(--md-default-fg-color--light);
+  --branch: clamp(1.5em, 5vw, 3.5em);
+  --stage: 3.2em;
+  --gap: 1.8em;
+  border: 1px solid var(--md-default-fg-color--lightest);
+  border-radius: .6rem;
+  padding: 1em;
+  font-size: .92em;
+}
+.flow-key {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .5em 1em;
+  font-size: .9em;
+  margin-bottom: 1.3em;
+}
+.flow-key span::before {
+  content: "";
+  display: inline-block;
+  width: 1.6em;
+  margin-right: .45em;
+  vertical-align: middle;
+  border-top: 2px solid;
+}
+.flow-key .optional::before { border-top-style: dashed; }
+.flow-key label { margin-left: auto; cursor: pointer; accent-color: var(--rule); }
+.match-flow:has(input:checked) .flow-stages .optional { display: none; }
+
+#match-route {
+  display: grid;
+  grid-template-columns: 1.35fr 1fr;
+  gap: var(--gap) calc(2 * var(--branch));
+  align-items: center;
+  text-align: center;
+}
+.flow-stages {
+  position: relative;
+  display: grid;
+  gap: var(--gap);
+}
+.flow-stages a {
+  color: var(--rule);
+  position: relative;
+  display: grid;
+  place-items: center;
+  height: var(--stage);
+  border: 2px solid;
+  border-radius: .55em;
+  background: color-mix(in srgb, currentColor 8%, transparent);
+  font-weight: 600;
+}
+.flow-stages .optional { border-style: dashed; }
+.flow-stages .probabilistic { color: var(--splink); }
+.flow-stages a:is(:hover, :focus-visible) { background: color-mix(in srgb, currentColor 17%, transparent); }
+.match-flow :is(.matched, .unmatched) {
+  position: relative;
+  padding: .7em .3em;
+  border-radius: .55em;
+  line-height: 1.4;
+  background: var(--md-code-bg-color);
+}
+.match-flow strong { display: block; }
+.match-flow .matched { color: white; background: #225345; }
+
+/* Each branch spans half the grid gap. The spine joins the stage centres. */
+.flow-stages::after, .flow-stages a::before, .flow-stages a::after, .match-flow .matched::before {
+  content: "";
+  position: absolute;
+  pointer-events: none;
+  background: var(--wire);
+}
+.flow-stages::after {
+  inset-block: calc(var(--stage) / 2 - 1px);
+  right: calc(-1 * var(--branch) - 1px);
+  width: 2px;
+}
+.flow-stages a::after {
+  left: 100%;
+  top: calc(50% - 1px);
+  width: calc(var(--branch) + 2px);
+  height: 2px;
+}
+.flow-stages a::before {
+  top: 100%;
+  width: 12px;
+  height: calc(var(--gap) + 2px);
+  clip-path: polygon(5px 0, 7px 0, 7px calc(100% - 7px), 100% calc(100% - 7px), 50% 100%, 0 calc(100% - 7px), 5px calc(100% - 7px));
+}
+.match-flow .matched::before {
+  right: 100%;
+  top: calc(50% - 6px);
+  width: var(--branch);
+  height: 12px;
+  clip-path: polygon(0 5px, calc(100% - 7px) 5px, calc(100% - 7px) 0, 100% 50%, calc(100% - 7px) 100%, calc(100% - 7px) 7px, 0 7px);
+}
+
+@media (max-width: 32rem) {
+  .md-typeset .waterfall table:not([class]) { font-size: .92em; }
+  #reading-the-results-table ~ .md-typeset__scrollwrap {
+    thead { position: absolute; clip-path: inset(50%); }
+    tr { display: grid; grid-template-columns: 1fr 1fr; }
+    tr + tr { border-top: 1px solid var(--md-default-fg-color--lightest); }
+    td { border: 0; }
+    td::before { display: block; font-weight: bold; }
+    td:nth-child(1)::before { content: "Input"; }
+    td:nth-child(2)::before { content: "Canonical"; }
+    td:nth-child(3)::before { content: "Match reason"; }
+    td:nth-child(4)::before { content: "Confidence"; }
+    td:nth-child(n+3) { grid-column: 1 / -1; text-align: left; }
+    td:last-child::before { display: inline; margin-right: .5em; }
+  }
+  .md-typeset #deterministic-stages ~ .md-typeset__scrollwrap :is(td, th),
+  .md-typeset .splink-steps table:not([class]) :is(td, th) {
+    min-width: 0;
+    padding: .6em .4em;
+  }
+}

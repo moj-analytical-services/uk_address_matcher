@@ -11,7 +11,6 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from importlib.resources import files
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Lock
@@ -20,10 +19,16 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 import duckdb
 
-from .app import WASM_EXTENSION_SOURCES
-from .updates import _load_updates, _normalise_event, apply_labelling_updates
+from .app import WASM_EXTENSION_SOURCES, _static_root
+from .schema import quote_identifier as _quote_identifier
+from .updates import (
+    SUPPORTED_DATA_SUFFIXES,
+    _load_updates,
+    _normalise_event,
+    _review_data_paths,
+    apply_labelling_updates,
+)
 
-SUPPORTED_DATA_SUFFIXES = {".csv", ".parquet"}
 CANONICAL_PAGE_SIZE = 100
 LABELLED_REVIEW_DATA_FILE = "labelled_review_data.parquet"
 USER_LABEL_COLUMN = "ukam_user_label"
@@ -45,10 +50,6 @@ def _write_body(output: Any, body: bytes) -> None:
     except OSError as error:
         if error.errno not in {errno.ECONNRESET, errno.EINVAL, errno.EPIPE}:
             raise
-
-
-def _quote_identifier(identifier: str) -> str:
-    return '"' + identifier.replace('"', '""') + '"'
 
 
 def _is_prepared_canonical(canonical_paths: tuple[Path, ...]) -> bool:
@@ -220,16 +221,7 @@ def _data_files_from_manifest(
         raise ValueError(f"Bundle manifest is not valid JSON: {manifest_path}") from error
     if not isinstance(manifest, dict) or not manifest.get("bundle_id"):
         raise ValueError("Bundle manifest must contain a bundle_id")
-    data_files = manifest.get("data_files")
-    if data_files is None:
-        data_files = [manifest.get("data_file", "review_data.parquet")]
-    if (
-        not isinstance(data_files, list)
-        or not data_files
-        or any(not isinstance(data_file, str) for data_file in data_files)
-    ):
-        raise ValueError("Bundle manifest must list review data files")
-    paths = tuple((bundle_root / data_file).resolve() for data_file in data_files)
+    paths = _review_data_paths(bundle_root, manifest)
     if any(not path.is_relative_to(bundle_root) or not path.is_file() for path in paths):
         raise FileNotFoundError("Review data file not found in bundle")
     suffixes = {path.suffix.lower() for path in paths}
@@ -306,17 +298,6 @@ def _local_files(
         review_paths,
         bundle_canonical_path,
         _canonical_files(canonical_address_path),
-    )
-
-
-def _static_root() -> Path:
-    package_root = Path(str(files("uk_address_matcher.labelling.app")))
-    static_root = package_root / "static"
-    if (static_root / "index.html").is_file():
-        return static_root
-    raise FileNotFoundError(
-        "The labelling app assets are not built. Run `npm ci && npm run build` "
-        "from frontend/labelling first."
     )
 
 

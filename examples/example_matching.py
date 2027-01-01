@@ -63,10 +63,7 @@ matcher = AddressMatcher(
     stages=[
         ExactMatchStage(),
         PeeledAddressStage(),
-        SplinkStage(
-            minimum_match_weight=12,
-            retain_intermediate_calculation_columns=True,
-        ),
+        SplinkStage(retain_intermediate_calculation_columns=True),
     ],
 )
 
