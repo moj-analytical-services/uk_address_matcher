@@ -269,9 +269,12 @@ class SplinkStage(MatchingStage):
                     self.retain_intermediate_calculation_columns
                 ),
             )
-            self.predictions_table = _materialise_splink_table(
-                con, prediction_output, "predictions"
-            )
+            # The result owns the underlying prediction frame until close().
+            self.predictions_table = f"__ukam__splink__predictions__{_uid()}"
+            con.execute(
+                f'CREATE TEMP VIEW "{self.predictions_table}" AS '
+                f"{prediction_output.sql_query()}"
+            ).fetchall()
             if self.rerank_candidates:
                 prediction_columns = set(prediction_output.columns)
                 df_predict_for_improvement = _preserve_anchored_name_aliases(

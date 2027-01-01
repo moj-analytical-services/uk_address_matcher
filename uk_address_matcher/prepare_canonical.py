@@ -14,6 +14,7 @@ from uuid import uuid4
 from duckdb import IOException
 
 from uk_address_matcher._typing import PrepareCanonicalInput
+from uk_address_matcher.cleaning.address_vocabulary import _ADDRESS_VOCABULARY as vocab
 from uk_address_matcher.cleaning.materialisation import (
     _CanonicalIntermediates,
     _input_has_collation,
@@ -22,6 +23,7 @@ from uk_address_matcher.cleaning.rehydration.token_views import (
     _distinguishing_lexical_tokens_expression,
     _distinguishing_token_parts_view_expressions,
     _ensure_clean_full_address_views,
+    _ensure_premise_aliases,
     _ensure_sub_premise_views,
 )
 from uk_address_matcher.cleaning.steps.hybrid_blocking import (
@@ -30,10 +32,15 @@ from uk_address_matcher.cleaning.steps.hybrid_blocking import (
     _write_hybrid_sidecar,
 )
 from uk_address_matcher.cleaning.steps.inverted_index import (
+    _EMPTY_SIGNATURE_MAPS_SQL,
     BASE_INDEX_PORTFOLIO,
     TRIGRAM_SINGLETON_DISTRICT_INDEX,
     _messy_lookup_strategies,
     _physical_indexes,
+)
+from uk_address_matcher.cleaning.steps.term_frequencies import (
+    _compact_token_histogram,
+    _restore_token_histogram,
 )
 from uk_address_matcher.helpers.canonical_inputs import (
     normalise_and_validate_raw_canonical,
@@ -136,8 +143,11 @@ RECOMPUTABLE_DROP_COLUMNS = (
     "flat_identity",
     "flat_floor_prefixes",
     "exploding_unique_ids",
-    "numeric_token_2",
-    "numeric_token_3",
+    "commercial_premise_type",
+    "commercial_premise_id",
+    "has_commercial_premise",
+    "signature_score_map",
+    "signature_unique_hits_map",
     "tf_numeric_token_1",
     "tf_numeric_token_2",
     "tf_numeric_token_3",
@@ -322,10 +332,20 @@ def _rollback_if_needed(con: duckdb.DuckDBPyConnection) -> None:
 
 def _rehydrate_canonical_addresses(
     addresses: duckdb.DuckDBPyRelation,
+    *,
+    term_frequencies: duckdb.DuckDBPyRelation | None = None,
 ) -> duckdb.DuckDBPyRelation:
     """Restore logical address columns from compact or legacy canonical Parquet."""
     addresses = _ensure_sub_premise_views(_ensure_clean_full_address_views(addresses))
     addresses = _rehydrate_compact_canonical_features(addresses)
+    if "ukam_token_counts" in addresses.columns:
+        addresses = _ensure_premise_aliases(addresses).project(
+            f"*, {_EMPTY_SIGNATURE_MAPS_SQL}"
+        )
+        if term_frequencies is not None:
+            addresses = _restore_token_histogram(
+                addresses.project("* EXCLUDE (ukam_semantic_types)"), term_frequencies
+            )
     columns = addresses.columns
     if "address_tokens" in columns:
         addresses = addresses.select("* EXCLUDE (address_tokens)")
@@ -386,17 +406,21 @@ def _rehydrate_compact_canonical_features(
         )
         addresses = addresses.project(", ".join(projection))
     if "ukam_local_key_parts" in columns:
-        addresses = addresses.project("""
-            * EXCLUDE (ukam_local_key_parts),
+        compact = "ukam_key_population" in columns
+        population = "ukam_key_population" if compact else "part.n_uprns"
+        kind = "if(part.is_phrase, 'phrase', 'word')" if compact else "part.kind"
+        exclude = "ukam_local_key_parts" + (", ukam_key_population" if compact else "")
+        addresses = addresses.project(f"""
+            * EXCLUDE ({exclude}),
             list_transform(ukam_local_key_parts, lambda part: struct_pack(
-                pos := part.pos, kind := part.kind,
-                key := CASE part.kind
+                pos := part.pos::INTEGER, kind := {kind},
+                key := CASE {kind}
                     WHEN 'word' THEN clean_full_address_tokens[part.pos]
                     WHEN 'phrase' THEN clean_full_address_tokens[part.pos] || ' '
-                        || clean_full_address_tokens[part.pos + 1]
+                        || clean_full_address_tokens[part.pos::INTEGER + 1]
                     ELSE error('Invalid compact canonical local key kind')
                 END,
-                df_uprns := part.df_uprns, n_uprns := part.n_uprns
+                df_uprns := part.df_uprns, n_uprns := {population}
             )) AS local_key_index
         """)
     return addresses
@@ -409,7 +433,13 @@ def _canonical_storage_relation(
     columns = set(addresses.columns)
     if "clean_full_address_tokens" not in columns:
         raise ValueError("Canonical output must contain clean_full_address_tokens.")
-    reserved = columns & {"ukam_distinguishing_prefix_length", "ukam_local_key_parts"}
+    reserved = columns & {
+        "ukam_distinguishing_prefix_length",
+        "ukam_local_key_parts",
+        "ukam_key_population",
+        "ukam_token_counts",
+        "ukam_semantic_types",
+    }
     if reserved:
         raise ValueError(
             f"Canonical input contains reserved columns: {sorted(reserved)}."
@@ -425,15 +455,23 @@ def _canonical_storage_relation(
         )
     if "local_key_index" in columns:
         excluded.append("local_key_index")
+        compact.append("local_key_index[1].n_uprns AS ukam_key_population")
         compact.append("""
             list_transform(local_key_index, lambda part: struct_pack(
-                pos := part.pos, kind := part.kind,
-                df_uprns := part.df_uprns, n_uprns := part.n_uprns
+                pos := part.pos::UTINYINT,
+                is_phrase := CASE part.kind
+                    WHEN 'word' THEN false WHEN 'phrase' THEN true
+                    ELSE error('Invalid canonical local key kind')
+                END,
+                df_uprns := part.df_uprns
             )) AS ukam_local_key_parts
         """)
-    if not excluded:
-        return addresses
-    return addresses.project(", ".join([f"* EXCLUDE ({', '.join(excluded)})", *compact]))
+    if "token_rel_freq_arr_hist" in columns:
+        addresses = _compact_token_histogram(addresses)
+        semantic_types = vocab.semantic_types_sql("clean_full_address_tokens")
+        compact.append(f"{semantic_types} AS ukam_semantic_types")
+    projection = f"* EXCLUDE ({', '.join(excluded)})" if excluded else "*"
+    return addresses.project(", ".join([projection, *compact]))
 
 
 def _load_prepared_canonical_data_remote(
@@ -442,6 +480,7 @@ def _load_prepared_canonical_data_remote(
     canonical_address_filter: str | None,
     *,
     include_postcode_features: bool = True,
+    compact_for_matching: bool = False,
 ) -> _PreparedCanonical:
     """Load prepared canonical artefacts from a remote folder URI via DuckDB."""
     # A previous failed read on the same connection can leave DuckDB in an aborted
@@ -517,7 +556,9 @@ def _load_prepared_canonical_data_remote(
             f"Underlying error: {last_error}"
         ) from last_error
 
-    addresses = _rehydrate_canonical_addresses(addresses)
+    addresses = _rehydrate_canonical_addresses(
+        addresses, term_frequencies=None if compact_for_matching else term_frequencies
+    )
 
     if canonical_address_filter is not None:
         addresses = addresses.filter(canonical_address_filter)
@@ -651,6 +692,7 @@ def _build_manifest(
     ]
     return {
         "ukam_version": __version__,
+        "canonical_storage_version": 2,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "created_with_duckdb_version": created_with_duckdb_version,
         "row_counts": row_counts,
@@ -1231,7 +1273,7 @@ def _write_manifest_remote(
     con.execute(
         (
             f"CREATE TEMP TABLE {manifest_table} AS "
-            "SELECT ? AS ukam_version, ? AS created_at, "
+            "SELECT ? AS ukam_version, ? AS canonical_storage_version, ? AS created_at, "
             "? AS created_with_duckdb_version, "
             "?::JSON AS row_counts, ?::JSON AS preparation_options, "
             "?::JSON AS inverted_index_portfolio, ?::JSON AS files, "
@@ -1239,6 +1281,7 @@ def _write_manifest_remote(
         ),
         [
             manifest["ukam_version"],
+            manifest["canonical_storage_version"],
             manifest["created_at"],
             manifest["created_with_duckdb_version"],
             json.dumps(manifest["row_counts"]),
@@ -1379,6 +1422,7 @@ def load_prepared_canonical_data(
     canonical_address_filter: str | None = None,
     *,
     _include_postcode_features: bool = True,
+    _compact_for_matching: bool = False,
     _manifest: dict[str, object] | None = None,
 ) -> _PreparedCanonical:
     """Load prepared canonical artefacts from a folder.
@@ -1399,6 +1443,7 @@ def load_prepared_canonical_data(
             con=con,
             canonical_address_filter=canonical_address_filter,
             include_postcode_features=_include_postcode_features,
+            compact_for_matching=_compact_for_matching,
         )
 
     layout = _validate_prepared_folder(folder, con=con)
@@ -1425,7 +1470,9 @@ def load_prepared_canonical_data(
         else None
     )
 
-    addresses = _rehydrate_canonical_addresses(addresses)
+    addresses = _rehydrate_canonical_addresses(
+        addresses, term_frequencies=None if _compact_for_matching else term_frequencies
+    )
 
     if canonical_address_filter is not None:
         addresses = addresses.filter(canonical_address_filter)

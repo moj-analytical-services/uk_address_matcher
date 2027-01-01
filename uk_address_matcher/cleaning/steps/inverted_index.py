@@ -628,17 +628,22 @@ def _lookup_keys_in_inverted_index(
     return _stage
 
 
+_EMPTY_SIGNATURE_MAPS_SQL = """
+    MAP([]::VARCHAR[], []::DOUBLE[]) AS signature_score_map,
+    MAP([]::VARCHAR[], []::BIGINT[]) AS signature_unique_hits_map
+"""
+
+
 @pipeline_stage(
     name="set_exploding_unique_ids_to_self",
     description="Set canonical candidate IDs to each record's own unique ID",
     tags="inverted_index",
 )
 def _set_exploding_unique_ids_to_self():
-    return """
+    return f"""
     SELECT
         *,
         [unique_id] AS exploding_unique_ids,
-        MAP([]::VARCHAR[], []::DOUBLE[]) AS signature_score_map,
-        MAP([]::VARCHAR[], []::BIGINT[]) AS signature_unique_hits_map
-    FROM {input}
+        {_EMPTY_SIGNATURE_MAPS_SQL}
+    FROM {{input}}
     """

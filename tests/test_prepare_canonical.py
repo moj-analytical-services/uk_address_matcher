@@ -26,6 +26,10 @@ from uk_address_matcher.cleaning.materialisation import (
     _parquet_preserves_type,
 )
 from uk_address_matcher.cleaning.pipelines import _clean_data_pre_term_frequencies
+from uk_address_matcher.cleaning.steps.term_frequencies import (
+    _compact_token_histogram,
+    _restore_token_histogram,
+)
 from uk_address_matcher.logging import progress as progress_helpers
 from uk_address_matcher.logging.progress import _ProgressBar
 from uk_address_matcher.memory_profiles import _resolve_memory_profile
@@ -1087,7 +1091,16 @@ def test_prepared_canonical_schema_matches_debug_option(
 
     assert "very_unusual_tokens_arr" not in columns
     assert actual_numeric_token_views == expected_numeric_token_views
-    assert {"numeric_token_2", "numeric_token_3"}.isdisjoint(columns)
+    assert {"numeric_token_2", "numeric_token_3"} <= columns
+    aliases = {
+        "commercial_premise_type",
+        "commercial_premise_id",
+        "has_commercial_premise",
+        "signature_score_map",
+        "signature_unique_hits_map",
+    }
+    assert aliases.isdisjoint(columns)
+    assert aliases <= loaded_columns
     assert {
         "tf_numeric_token_1",
         "tf_numeric_token_2",
@@ -1098,7 +1111,13 @@ def test_prepared_canonical_schema_matches_debug_option(
         "distinguishing_adj_start_tokens",
         "distinguishing_lexical_tokens",
     }.isdisjoint(columns) is (not add_debug_features)
-    compact_columns = {"ukam_distinguishing_prefix_length", "ukam_local_key_parts"}
+    compact_columns = {
+        "ukam_distinguishing_prefix_length",
+        "ukam_local_key_parts",
+        "ukam_key_population",
+        "ukam_token_counts",
+        "ukam_semantic_types",
+    }
     assert compact_columns <= columns
     assert compact_columns.isdisjoint(loaded_columns)
     assert {
@@ -1162,6 +1181,72 @@ def test_old_manifest_without_preparation_options_still_loads(
     loaded = load_prepared_canonical_data(mutable_prepared_folder, con=con)
 
     assert loaded.addresses.count("*").fetchall()[0][0] == 3
+
+
+def test_legacy_key_parts_keep_kind_and_postcode_population(con):
+    legacy = con.sql("""
+        SELECT ['MEADOW', 'COTTAGE'] AS clean_full_address_tokens,
+               [struct_pack(pos := 1, kind := 'phrase', df_uprns := 2::UTINYINT,
+                            n_uprns := 8::UINTEGER)] AS ukam_local_key_parts
+    """)
+    restored = _rehydrate_canonical_addresses(legacy)
+    assert restored.project("local_key_index[1]").fetchall()[0] == (
+        {
+            "pos": 1,
+            "kind": "phrase",
+            "key": "MEADOW COTTAGE",
+            "df_uprns": 2,
+            "n_uprns": 8,
+        },
+    )
+
+
+def test_prepared_histogram_filter_sees_complete_maps(con, prepared_folder):
+    matcher = AddressMatcher(
+        prepared_folder,
+        addresses_to_match=con.from_arrow(pyarrow.Table.from_pylist(CANONICAL_RECORDS)),
+        canonical_address_filter="TOKEN_REL_FREQ_ARR_HIST IS NOT NULL",
+        stages=[ExactMatchStage()],
+        con=con,
+    )
+    matcher._resolve_canonical_data()
+    assert matcher._canonical_clean.count("*").fetchall()[0] == (len(CANONICAL_RECORDS),)
+
+
+def test_compact_histogram_preserves_filtered_and_exceptional_counts(con):
+    original = con.sql("""
+        SELECT id AS ukam_address_id, tokens AS clean_full_address_tokens,
+               CASE WHEN copies IS NOT NULL
+                    THEN map([struct_pack(tok := 'ALPHA', rel_freq := 0.25::DOUBLE)],
+                             [copies::UBIGINT])
+               END AS token_rel_freq_arr_hist
+        FROM (VALUES
+            (1, ['ALPHA', 'BETA', 'ALPHA'], 2),
+            (2, ['ALPHA', 'ALPHA'], 1),
+            (3, ['ALPHA'], 255),
+            (4, ['ALPHA'], 256),
+            (5, ['BETA'], 1),
+            (6, [], NULL)
+        ) t(id, tokens, copies)
+    """)
+    compact = _compact_token_histogram(original)
+    assert compact.order("ukam_address_id").project(
+        "ukam_token_counts, token_rel_freq_arr_hist IS NOT NULL"
+    ).fetchall() == [
+        ([2, 0, 2], False),
+        ([1, 1], False),
+        ([255], False),
+        (None, True),
+        (None, True),
+        (None, False),
+    ]
+    restored = _restore_token_histogram(
+        compact, con.sql("SELECT 'ALPHA' AS token, 0.25::DOUBLE AS rel_freq")
+    )
+    assert (
+        restored.order("ukam_address_id").fetchall()
+        == original.order("ukam_address_id").fetchall()
+    )
 
 
 def test_legacy_string_only_canonical_rehydrates_tokens(con, mutable_prepared_folder):
@@ -1896,6 +1981,7 @@ def test_manifest_contains_expected_fields(prepared_folder):
     assert "ukam_version" in manifest
     assert "created_at" in manifest
     assert "created_with_duckdb_version" in manifest
+    assert manifest["canonical_storage_version"] == 2
     assert manifest["row_counts"]["canonical_addresses"] == 3
     assert manifest["row_counts"]["canonical_output_chunks"] == 1
     assert manifest["row_counts"]["roadlike_places"] > 0

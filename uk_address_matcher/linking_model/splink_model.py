@@ -23,6 +23,7 @@ from uk_address_matcher.cleaning.pipelines import _classify_numericless
 from uk_address_matcher.cleaning.rehydration.token_views import (
     _distinguishing_lexical_tokens_expression,
     _distinguishing_token_parts_view_expressions,
+    _ensure_premise_aliases,
     _ensure_sub_premise_views,
 )
 from uk_address_matcher.post_linkage.distinguishing_features.numeric_range import (
@@ -160,7 +161,7 @@ def _align_clean_address_token_columns(
     df_addresses_to_match: DuckDBPyRelation,
     df_addresses_to_search_within: DuckDBPyRelation,
 ) -> tuple[DuckDBPyRelation, DuckDBPyRelation]:
-    """Validate cleaned-address columns and derive semantic types on both inputs."""
+    """Reuse canonical semantic types computed by the prepared writer."""
     required_columns = {"clean_full_address", "clean_full_address_tokens"}
     for relation_name, relation in (
         ("addresses_to_match", df_addresses_to_match),
@@ -175,10 +176,13 @@ def _align_clean_address_token_columns(
     semantic_types = SQLExpression(
         vocab.semantic_types_sql("clean_full_address_tokens")
     ).alias("address_semantic_types")
-    return (
-        df_addresses_to_match.select(StarExpression(), semantic_types),
-        df_addresses_to_search_within.select(StarExpression(), semantic_types),
-    )
+    if "ukam_semantic_types" in df_addresses_to_search_within.columns:
+        canonical = df_addresses_to_search_within.project(
+            "* RENAME (ukam_semantic_types AS address_semantic_types)"
+        )
+    else:
+        canonical = df_addresses_to_search_within.select(StarExpression(), semantic_types)
+    return df_addresses_to_match.select(StarExpression(), semantic_types), canonical
 
 
 def _align_name_words_columns(
@@ -295,33 +299,8 @@ def _align_address_structure_feature_columns(
                 StarExpression(), expression
             )
 
-    premise_aliases = (
-        ("address_structure_premise_type", "commercial_premise_type", "VARCHAR"),
-        ("address_structure_premise_id", "commercial_premise_id", "VARCHAR"),
-        ("has_address_structure_premise", "has_commercial_premise", "BOOLEAN"),
-    )
-
-    def add_missing_premise_aliases(relation: DuckDBPyRelation) -> DuckDBPyRelation:
-        for generalized, legacy, data_type in premise_aliases:
-            if generalized not in relation.columns:
-                if legacy in relation.columns:
-                    expression = (
-                        ColumnExpression(legacy).cast(data_type).alias(generalized)
-                    )
-                else:
-                    expression = (
-                        ConstantExpression(None).cast(data_type).alias(generalized)
-                    )
-                relation = relation.select(StarExpression(), expression)
-            if legacy not in relation.columns:
-                expression = ColumnExpression(generalized).cast(data_type).alias(legacy)
-                relation = relation.select(StarExpression(), expression)
-        return relation
-
-    df_addresses_to_match = add_missing_premise_aliases(df_addresses_to_match)
-    df_addresses_to_search_within = add_missing_premise_aliases(
-        df_addresses_to_search_within
-    )
+    df_addresses_to_match = _ensure_premise_aliases(df_addresses_to_match)
+    df_addresses_to_search_within = _ensure_premise_aliases(df_addresses_to_search_within)
     return df_addresses_to_match, df_addresses_to_search_within
 
 
@@ -441,6 +420,55 @@ def _uses_unseen_evidence(settings: dict) -> bool:
         comparison.get("output_column_name") == "unseen_token_evidence"
         for comparison in settings["comparisons"]
     )
+
+
+def _use_prepared_token_counts(settings: dict) -> None:
+    """Iterate the same sorted intersection from the incoming frequency map."""
+    histogram = next(
+        c
+        for c in settings["comparisons"]
+        if c["output_column_name"] == "token_rel_freq_arr_hist"
+    )
+    levels = histogram["comparison_levels"]
+    # All thresholds in the packaged model share one struct. Bind only the
+    # product and null test, leaving its guards, cut-offs and weights untouched.
+    _, start, suffix = levels[0]["sql_condition"].partition("product := ")
+    original, end, _ = suffix.partition(", local_evidence :=")
+    missing = "token_rel_freq_arr_hist_l IS NULL"
+    product = """
+        coalesce(list_product(list_transform(
+            map_entries(token_rel_freq_arr_hist_r),
+            lambda entry: power(entry.key.rel_freq, least(entry.value, coalesce(
+                ukam_token_counts_l[
+                    list_position(clean_full_address_tokens_l, entry.key.tok)
+                ],
+                token_rel_freq_arr_hist_l[entry.key], 0
+            )))
+        )), 1.0)
+    """
+    for level in levels[:-1]:
+        sql = level["sql_condition"]
+        if not start or not end or original not in sql or missing not in sql:
+            raise ValueError("Unexpected token histogram in bundled settings.")
+        level["sql_condition"] = sql.replace(original, product).replace(
+            missing, f"(ukam_token_counts_l IS NULL AND {missing})"
+        )
+
+
+class _PreparedDuckDBAPI(DuckDBAPI):
+    """Prune each side of UKAM's two-source link without copying canonical rows."""
+
+    def _setup_for_execute_sql(self, sql: str, physical_name: str) -> str:
+        # Splink 5 uses a union of the two inputs on each side. Filter after
+        # the union to preserve its type coercions. The left side is read once.
+        if physical_name.startswith("__splink__df_pruned_predict_input_l_"):
+            return (
+                f'CREATE TEMP VIEW "{physical_name}" AS '
+                f"SELECT * FROM ({sql}) WHERE source_dataset = 'c_'"
+            )
+        if physical_name.startswith("__splink__df_pruned_predict_input_r_"):
+            sql = f"SELECT * FROM ({sql}) WHERE source_dataset = 'm_'"
+        return super()._setup_for_execute_sql(sql, physical_name)
 
 
 def _get_linker(
@@ -564,15 +592,26 @@ def _get_linker(
 
     if precomputed_numeric_tf_table is None:
         precomputed_numeric_tf_table = _get_precomputed_numeric_tf_table(con)
-    (
-        df_addresses_to_match,
-        df_addresses_to_search_within,
-    ) = _align_numeric_tf_columns(
-        df_addresses_to_match,
-        df_addresses_to_search_within,
-        numeric_tf_table=precomputed_numeric_tf_table,
-        con=con,
+    compact = (
+        settings is None and "ukam_token_counts" in df_addresses_to_search_within.columns
     )
+    if compact:
+        # Only the incoming floor prefix is read by the bundled comparison.
+        # Keep the public and custom-settings projections intact.
+        df_addresses_to_search_within = df_addresses_to_search_within.project(
+            "* REPLACE (NULL::VARCHAR[] AS flat_floor_prefixes)"
+        )
+        # Splink joins the registered numeric lookups after pruning candidates.
+        df_addresses_to_match = df_addresses_to_match.project(
+            "*, NULL::UTINYINT[] AS ukam_token_counts"
+        )
+    else:
+        df_addresses_to_match, df_addresses_to_search_within = _align_numeric_tf_columns(
+            df_addresses_to_match,
+            df_addresses_to_search_within,
+            numeric_tf_table=precomputed_numeric_tf_table,
+            con=con,
+        )
 
     if retain_signature_map_columns is None:
         retain_signature_map_columns = retain_intermediate_calculation_columns
@@ -580,6 +619,8 @@ def _get_linker(
     using_bundled_settings = settings is None
     if using_bundled_settings:
         settings_as_dict = _get_model_settings_dict()
+        if compact:
+            _use_prepared_token_counts(settings_as_dict)
     else:
         settings_as_dict = settings.create_settings_dict("duckdb")
         requires_premise_role_fields = any(
@@ -867,7 +908,8 @@ def _get_linker(
             )
         df_addresses_to_search_within_fix = cached_canonical
 
-    db_api = DuckDBAPI(connection=con)
+    api = _PreparedDuckDBAPI if compact and project_input_columns else DuckDBAPI
+    db_api = api(connection=con)
     input_frames = []
     for table_name, relation in (
         ("m_", df_addresses_to_match_fix),

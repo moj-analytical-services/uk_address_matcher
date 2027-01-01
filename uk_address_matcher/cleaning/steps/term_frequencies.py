@@ -1,8 +1,13 @@
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from uk_address_matcher.cleaning.address_vocabulary import _FLOOR_TOKEN_ALIASES_SQL
 from uk_address_matcher.sql_pipeline.helpers import package_resource_read_sql
 from uk_address_matcher.sql_pipeline.steps import CTEStep, pipeline_stage
+
+if TYPE_CHECKING:
+    from duckdb import DuckDBPyRelation
 
 
 @pipeline_stage(
@@ -515,3 +520,51 @@ def _create_histograms_from_token_frequencies():
     FROM {input}
     """
     return sql
+
+
+def _compact_token_histogram(addresses: DuckDBPyRelation) -> DuckDBPyRelation:
+    """Keep the original histogram only when a count or token cannot be indexed."""
+    counts = addresses.project("""
+        *, map_from_entries(list_transform(map_entries(token_rel_freq_arr_hist),
+            lambda e: struct_pack(key := e.key.tok, value := e.value)
+        )) AS __token_counts
+    """)
+    indexed = counts.project("""
+        * EXCLUDE (__token_counts),
+        CASE WHEN list_has_all(clean_full_address_tokens, map_keys(__token_counts))
+                  AND list_max(map_values(__token_counts)) <= 255
+             THEN list_transform(clean_full_address_tokens,
+                 lambda token: coalesce(__token_counts[token], 0)::UTINYINT)
+        END AS ukam_token_counts
+    """)
+    return indexed.project("""
+        * REPLACE (CASE WHEN ukam_token_counts IS NULL THEN token_rel_freq_arr_hist
+                        END AS token_rel_freq_arr_hist)
+    """)
+
+
+def _restore_token_histogram(
+    addresses: DuckDBPyRelation,
+    term_frequencies: DuckDBPyRelation,
+) -> DuckDBPyRelation:
+    """Expose the original map to readers and custom comparisons."""
+    tokens = (
+        addresses.project("""
+        ukam_address_id, unnest(clean_full_address_tokens) AS token,
+        unnest(ukam_token_counts) AS occurrences
+    """)
+        .filter("occurrences > 0")
+        .distinct()
+    )
+    histograms = tokens.join(term_frequencies, "token", how="left").aggregate("""
+        ukam_address_id,
+        map_from_entries(list(struct_pack(
+            key := struct_pack(tok := token, rel_freq := coalesce(rel_freq, 5e-5)),
+            value := occurrences::UBIGINT
+        ) ORDER BY token)) AS __histogram
+    """)
+    return addresses.join(histograms, "ukam_address_id", how="left").project("""
+        * EXCLUDE (ukam_token_counts, __histogram)
+          REPLACE (coalesce(token_rel_freq_arr_hist, __histogram)
+                   AS token_rel_freq_arr_hist)
+    """)

@@ -39,8 +39,13 @@ from uk_address_matcher.linking_model.matching.runner import (
     _run_matching,
     _stage_name_for_instance,
 )
-from uk_address_matcher.linking_model.matching.stages.base_stage import MatchingStage
-from uk_address_matcher.linking_model.matching.stages.splink import SplinkStage
+from uk_address_matcher.linking_model.matching.stages import (
+    ExactMatchStage,
+    MatchingStage,
+    PeeledAddressStage,
+    SplinkStage,
+    UniqueTrigramStage,
+)
 from uk_address_matcher.linking_model.matching.utils import safe_divide
 from uk_address_matcher.logging.chunking import (
     log_matching_chunk,
@@ -77,12 +82,6 @@ logger = logging.getLogger("uk_address_matcher")
 
 
 def _default_stages() -> list[MatchingStage]:
-    from uk_address_matcher.linking_model.matching.stages import (
-        ExactMatchStage,
-        PeeledAddressStage,
-        SplinkStage,
-    )
-
     return [ExactMatchStage(), PeeledAddressStage(), SplinkStage()]
 
 
@@ -314,11 +313,25 @@ class AddressMatcher:
             manifest = _read_manifest(self._raw_canonical, self.con)
             _validate_preparation_mode(profile, _read_preparation_options(manifest))
             logger.debug("Loading prepared canonical data from '%s'", self._raw_canonical)
+            # Custom stages and SQL filters can read the original histogram.
+            builtins = (
+                ExactMatchStage,
+                PeeledAddressStage,
+                SplinkStage,
+                UniqueTrigramStage,
+            )
+            compact = (
+                all(type(stage) in builtins for stage in self.stages)
+                and all(stage.custom_splink_settings is None for stage in splink_stages)
+                and "token_rel_freq_arr_hist"
+                not in (self.canonical_address_filter or "").lower()
+            )
             prepared = load_prepared_canonical_data(
                 self._raw_canonical,
                 self.con,
                 canonical_address_filter=self.canonical_address_filter,
                 _include_postcode_features=profile.postcode_features,
+                _compact_for_matching=compact,
                 _manifest=manifest,
             )
             self._canonical_clean = prepared.addresses
