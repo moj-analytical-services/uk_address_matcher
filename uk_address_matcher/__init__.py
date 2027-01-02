@@ -13,6 +13,7 @@ from uk_address_matcher.linking_model.matching import (
 )
 from uk_address_matcher.post_linkage.match_result import MatchResult
 from uk_address_matcher.prepare_canonical import (
+    inspect_canonical_folder,
     prepare_canonical_folder,
 )
 
@@ -21,6 +22,7 @@ __all__ = [
     "AddressMatcher",
     "AddressRecord",
     "MatchResult",
+    "inspect_canonical_folder",
     "prepare_canonical_folder",
     # Matching stages and runner
     "ExactMatchStage",
