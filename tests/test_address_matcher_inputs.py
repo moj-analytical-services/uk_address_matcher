@@ -175,6 +175,7 @@ def test_root_api_exports():
         "AddressMatcher",
         "AddressRecord",
         "MatchResult",
+        "inspect_canonical_folder",
         "prepare_canonical_folder",
         "ExactMatchStage",
         "UniqueTrigramStage",

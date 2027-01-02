@@ -120,6 +120,27 @@ def test_match_with_explicit_stages(con, canonical_data, messy_data):
     assert result.matches().count("*").fetchall()[0][0] > 0
 
 
+def _legacy_lookups(folder):
+    path = folder / "ukam_manifest.json"
+    manifest = json.loads(path.read_text())
+    manifest.pop("format_version")
+    for role in (
+        "district_endings",
+        "term_frequencies",
+        "roadlike_places",
+        "inverted_index",
+    ):
+        source = next(
+            name for name, entry in manifest["files"].items() if entry["role"] == role
+        )
+        target = (
+            f"{role}.parquet" if role == "roadlike_places" else f"ukam_{role}.parquet"
+        )
+        (folder / source).rename(folder / target)
+        manifest["files"][target] = manifest["files"].pop(source)
+    path.write_text(json.dumps(manifest))
+
+
 @pytest.mark.parametrize("reference", ["raw", "prepared", "legacy"])
 def test_source_locality_endings_use_canonical_district_or_global_fallback(
     con, tmp_path, reference
@@ -138,6 +159,7 @@ def test_source_locality_endings_use_canonical_district_or_global_fallback(
     if reference != "raw":
         prepare_canonical_folder(canonical, output_folder=tmp_path, con=con)
         if reference == "legacy":
+            _legacy_lookups(tmp_path)
             (tmp_path / "ukam_district_endings.parquet").unlink()
         canonical = tmp_path
 
@@ -1002,6 +1024,7 @@ def test_inferred_road_scoring_without_road_catalogue_still_matches(
     ).fetchall()
     canonical_path.unlink()
     without_road_path.rename(canonical_path)
+    _legacy_lookups(prepared_folder)
     (prepared_folder / "roadlike_places.parquet").unlink()
     (prepared_folder / "ukam_district_endings.parquet").unlink()
 

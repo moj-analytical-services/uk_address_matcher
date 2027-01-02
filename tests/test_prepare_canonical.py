@@ -15,6 +15,7 @@ from uk_address_matcher import (
     AddressMatcher,
     ExactMatchStage,
     SplinkStage,
+    inspect_canonical_folder,
     prepare_canonical_folder,
 )
 from uk_address_matcher.cleaning import chunking_strategies
@@ -95,15 +96,6 @@ def _fake_relation(*, columns: list[str], row_count: int) -> MagicMock:
 
 
 @pytest.fixture
-def mock_remote_hybrid(monkeypatch):
-    hybrid = MagicMock(return_value=({"policy_id": "ukam_hybrid_v1"}, []))
-    monkeypatch.setattr(
-        "uk_address_matcher.prepare_canonical._write_hybrid_sidecar", hybrid
-    )
-    return hybrid
-
-
-@pytest.fixture
 def con():
     return duckdb.connect(database=":memory:")
 
@@ -167,9 +159,9 @@ def mutable_prepared_folder(prepared_folder, tmp_path):
 
 def test_prepare_creates_expected_files(prepared_folder, con):
     assert (prepared_folder / "ukam_canonical_addresses.parquet").exists()
-    assert (prepared_folder / "ukam_term_frequencies.parquet").exists()
-    assert (prepared_folder / "ukam_inverted_index.parquet").exists()
-    assert (prepared_folder / "roadlike_places.parquet").exists()
+    assert (prepared_folder / "_ukam/lookups/term_frequencies.parquet").exists()
+    assert (prepared_folder / "_ukam/indexes/inverted_index.parquet").exists()
+    assert (prepared_folder / "_ukam/lookups/roadlike_places.parquet").exists()
     assert (prepared_folder / "ukam_manifest.json").exists()
     assert not list(prepared_folder.rglob("manifest.json"))
     stored_columns = con.read_parquet(
@@ -749,7 +741,7 @@ def test_prepare_uses_roads_without_valid_postcode(con, tmp_path, source_postcod
     prepared = load_prepared_canonical_data(output_folder, con)
 
     assert prepared.roadlike_places is not None
-    assert (output_folder / "roadlike_places.parquet").exists()
+    assert (output_folder / "_ukam/lookups/roadlike_places.parquet").exists()
     assert (prepared.roadlike_places.project("postcode_district").limit(1).fetchall())[
         0
     ] == ("",)
@@ -772,7 +764,7 @@ def test_prepare_derives_road_catalogue_by_default(canonical_data, con, tmp_path
     )
     prepared = load_prepared_canonical_data(output_folder, con)
 
-    assert (output_folder / "roadlike_places.parquet").exists()
+    assert (output_folder / "_ukam/lookups/roadlike_places.parquet").exists()
     assert prepared.roadlike_places is not None
     assert "road_1_norm" in prepared.addresses.columns
 
@@ -966,8 +958,8 @@ def test_prepare_accepts_local_csv_path_input(con, tmp_path):
     prepare_canonical_folder(input_csv, output_folder=tmp_path / "prepared", con=con)
 
     assert (tmp_path / "prepared" / "ukam_canonical_addresses.parquet").exists()
-    assert (tmp_path / "prepared" / "ukam_term_frequencies.parquet").exists()
-    assert (tmp_path / "prepared" / "ukam_inverted_index.parquet").exists()
+    assert (tmp_path / "prepared" / "_ukam/lookups/term_frequencies.parquet").exists()
+    assert (tmp_path / "prepared" / "_ukam/indexes/inverted_index.parquet").exists()
     assert (tmp_path / "prepared" / "ukam_manifest.json").exists()
 
 
@@ -1483,276 +1475,77 @@ def test_prepare_overwrite_false_raises(con, canonical_data):
             )
 
 
-def test_prepare_overwrite_true_succeeds(con, canonical_data):
-    with tempfile.TemporaryDirectory() as tmp:
-        prepare_canonical_folder(
-            canonical_data, output_folder=tmp, con=con, overwrite=True
-        )
-        # Should not raise on second write
-        prepare_canonical_folder(
-            canonical_data, output_folder=tmp, con=con, overwrite=True
-        )
+def test_overwrite_high_with_low_removes_unused_files(
+    con, canonical_data, mutable_prepared_folder
+):
+    folder = mutable_prepared_folder
+    keep = folder / "notes.txt"
+    keep.write_text("keep")
+    prepare_canonical_folder(
+        canonical_data, folder, con=con, overwrite=True, preparation_mode="low"
+    )
+    info = inspect_canonical_folder(folder, verify=True, con=con)
+    assert info.supported_modes == ("low",)
+    assert {p.relative_to(folder).as_posix() for p in folder.rglob("*.parquet")} == {
+        "ukam_canonical_addresses.parquet",
+        "_ukam/indexes/inverted_index.parquet",
+        "_ukam/lookups/term_frequencies.parquet",
+    }
+    assert keep.read_text() == "keep"
 
 
 @pytest.mark.parametrize("add_debug_features", [False, True])
-def test_prepare_remote_csv_input_writes_remote_output(
-    monkeypatch, add_debug_features, mock_remote_hybrid
+@pytest.mark.parametrize(("mode", "chunks"), [("high", 1), ("medium", 2)])
+def test_remote_csv_and_prepared_folder(
+    con, tmp_path, monkeypatch, add_debug_features, mode, chunks
 ):
-    from uk_address_matcher.cleaning import chunking_strategies
+    from uk_address_matcher import prepare_canonical
+    from uk_address_matcher.cleaning.steps import hybrid_blocking
 
-    con = MagicMock()
-    raw_relation = _fake_relation(
-        columns=["unique_id", "address_concat", "postcode"],
-        row_count=3,
-    )
-    con.read_csv.return_value = raw_relation
-    con.read_parquet.side_effect = FileNotFoundError("missing")
+    # Map only the storage boundary, so DuckDB writes the real files and JSON.
+    folder = "s3://bucket/prepared"
+    source = tmp_path / "source.csv"
+    _write_raw_canonical_csv(source, CANONICAL_RECORDS)
 
-    tf_relation = _fake_relation(columns=["token", "count"], row_count=4)
-    inverted_relation = _fake_relation(columns=["token", "address_id"], row_count=5)
-    clean_relation = _fake_relation(
-        columns=[
-            "unique_id",
-            "postcode",
-            "clean_full_address",
-            "clean_full_address_tokens",
-            "ukam_address_id",
-        ],
-        row_count=3,
-    )
-    roadlike_places = _fake_relation(
-        columns=["candidate_phrase", "terminal_token"],
-        row_count=2,
-    )
-    district_endings = _fake_relation(columns=["district", "endings"], row_count=1)
+    def join(base, name):
+        assert base == folder
+        path = tmp_path / name
+        path.parent.mkdir(exist_ok=True, parents=True)
+        return str(path)
 
-    monkeypatch.setattr(
-        chunking_strategies,
-        "clean_data_pre_term_frequencies",
-        lambda data, con, num_of_chunks, show_progress=True, **kwargs: clean_relation,
-    )
-    monkeypatch.setattr(
-        chunking_strategies,
-        "_derive_term_frequencies_from_precleaned",
-        lambda data, con: tf_relation,
-    )
-    monkeypatch.setattr(
-        chunking_strategies,
-        "prepare_data_for_matching",
-        lambda *args, **kwargs: clean_relation,
-    )
-    monkeypatch.setattr(
-        chunking_strategies,
-        "_add_canonical_road_blocking_keys",
-        lambda addresses, con, **kwargs: addresses,
-    )
-    monkeypatch.setattr(
-        chunking_strategies,
-        "_derive_postcode_features",
-        lambda data, con, **kwargs: (
-            roadlike_places,
-            clean_relation,
-            None,
-            district_endings,
-        ),
-    )
-    monkeypatch.setattr(
-        chunking_strategies,
-        "derive_inverted_index",
-        lambda df_clean, con, num_of_chunks, show_progress=True, **kwargs: (
-            inverted_relation
-        ),
-    )
-    feature_attachment = MagicMock(return_value=clean_relation)
-    monkeypatch.setattr(
-        "uk_address_matcher.cleaning.chunking_strategies._attach_canonical_features",
-        feature_attachment,
-    )
+    for module in (prepare_canonical, hybrid_blocking):
+        monkeypatch.setattr(module, "join_remote_path", join)
     prepare_canonical_folder(
-        "s3://bucket/input/canonical.csv",
-        "s3://bucket/output/prepared",
+        source,
+        folder,
         con=con,
+        output_chunk_count=chunks,
         add_debug_features=add_debug_features,
-        preparation_mode="high",
+        preparation_mode=mode,
     )
-
-    feature_attachment.assert_called_once()
-    con.read_csv.assert_called_once_with("s3://bucket/input/canonical.csv")
-
-    copy_sql = [
-        call.args[0]
-        for call in con.execute.call_args_list
-        if call.args and "COPY" in call.args[0]
-    ]
-
-    def _written(path: str) -> bool:
-        return any(f"TO '{path}'" in sql for sql in copy_sql)
-
-    parquet_copies = [sql for sql in copy_sql if "FORMAT PARQUET" in sql]
-    assert parquet_copies
-    assert all("PARQUET_VERSION V2" in sql for sql in parquet_copies)
-    assert all("COMPRESSION ZSTD" in sql for sql in parquet_copies)
-    inverted_index_copies = [
-        sql for sql in parquet_copies if "ukam_inverted_index.parquet" in sql
-    ]
-    other_copies = [
-        sql for sql in parquet_copies if "ukam_inverted_index.parquet" not in sql
-    ]
-    assert len(inverted_index_copies) == 1
-    assert "COMPRESSION_LEVEL 9" in inverted_index_copies[0]
-    assert (
-        "ORDER BY index_strategy, left(key, 1), unique_ids, key"
-        in (inverted_index_copies[0])
-    )
-    assert all("COMPRESSION_LEVEL 6" in sql for sql in other_copies)
-    assert all("ROW_GROUP_SIZE 122880" in sql for sql in parquet_copies)
-
-    assert _written("s3://bucket/output/prepared/ukam_term_frequencies.parquet")
-    assert _written("s3://bucket/output/prepared/ukam_inverted_index.parquet")
-    assert _written("s3://bucket/output/prepared/ukam_canonical_addresses.parquet")
-    assert _written("s3://bucket/output/prepared/roadlike_places.parquet")
-    assert _written(f"s3://bucket/output/prepared/{DISTRICT_ENDINGS_FILENAME}")
-    assert any(
-        "ukam_manifest.json" in call.args[0]
-        for call in con.execute.call_args_list
-        if call.args
-    )
-    manifest_parameters = [
-        call.args[1]
-        for call in con.execute.call_args_list
-        if len(call.args) > 1 and "preparation_options" in str(call.args[0])
-    ]
-    assert json.loads(manifest_parameters[0][4]) == {
+    info = inspect_canonical_folder(folder, verify=True, con=con)
+    assert info.integrity == "Partial (skipped sha256)"
+    assert info.manifest["preparation_options"] == {
         "add_debug_features": add_debug_features,
-        "preparation_mode": "high",
+        "preparation_mode": mode,
         "feature_profile_version": 2,
         "retrieval_policy": "ukam_hybrid_v1",
     }
-    assert mock_remote_hybrid.call_args.args[2] == "s3://bucket/output/prepared"
-    assert json.loads(manifest_parameters[0][7]) == {"policy_id": "ukam_hybrid_v1"}
-
-
-@pytest.mark.parametrize("add_debug_features", [False, True])
-def test_prepare_remote_output_writes_chunked_paths(
-    monkeypatch, add_debug_features, mock_remote_hybrid
-):
-    from uk_address_matcher.cleaning import chunking_strategies
-
-    con = MagicMock()
-    raw_relation = _fake_relation(
-        columns=["unique_id", "address_concat", "postcode"],
-        row_count=3,
-    )
-    con.read_csv.return_value = raw_relation
-    con.read_parquet.side_effect = FileNotFoundError("missing")
-
-    tf_relation = _fake_relation(columns=["token", "count"], row_count=4)
-    inverted_relation = _fake_relation(columns=["token", "address_id"], row_count=5)
-    clean_relation = _fake_relation(
-        columns=[
-            "unique_id",
-            "postcode",
-            "clean_full_address",
-            "clean_full_address_tokens",
-            "ukam_address_id",
-        ],
-        row_count=3,
-    )
-    roadlike_places = _fake_relation(
-        columns=["candidate_phrase", "terminal_token"],
-        row_count=2,
-    )
-    district_endings = _fake_relation(columns=["district", "endings"], row_count=1)
-
-    chunk_queries = []
-    for row_count in (2, 1):
-        chunk_query = _fake_relation(
-            columns=["unique_id", "address_concat", "postcode"],
-            row_count=row_count,
+    assert info.manifest["row_counts"]["canonical_output_chunks"] == chunks
+    assert info.manifest["hybrid"]["policy_id"] == "ukam_hybrid_v1"
+    loaded = load_prepared_canonical_data(folder, con)
+    assert loaded.addresses.count("*").fetchall() == [(3,)]
+    for name, meta in info.manifest["files"].items():
+        file = pyarrow_parquet.ParquetFile(tmp_path / name)
+        if meta["role"] not in ("prefix", "bands"):
+            assert file.metadata.format_version.startswith("2.")
+        assert (
+            file.metadata.row_group(0).column(0).compression == "ZSTD"
+            if file.num_row_groups
+            else not meta["rows"]
         )
-        chunk_queries.append(chunk_query)
-    con.sql.side_effect = chunk_queries
-
-    monkeypatch.setattr(
-        chunking_strategies,
-        "clean_data_pre_term_frequencies",
-        lambda data, con, num_of_chunks, show_progress=True, **kwargs: clean_relation,
-    )
-    monkeypatch.setattr(
-        chunking_strategies,
-        "_derive_term_frequencies_from_precleaned",
-        lambda data, con: tf_relation,
-    )
-    monkeypatch.setattr(
-        chunking_strategies,
-        "prepare_data_for_matching",
-        lambda *args, **kwargs: clean_relation,
-    )
-    monkeypatch.setattr(
-        chunking_strategies,
-        "_add_canonical_road_blocking_keys",
-        lambda addresses, con, **kwargs: addresses,
-    )
-    monkeypatch.setattr(
-        chunking_strategies,
-        "_derive_postcode_features",
-        lambda data, con, **kwargs: (
-            roadlike_places,
-            clean_relation,
-            None,
-            district_endings,
-        ),
-    )
-    monkeypatch.setattr(
-        chunking_strategies,
-        "derive_inverted_index",
-        lambda df_clean, con, num_of_chunks, show_progress=True, **kwargs: (
-            inverted_relation
-        ),
-    )
-    feature_attachment = MagicMock(return_value=clean_relation)
-    monkeypatch.setattr(
-        "uk_address_matcher.cleaning.chunking_strategies._attach_canonical_features",
-        feature_attachment,
-    )
-
-    prepare_canonical_folder(
-        "s3://bucket/input/canonical.csv",
-        "s3://bucket/output/prepared",
-        con=con,
-        output_chunk_count=2,
-        add_debug_features=add_debug_features,
-    )
-
-    feature_attachment.assert_called_once()
-    copy_sql = [
-        call.args[0]
-        for call in con.execute.call_args_list
-        if call.args and "COPY" in call.args[0]
-    ]
-
-    def _written(path: str) -> bool:
-        return any(f"TO '{path}'" in sql for sql in copy_sql)
-
-    assert _written(
-        "s3://bucket/output/prepared/ukam_canonical_addresses_chunks/"
-        "canonical_addresses_chunk_00001_of_00002.parquet"
-    )
-    assert _written(
-        "s3://bucket/output/prepared/ukam_canonical_addresses_chunks/"
-        "canonical_addresses_chunk_00002_of_00002.parquet"
-    )
-    manifest_parameters = [
-        call.args[1]
-        for call in con.execute.call_args_list
-        if len(call.args) > 1 and "preparation_options" in str(call.args[0])
-    ]
-    assert json.loads(manifest_parameters[0][4]) == {
-        "add_debug_features": add_debug_features,
-        "preparation_mode": "medium",
-        "feature_profile_version": 2,
-        "retrieval_policy": "ukam_hybrid_v1",
-    }
+    with pytest.raises(FileExistsError):
+        prepare_canonical_folder(source, folder, con=con)
 
 
 def test_prepared_canonical_chunks_are_compression_sorted_and_use_parquet_v2(
@@ -1806,7 +1599,7 @@ def test_prepared_canonical_chunks_are_compression_sorted_and_use_parquet_v2(
     ).fetchall()[0][1]
     assert id_type == "INTEGER"
 
-    inverted_index_path = tmp_path / "ukam_inverted_index.parquet"
+    inverted_index_path = tmp_path / "_ukam/indexes/inverted_index.parquet"
     inverted_index = con.read_parquet(str(inverted_index_path))
     assert inverted_index.columns == ["key", "unique_ids", "index_strategy"]
     assert [str(value) for value in inverted_index.types] == [
@@ -1825,9 +1618,7 @@ def test_prepared_canonical_chunks_are_compression_sorted_and_use_parquet_v2(
     )
     assert (
         inverted_index.fetchall()
-        == inverted_index.order(
-            "index_strategy, left(key, 1), unique_ids, key"
-        ).fetchall()
+        == inverted_index.order("index_strategy, unique_ids, key").fetchall()
     )
 
     index_parquet_file = pyarrow_parquet.ParquetFile(inverted_index_path)
@@ -1902,22 +1693,41 @@ def test_manifest_contains_expected_fields(prepared_folder):
     assert manifest["row_counts"]["district_endings"] == 0
     assert manifest["preparation_options"]["add_debug_features"] is False
 
-    # Per-file metadata
+    info = inspect_canonical_folder(prepared_folder, verify=True)
+    assert info.integrity == "Verified"
+    assert info.supported_modes == ("low", "medium", "high")
+    assert set(manifest["files"]) == {
+        path.relative_to(prepared_folder).as_posix()
+        for path in prepared_folder.rglob("*.parquet")
+    }
+    assert info.size_bytes == sum(
+        path.stat().st_size for path in prepared_folder.rglob("*.parquet")
+    )
+    assert manifest["format_version"] == 2
+    assert "4 bands" in manifest["hybrid"]["description"]
+    assert "Weighted MinHash" in str(info)
+    for entry in manifest["files"].values():
+        assert entry["columns"] and len(entry["columns"]) == len(entry["types"])
+        assert entry["rows"] == manifest["row_counts"][entry["role"]]
+
     assert "files" in manifest
     addr_meta = manifest["files"]["ukam_canonical_addresses.parquet"]
-    assert "size_bytes" in addr_meta
-    assert "sha256" in addr_meta
-    assert "columns" in addr_meta
-    assert isinstance(addr_meta["columns"], list)
-    assert len(addr_meta["columns"]) > 0
-    road_meta = manifest["files"]["roadlike_places.parquet"]
-    assert "sha256" in road_meta
-    assert "columns" in road_meta
-    assert len(road_meta["columns"]) > 0
+    assert addr_meta["size_bytes"] > 0 and len(addr_meta["sha256"]) == 64
+    road_meta = manifest["files"]["_ukam/lookups/roadlike_places.parquet"]
+    assert len(road_meta["sha256"]) == 64
     assert manifest["files"][DISTRICT_ENDINGS_FILENAME]["columns"] == [
         "district",
         "endings",
     ]
+
+
+def test_inspection_only_opens_files_when_verifying(mutable_prepared_folder):
+    folder = mutable_prepared_folder
+    path = folder / DISTRICT_ENDINGS_FILENAME
+    path.unlink()
+    assert inspect_canonical_folder(folder).integrity == "Not checked"
+    with pytest.raises((duckdb.IOException, FileNotFoundError)):
+        inspect_canonical_folder(folder, verify=True)
 
 
 def test_manifest_version_mismatch_warns(con, mutable_prepared_folder):
@@ -1945,6 +1755,8 @@ def test_file_size_mismatch_warns(con, mutable_prepared_folder):
     manifest["files"]["ukam_canonical_addresses.parquet"]["size_bytes"] = 1
     manifest_path.write_text(json.dumps(manifest))
 
+    with pytest.raises(ValueError, match="size_bytes mismatch"):
+        inspect_canonical_folder(mutable_prepared_folder, verify=True, con=con)
     with pytest.warns(UserWarning, match="size.*bytes"):
         load_prepared_canonical_data(mutable_prepared_folder, con=con)
 
@@ -2110,6 +1922,7 @@ def test_load_remote_folder_reads_chunked_layout_and_applies_filter(has_profile)
     profile_rel = MagicMock()
 
     con = MagicMock()
+    con.sql.return_value.fetchall.return_value = []
 
     def _read_parquet_side_effect(path):
         if path == f"{folder_uri}/ukam_term_frequencies.parquet":
@@ -2118,7 +1931,9 @@ def test_load_remote_folder_reads_chunked_layout_and_applies_filter(has_profile)
             return idx_rel
         if path == f"{folder_uri}/ukam_canonical_addresses_chunks/*.parquet":
             return addresses_rel
-        if path == f"{folder_uri}/{DISTRICT_ENDINGS_FILENAME}":
+        if path == f"{folder_uri}/roadlike_places.parquet":
+            raise FileNotFoundError(path)
+        if path == f"{folder_uri}/ukam_district_endings.parquet":
             if has_profile:
                 return profile_rel
             raise duckdb.IOException("HTTP 404")
@@ -2170,6 +1985,7 @@ def test_load_remote_folder_reads_single_dataset_directory_layout():
     idx_rel.fetchone.return_value = (1,)
 
     con = MagicMock()
+    con.sql.return_value.fetchall.return_value = []
 
     def _read_parquet_side_effect(path):
         if path == f"{folder_uri}/ukam_term_frequencies.parquet":
@@ -2182,7 +1998,9 @@ def test_load_remote_folder_reads_single_dataset_directory_layout():
             raise FileNotFoundError("Path is a directory-like prefix")
         if path == f"{folder_uri}/ukam_canonical_addresses.parquet/*.parquet":
             return addresses_rel
-        if path == f"{folder_uri}/{DISTRICT_ENDINGS_FILENAME}":
+        if path == f"{folder_uri}/roadlike_places.parquet":
+            raise FileNotFoundError(path)
+        if path == f"{folder_uri}/ukam_district_endings.parquet":
             raise FileNotFoundError(path)
         raise AssertionError(f"Unexpected path: {path}")
 
@@ -2210,6 +2028,7 @@ def test_load_remote_folder_rolls_back_and_falls_back_to_single_file():
     idx_rel.fetchone.return_value = (1,)
 
     con = MagicMock()
+    con.sql.return_value.fetchall.return_value = []
 
     def _read_parquet_side_effect(path):
         if path == f"{folder_uri}/ukam_term_frequencies.parquet":
@@ -2220,7 +2039,9 @@ def test_load_remote_folder_rolls_back_and_falls_back_to_single_file():
             raise FileNotFoundError("No files found for chunk glob")
         if path == f"{folder_uri}/ukam_canonical_addresses.parquet":
             return addresses_rel
-        if path == f"{folder_uri}/{DISTRICT_ENDINGS_FILENAME}":
+        if path == f"{folder_uri}/roadlike_places.parquet":
+            raise FileNotFoundError(path)
+        if path == f"{folder_uri}/ukam_district_endings.parquet":
             raise FileNotFoundError(path)
         raise AssertionError(f"Unexpected path: {path}")
 
@@ -2237,6 +2058,7 @@ def test_load_remote_folder_missing_required_files_raises_filenotfound():
     folder_uri = "s3://test-bucket/prepared"
 
     con = MagicMock()
+    con.sql.return_value.fetchall.return_value = []
     con.read_parquet.side_effect = FileNotFoundError("No files found")
 
     with pytest.raises(FileNotFoundError, match="missing required files"):
@@ -2247,6 +2069,7 @@ def test_load_remote_folder_permission_error_raises_permissionerror():
     folder_uri = "s3://test-bucket/prepared"
 
     con = MagicMock()
+    con.sql.return_value.fetchall.return_value = []
     con.read_parquet.side_effect = RuntimeError("HTTP 403 Forbidden")
 
     with pytest.raises(PermissionError, match="Cannot access prepared canonical data"):
@@ -2337,6 +2160,8 @@ def test_folder_intermediates_live_until_export_and_are_removed(
             prepare_canonical_folder(
                 canonical_data, tmp_path, con=con, show_progress="off"
             )
+        with pytest.raises(ValueError, match="Incomplete canonical preparation"):
+            load_prepared_canonical_data(tmp_path, con)
     else:
         prepare_canonical_folder(canonical_data, tmp_path, con=con, show_progress="off")
         assert (tmp_path / "ukam_manifest.json").exists()
@@ -2590,6 +2415,9 @@ def test_run_modes_prepare_and_match(con, tmp_path, preparation_mode, allowed_mo
     manifest_path = tmp_path / "ukam_manifest.json"
     manifest = json.loads(manifest_path.read_text())
     assert manifest["preparation_options"]["preparation_mode"] == preparation_mode
+    assert (
+        set(inspect_canonical_folder(tmp_path, con=con).supported_modes) == allowed_modes
+    )
     assert (tmp_path / DISTRICT_ENDINGS_FILENAME).exists() == (preparation_mode != "low")
     if preparation_mode == "low":
         prepared = load_prepared_canonical_data(tmp_path, con)
