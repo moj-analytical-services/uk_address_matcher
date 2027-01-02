@@ -12,11 +12,13 @@ from duckdb import DuckDBPyConnection, DuckDBPyRelation
 
 from uk_address_matcher.cleaning.local_keys import prepare_canonical_local_keys
 from uk_address_matcher.cleaning.materialisation import (
+    _EXPORT_SETTINGS,
     _CanonicalIntermediates,
     _drop_materialised_relation,
     _input_has_collation,
     _materialise_relation,
     _parquet_preserves_type,
+    _write_parquet_artefact,
 )
 from uk_address_matcher.cleaning.pipelines import (
     QUEUE_FOR_TF_DERIVATION,
@@ -756,11 +758,12 @@ def _derive_postcode_features(
                 temporary=True,
             )
         if output_path is not None and include_road_catalogue:
-            escaped_output_path = str(output_path).replace("'", "''")
-            con.execute(
-                f"COPY {catalogue_table} TO '{escaped_output_path}' "
-                "(FORMAT PARQUET, COMPRESSION ZSTD)"
-            ).fetchall()
+            _write_parquet_artefact(
+                con,
+                con.table(catalogue_table),
+                output_path,
+                settings=_EXPORT_SETTINGS["roadlike_places"],
+            )
     except BaseException:
         _drop_materialised_relation(con, local_key_table, _storage)
         _drop_materialised_relation(con, catalogue_table, _storage)
