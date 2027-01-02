@@ -151,7 +151,10 @@ function canonicalUpload(files) {
       path === "ukam_canonical_addresses.parquet" ||
       (path.startsWith("ukam_canonical_addresses_chunks/") && path.endsWith(".parquet"))
     );
-    if (!["ukam_term_frequencies.parquet", "ukam_inverted_index.parquet"].every((path) => manifestPaths.includes(path)))
+    const required = manifest.format_version === 2
+      ? ["_ukam/lookups/term_frequencies.parquet", "_ukam/indexes/inverted_index.parquet"]
+      : ["ukam_term_frequencies.parquet", "ukam_inverted_index.parquet"];
+    if (!required.every((path) => manifestPaths.includes(path)))
       throw new Error("Prepared canonical manifest is missing required index files.");
     if (addressPaths.length !== manifest.row_counts.canonical_output_chunks || !addressPaths.length)
       throw new Error("Prepared canonical manifest does not describe the expected canonical address files.");
