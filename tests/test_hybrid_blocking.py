@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 from contextlib import ExitStack
 from dataclasses import replace
-from functools import partial
 from pathlib import Path
 
 import duckdb
@@ -13,9 +12,11 @@ from uk_address_matcher import AddressMatcher, SplinkStage, prepare_canonical_fo
 from uk_address_matcher.cleaning.steps import hybrid_blocking
 from uk_address_matcher.cleaning.steps.hybrid_blocking import (
     _HYBRID_CONFIG,
+    _HYBRID_FILES,
     _band_keys_sql,
     _build_hybrid_index,
     _cache_priorities,
+    _component,
     _hybrid_new_blocked_pairs,
     _HybridSidecar,
     _load_hybrid_sidecar,
@@ -30,17 +31,16 @@ def con():
         yield connection
 
 
-def _build(con, canonical, folder, *, batch_size=2, shard_size=2):
+def _build(con, canonical, folder, *, batch_size=2):
     folder.mkdir(exist_ok=True)
     scratch = folder / "scratch"
     scratch.mkdir()
-    report = _build_hybrid_index(
-        con, canonical, folder, scratch, batch_size=batch_size, shard_size=shard_size
-    )
+    report = _build_hybrid_index(con, canonical, folder, scratch, batch_size=batch_size)
     return _HybridSidecar(
-        con.read_parquet(str(folder / "dictionary.parquet")),
-        con.read_parquet(str(folder / "prefix-*.parquet")),
-        con.read_parquet(str(folder / "bands-*.parquet")),
+        *(
+            _component(con.read_parquet(str(folder / file)), name)
+            for name, file in _HYBRID_FILES.items()
+        )
     ), report
 
 
@@ -138,7 +138,10 @@ def test_prefix_probes_cover_single_edits_at_edge_lengths(con):
     assert hits == [(3,), (4,), (6,), (7,), (8,)]
 
 
-def test_build_samples_df_caps_postings_and_is_partition_invariant(con, tmp_path):
+def test_build_samples_df_caps_postings_and_is_partition_invariant(
+    con, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(hybrid_blocking, "_MIN_POSTING_BUCKET_SIZE", 97)
     aliases = con.sql("""
         SELECT row_number() OVER (ORDER BY t, u, a) AS ukam_address_id,
             u AS unique_id, [t] AS clean_full_address_tokens
@@ -146,20 +149,18 @@ def test_build_samples_df_caps_postings_and_is_partition_invariant(con, tmp_path
             ('ZZZZY', 2000)) v(t, n), range(1, n + 1) p(u), range(3) aliases(a)
         WHERE a = 0 OR t <> 'ZZZZY'
     """)
-    first, report = _build(con, aliases, tmp_path / "small", batch_size=29, shard_size=97)
+    first, report = _build(con, aliases, tmp_path / "small", batch_size=29)
     chunks = [tmp_path / f"aliases-{i}.parquet" for i in range(3)]
     for i, chunk in enumerate(chunks):
         aliases.filter(f"ukam_address_id % 3 = {i}").order(
             "ukam_address_id DESC"
         ).write_parquet(str(chunk))
     reordered = con.read_parquet([str(chunk) for chunk in reversed(chunks)])
-    second, _ = _build(
-        con, reordered, tmp_path / "large", batch_size=10_000, shard_size=10_000
-    )
+    second, _ = _build(con, reordered, tmp_path / "large", batch_size=10_000)
 
     assert _same_rows(con, first.grams, second.grams)
     assert _same_rows(con, _postings(con, first), _postings(con, second))
-    assert report["build"]["partitions"] > 1 and report["build"]["shards"] > 1
+    assert report["build"]["partitions"] > 1
 
     sampled = con.sql("""
         SELECT 16 * count(*) FILTER (WHERE hash(u, 927) % 16 = 0)
@@ -376,11 +377,14 @@ def test_mode_specific_hybrid_recovers_a_pair_through_splink(
     assert block["components"]["bands"]["policy"]["cap"] == (
         96 if preparation_mode == "high" else 48
     )
-    assert all(
-        (folder / name).is_file()
-        for name in _manifest(folder)["files"]
-        if name.startswith("ukam_hybrid/")
-    )
+    for name, file in _HYBRID_FILES.items():
+        expected = (
+            ["gram_hash", "estimated_document_frequency"]
+            if name == "dictionary"
+            else ["property_ids", "lookup_key_hashes"]
+        )
+        assert con.read_parquet(str(folder / file)).columns == expected
+        assert _manifest(folder)["files"][file]["columns"] == expected
     band_calls = []
     manifest_reads = []
     read_text = Path.read_text
@@ -429,7 +433,7 @@ def test_low_and_restricted_paths_skip_hybrid(con, prepared, tmp_path, monkeypat
         con.sql(_CANONICAL), low, con=con, preparation_mode="low", show_progress="off"
     )
     assert _manifest(low)["hybrid"] is None
-    assert not (low / "ukam_hybrid").exists()
+    assert not any((low / file).exists() for file in _HYBRID_FILES.values())
     legacy = _manifest(low)
     legacy["preparation_options"]["feature_profile_version"] = 1
     (low / "ukam_manifest.json").write_text(json.dumps(legacy))
@@ -452,8 +456,7 @@ def test_hybrid_loader_rejects_missing_or_incompatible_components(con, prepared)
     manifest = _manifest(prepared)
     _load_hybrid_sidecar(prepared, con, manifest=manifest)
     block = manifest["hybrid"]
-    directory = prepared / block["directory"]
-    bands = sorted(directory.glob("bands-*.parquet"))[0]
+    bands = prepared / "_ukam/indexes/weighted_minhash_bands.parquet"
     moved = bands.with_suffix(".saved")
     bands.rename(moved)
     with pytest.raises(ValueError, match="preparation_mode='high', overwrite=True"):
@@ -464,6 +467,8 @@ def test_hybrid_loader_rejects_missing_or_incompatible_components(con, prepared)
         {"hash_fingerprint": fingerprint},
         {"policy_id": "ukam_hybrid_v0"},
         {"aliases": block["aliases"] + 1},
+        {"properties": block["properties"] + 1},
+        {"snapshot_sha256": {}},
         {"snapshot_sha256": {"ukam_canonical_addresses.parquet": "wrong"}},
         {"components": block["components"] | {"prefix": {"policy": {}}}},
         {
@@ -506,17 +511,10 @@ def test_remote_overwrite_reuses_sidecar_paths(con, tmp_path, monkeypatch):
         canonical, local, con=con, preparation_mode="high", show_progress="off"
     )
     expected = _load_hybrid_sidecar(local, con, manifest=_manifest(local))
-    with monkeypatch.context() as patches:
-        patches.setattr(
-            hybrid_blocking,
-            "_build_hybrid_index",
-            partial(_build_hybrid_index, shard_size=1),
-        )
-        prepare_canonical_folder(
-            canonical, str(remote), con=con, preparation_mode="high", show_progress="off"
-        )
+    prepare_canonical_folder(
+        canonical, str(remote), con=con, preparation_mode="high", show_progress="off"
+    )
     manifest = _manifest(remote)
-    assert manifest["hybrid"]["build"]["shards"] == 2
     loaded = _load_hybrid_sidecar(str(remote), con, manifest=manifest)
     assert _same_rows(con, _postings(con, loaded), _postings(con, expected))
     prepare_canonical_folder(
@@ -527,13 +525,10 @@ def test_remote_overwrite_reuses_sidecar_paths(con, tmp_path, monkeypatch):
         overwrite=True,
         show_progress="off",
     )
-    assert {
-        p.relative_to(remote).as_posix()
-        for p in (remote / "ukam_hybrid").rglob("*.parquet")
-    } == {
-        "ukam_hybrid/dictionary.parquet",
-        "ukam_hybrid/prefix.parquet",
-        "ukam_hybrid/bands.parquet",
+    assert {p.name for p in (remote / "_ukam/indexes").glob("*.parquet")} == {
+        "inverted_index.parquet",
+        "prefix_postings.parquet",
+        "weighted_minhash_bands.parquet",
     }
     loaded = _load_hybrid_sidecar(str(remote), con, manifest=_manifest(remote))
     assert _same_rows(con, loaded.grams, expected.grams)

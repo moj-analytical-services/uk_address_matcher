@@ -1,17 +1,95 @@
 from __future__ import annotations
 
 import shutil
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from duckdb import DuckDBPyConnection, DuckDBPyRelation
 
+from uk_address_matcher.analysis.sql_helpers import sql_literal
 from uk_address_matcher.sql_pipeline.helpers import (
     _drop_table_and_registered_aliases,
     _quote_identifier,
     _relation_from_registered_alias,
     _uid,
 )
+
+
+@dataclass(frozen=True)
+class _ParquetArtefactSettings:
+    """Parquet format, compression, and ordering settings for one artefact."""
+
+    compression_level: int = 6
+    version: str = "V2"
+    sort_columns: tuple[str, ...] = ()
+    max_threads: int | None = None
+
+    @property
+    def options(self) -> str:
+        return (
+            f"PARQUET_VERSION {self.version}, "
+            f"COMPRESSION_LEVEL {self.compression_level}, ROW_GROUP_SIZE 122880"
+        )
+
+
+_POSTINGS = _ParquetArtefactSettings(version="V1")
+_EXPORT_SETTINGS = {
+    "dictionary": _ParquetArtefactSettings(compression_level=9),
+    "prefix": _POSTINGS,
+    "bands": _POSTINGS,
+    "district_endings": _ParquetArtefactSettings(),
+    "canonical_addresses": _ParquetArtefactSettings(
+        max_threads=4,
+        sort_columns=(
+            "postcode",
+            "unique_id",
+            "clean_full_address",
+            "filename",
+        ),
+    ),
+    "inverted_index": _ParquetArtefactSettings(
+        compression_level=9, sort_columns=("index_strategy", "unique_ids", "key")
+    ),
+    "term_frequencies": _ParquetArtefactSettings(sort_columns=("rel_freq", "token")),
+    "roadlike_places": _ParquetArtefactSettings(
+        sort_columns=("postcode_district", "terminal_token", "candidate_phrase")
+    ),
+}
+
+
+def _write_parquet_artefact(
+    con: DuckDBPyConnection,
+    relation: DuckDBPyRelation,
+    path: str | Path,
+    *,
+    settings: _ParquetArtefactSettings,
+    drop_columns: tuple[str, ...] = (),
+) -> None:
+    """Apply the same export settings to local and remote Parquet files."""
+    columns = relation.columns
+    existing_drops = [c for c in drop_columns if c in columns]
+    drop_clause = f" EXCLUDE ({', '.join(existing_drops)})" if existing_drops else ""
+    order_terms = tuple(c for c in settings.sort_columns if c in columns)
+    order_clause = (" ORDER BY " + ", ".join(order_terms)) if order_terms else ""
+    escaped_path = sql_literal(str(path))
+    original_threads = None
+    if settings.max_threads is not None:
+        original_threads = int(
+            con.execute("SELECT current_setting('threads')").fetchall()[0][0]
+        )
+        con.execute(
+            "SET threads = ?", [min(original_threads, settings.max_threads)]
+        ).fetchall()
+    try:
+        con.execute(
+            f"COPY (SELECT *{drop_clause} "
+            f"FROM ({relation.sql_query()}) AS _ukam_src{order_clause}) "
+            f"TO '{escaped_path}' (FORMAT PARQUET, COMPRESSION ZSTD, {settings.options})"
+        ).fetchall()
+    finally:
+        if original_threads is not None:
+            con.execute("SET threads = ?", [original_threads]).fetchall()
 
 
 def _materialise_relation(

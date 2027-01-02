@@ -1,6 +1,12 @@
+from sys import stdout
+
 import duckdb
 
-from uk_address_matcher import AddressMatcher, prepare_canonical_folder
+from uk_address_matcher import (
+    AddressMatcher,
+    inspect_canonical_folder,
+    prepare_canonical_folder,
+)
 from uk_address_matcher.datasets import ukam_datasets
 
 con = duckdb.connect(database=":memory:")
@@ -24,7 +30,7 @@ prepare_canonical_folder(
     overwrite=True,
 )
 
-print("Prepared canonical data written to ./ukam_prepared_canonical/")
+stdout.write(f"{inspect_canonical_folder('./ukam_prepared_canonical')}\n")
 
 # Step 3: Match using the prepared folder
 matcher = AddressMatcher(
@@ -34,6 +40,6 @@ matcher = AddressMatcher(
 )
 
 with matcher.match() as match_result:
-    print("\n=== First 10 matched records ===")
+    stdout.write("\nFirst 10 matched records\n")
     match_result.matches().limit(10).show(max_width=500)
 con.close()

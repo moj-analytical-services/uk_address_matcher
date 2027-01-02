@@ -55,6 +55,7 @@ def open_generated_app(
     canonical: Path | None = None,
     *,
     hosted_url: str | None = None,
+    legacy: bool = False,
 ) -> None:
     generate_labelling_html(output, open_browser=False)
     canonical_folder = output.parent / f"{output.stem}-canonical"
@@ -81,11 +82,20 @@ def open_generated_app(
             connection.close()
     else:
         shutil.copyfile(canonical, address_path)
-    for name in ("ukam_term_frequencies.parquet", "ukam_inverted_index.parquet"):
+    names = (
+        ("ukam_term_frequencies.parquet", "ukam_inverted_index.parquet")
+        if legacy
+        else (
+            "_ukam/lookups/term_frequencies.parquet",
+            "_ukam/indexes/inverted_index.parquet",
+        )
+    )
+    for name in names:
+        (canonical_folder / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(address_path, canonical_folder / name)
     files = {}
-    for path in canonical_folder.glob("*.parquet"):
-        files[path.name] = {
+    for path in canonical_folder.rglob("*.parquet"):
+        files[path.relative_to(canonical_folder).as_posix()] = {
             "size_bytes": path.stat().st_size,
             "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
             "columns": [],
@@ -93,6 +103,7 @@ def open_generated_app(
     (canonical_folder / "ukam_manifest.json").write_text(
         json.dumps(
             {
+                **({} if legacy else {"format_version": 2}),
                 "ukam_version": "1.2.3",
                 "created_at": "2024-01-01T00:00:00+00:00",
                 "created_with_duckdb_version": "1.0.0",
@@ -113,9 +124,12 @@ def open_generated_app(
     page.locator("#load-dataset").click()
 
 
-def test_local_labelling_app_loads_generated_bundle(page: Page, tmp_path: Path) -> None:
+@pytest.mark.parametrize("legacy", [True, False])
+def test_local_labelling_app_loads_generated_bundle(
+    page: Page, tmp_path: Path, legacy: bool
+) -> None:
     bundle = create_test_bundle(tmp_path / "bundle")
-    open_generated_app(page, bundle, tmp_path / "review.html")
+    open_generated_app(page, bundle, tmp_path / "review.html", legacy=legacy)
 
     expect(page.locator("#dataset-loader")).to_be_hidden()
     expect(page.locator("#labelling-app")).to_be_visible()
