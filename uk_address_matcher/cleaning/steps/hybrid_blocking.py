@@ -1,22 +1,20 @@
 from __future__ import annotations
 
 import logging
-import shutil
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
 from math import ceil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
 from typing import TYPE_CHECKING, TypedDict
-from uuid import uuid4
 
 from duckdb import Error as DuckDBError
 
 from uk_address_matcher.analysis.sql_helpers import sql_literal
 from uk_address_matcher.cleaning.materialisation import (
+    _EXPORT_SETTINGS,
     _materialise_relation,
     _parquet_preserves_type,
 )
@@ -38,7 +36,28 @@ if TYPE_CHECKING:
 logger = logging.getLogger("uk_address_matcher")
 _COMPACT_ADDRESS = "array_to_string(clean_full_address_tokens, '')"
 _CHANNELS = ("prefix", "bands")
-_HYBRID_DIRNAME = "ukam_hybrid"
+_MIN_POSTING_BUCKET_SIZE = 1_200_000
+_HYBRID_FILES = {
+    "dictionary": "_ukam/lookups/character_gram_frequencies.parquet",
+    "prefix": "_ukam/indexes/prefix_postings.parquet",
+    "bands": "_ukam/indexes/weighted_minhash_bands.parquet",
+}
+
+
+def _hybrid_path(folder: str | Path, name: str) -> str:
+    relative = _HYBRID_FILES[name]
+    if is_remote_folder_reference(folder):
+        return join_remote_path(str(folder), relative)
+    return str(Path(folder) / relative)
+
+
+def _component(relation: DuckDBPyRelation, name: str) -> DuckDBPyRelation:
+    # Keep the short SQL aliases private to the retrieval queries.
+    return relation.project(
+        "gram_hash AS g, estimated_document_frequency AS v"
+        if name == "dictionary"
+        else "property_ids AS ids, lookup_key_hashes AS ks"
+    )
 
 
 @dataclass(frozen=True)
@@ -103,6 +122,21 @@ class _HybridConfig:
                 "oversized_postings": "discard",
             },
         }
+
+    @property
+    def description(self) -> str:
+        return (
+            f"Join cleaned tokens without spaces. Use {self.gram_length}-character "
+            f"grams from the first {self.local_length} characters. Estimate document "
+            f"frequencies from a 1-in-{self.df_sample_modulus} property sample, "
+            f"scale by {self.df_sample_modulus} and clamp to {self.minimum_df} through "
+            f"{self.maximum_df}. Use {self.unseen_df} for unseen grams. "
+            f"Pair {2 * self.bands} weighted selections (frequency exponent "
+            f"{self.exponent}) into {self.bands} bands. Hash each pair with its band "
+            f"number. Also probe one runner-up at a time for incoming addresses. "
+            f"Discard keys above {self.band_cap} properties for bands or "
+            f"{self.prefix_cap} for {self.prefix_length}-character prefixes."
+        )
 
     @property
     def query_policy(self) -> dict[str, object]:
@@ -315,12 +349,11 @@ class _HybridBuild(TypedDict):
 def _build_hybrid_index(
     con: DuckDBPyConnection,
     canonical: DuckDBPyRelation,
-    output: Path,
+    output: str | Path,
     scratch: Path,
     *,
     config: _HybridConfig = _HYBRID_CONFIG,
     batch_size: int | None = None,
-    shard_size: int | None = None,
 ) -> _HybridBuild:
     source = canonical.project(
         f"ukam_address_id AS aid, unique_id AS u, {_COMPACT_ADDRESS} AS t"
@@ -351,19 +384,13 @@ def _build_hybrid_index(
         )
 
     batch_size = _hybrid_batch_size(con) if batch_size is None else batch_size
-    shard_size = (
-        max(1_200_000, batch_size * 12 // 5) if shard_size is None else shard_size
-    )
-    if min(batch_size, shard_size) < 1:
-        raise ValueError("Hybrid batch and shard sizes must be positive.")
-    batches, shards = ceil(aliases / batch_size), ceil(aliases / shard_size)
+    if batch_size < 1:
+        raise ValueError("Hybrid batch size must be positive.")
+    batches = ceil(aliases / batch_size)
     started = perf_counter()
-    logger.info(
-        "Building hybrid dictionary+prefix+bands: %s aliases, %s partitions, %s shards",
-        aliases,
-        batches,
-        shards,
-    )
+    if not is_remote_folder_reference(output):
+        for name in _HYBRID_FILES:
+            Path(_hybrid_path(output, name)).parent.mkdir(parents=True, exist_ok=True)
     parts = scratch / "aliases"
     _copy(
         con,
@@ -373,7 +400,7 @@ def _build_hybrid_index(
     )
     partitions = [sorted(p.glob("*.parquet")) for p in sorted(parts.glob("bucket=*"))]
     logger.info("Hybrid aliases partitioned: %.1f s", perf_counter() - started)
-    dictionary = output / "dictionary.parquet"
+    dictionary = _hybrid_path(output, "dictionary")
     sample = (
         f"hash(u, {config.df_sample_seed}) % {config.df_sample_modulus} = 0 "
         f"AND len(t) >= {config.gram_length}"
@@ -396,21 +423,17 @@ def _build_hybrid_index(
     gram_count = _copy(
         con,
         f"""
-        SELECT g, least({config.maximum_df}, greatest({config.minimum_df},
-            sum(df) * {config.df_sample_modulus}))::USMALLINT AS v
+        SELECT g AS gram_hash, least({config.maximum_df}, greatest({config.minimum_df},
+            sum(df) * {config.df_sample_modulus}))::USMALLINT
+            AS estimated_document_frequency
         FROM {_read(con, partial_dfs)} GROUP BY g ORDER BY g
         """,
         dictionary,
-        options="PARQUET_VERSION V2, COMPRESSION_LEVEL 9",
+        options=_EXPORT_SETTINGS["dictionary"].options,
     )
     for path in partial_dfs:
         path.unlink()
-    report: dict[str, dict[str, object]] = {
-        "dictionary": {
-            "grams": gram_count,
-            "files": {dictionary.name: _file_entry(dictionary, gram_count)},
-        }
-    }
+    report = {"dictionary": {"grams": gram_count}}
     logger.info(
         "Hybrid gram dictionary ready: %s entries, %.1f s",
         gram_count,
@@ -420,7 +443,12 @@ def _build_hybrid_index(
     with ExitStack() as workspace:
         sidecar = _cache_priorities(
             con,
-            _HybridSidecar(con.read_parquet(str(dictionary)), None, None, config=config),
+            _HybridSidecar(
+                _component(con.read_parquet(dictionary), "dictionary"),
+                None,
+                None,
+                config=config,
+            ),
             workspace,
         )
         report |= _build_postings(
@@ -430,7 +458,7 @@ def _build_hybrid_index(
             scratch,
             config=config,
             priorities=sidecar.priorities_sql,
-            shards=shards,
+            buckets=ceil(aliases / max(_MIN_POSTING_BUCKET_SIZE, batch_size * 12 // 5)),
             started=started,
         )
     for paths in partitions:
@@ -443,27 +471,21 @@ def _build_hybrid_index(
         "components": report,
         "build": {
             "batch_size": batch_size,
-            "shard_size": shard_size,
             "partitions": batches,
-            "shards": shards,
             "seconds": round(perf_counter() - started, 3),
         },
     }
 
 
-def _file_entry(path: Path, rows: int) -> dict[str, int]:
-    return {"rows": rows, "size_bytes": path.stat().st_size}
-
-
 def _build_postings(
     con: DuckDBPyConnection,
     partitions: list[list[Path]],
-    output: Path,
+    output: str | Path,
     scratch: Path,
     *,
     config: _HybridConfig,
     priorities: str,
-    shards: int,
+    buckets: int,
     started: float,
 ) -> dict[str, dict[str, object]]:
     # Keeping cap + 1 distinct IDs per batch preserves the global oversize test.
@@ -487,7 +509,8 @@ def _build_postings(
                 UNION ALL
                 SELECT 'bands' AS channel, k, u FROM ({band_keys}) JOIN aliases USING (id)
             )
-            SELECT channel, k, min(DISTINCT u, {cap_probe}) AS ids, k % {shards} AS bucket
+            SELECT channel, k, min(DISTINCT u, {cap_probe}) AS ids,
+                k % {buckets} AS bucket
             FROM memberships GROUP BY channel, k ORDER BY bucket
             """,
             path,
@@ -495,8 +518,8 @@ def _build_postings(
         )
         memberships.append(path)
     logger.info(
-        "Hybrid memberships staged; capping %s key shards, %.1f s",
-        shards,
+        "Hybrid memberships staged; capping %s key buckets, %.1f s",
+        buckets,
         perf_counter() - started,
     )
 
@@ -506,14 +529,14 @@ def _build_postings(
         channel: {"oversized_keys": 0, "keys": 0, "memberships": 0}
         for channel in _CHANNELS
     }
-    for shard in range(shards):
-        path = scratch / f"retained-{shard}.parquet"
+    for bucket_index in range(buckets):
+        path = scratch / f"retained-{bucket_index}.parquet"
         # A property belongs to only one partition; each partial list is distinct.
         capped = con.sql(f"""
             SELECT channel, k, min(u, {cap_probe}) AS ids
             FROM (
                 SELECT channel, k, unnest(ids) AS u
-                FROM {source_members} WHERE bucket = {shard}
+                FROM {source_members} WHERE bucket = {bucket_index}
             )
             GROUP BY channel, k
         """)
@@ -532,7 +555,7 @@ def _build_postings(
             _copy(
                 con,
                 f"""
-                SELECT channel, k, ids, hash(ids) % {shards} AS bucket
+                SELECT channel, k, ids, hash(ids) % {buckets} AS bucket
                 FROM {name} WHERE len(ids) < {cap_probe} ORDER BY bucket
                 """,
                 path,
@@ -546,27 +569,30 @@ def _build_postings(
 
     logger.info("Hybrid caps applied: %.1f s", perf_counter() - started)
     unpacked = _read(con, retained)
-    report: dict[str, dict[str, object]] = {}
     for channel in _CHANNELS:
-        files: dict[str, dict[str, int]] = {}
-        for shard in range(shards):
-            filename = f"{channel}-{shard:05}.parquet"
-            rows = _copy(
+        # Bound the list aggregate independently of the final file count.
+        runs = []
+        target = _hybrid_path(output, channel)
+        options = _EXPORT_SETTINGS[channel].options
+        for bucket in range(buckets):
+            run = scratch / f"{channel}-{bucket}.parquet"
+            _copy(
                 con,
                 f"""
-                SELECT ids, list(k ORDER BY k) AS ks FROM {unpacked}
-                WHERE channel = '{channel}' AND bucket = {shard}
-                GROUP BY ids ORDER BY ids[1], ks[1]
+                SELECT ids AS property_ids, list(k ORDER BY k) AS lookup_key_hashes
+                FROM {unpacked} WHERE channel = '{channel}' AND bucket = {bucket}
+                GROUP BY ids ORDER BY ids[1], lookup_key_hashes[1]
                 """,
-                output / filename,
-                options="PARQUET_VERSION V1, COMPRESSION_LEVEL 3",
+                target if buckets == 1 else run,
+                options=options if buckets == 1 else "COMPRESSION_LEVEL 1",
             )
-            files[filename] = _file_entry(output / filename, rows)
-        report[channel] = {**counts[channel], "files": files}
+            runs.append(run)
+        if buckets > 1:
+            _copy(con, f"FROM {_read(con, runs)}", target, options=options)
     for path in retained:
         path.unlink()
     logger.info("Hybrid postings packed: %.1f s", perf_counter() - started)
-    return report
+    return counts
 
 
 def _write_hybrid_sidecar(
@@ -575,55 +601,23 @@ def _write_hybrid_sidecar(
     folder: str | Path,
     *,
     config: _HybridConfig,
-) -> tuple[dict[str, object], list[str | Path]]:
-    remote = is_remote_folder_reference(folder)
-    directory = _HYBRID_DIRNAME
-    if not remote:
-        directory += f"/{datetime.now(timezone.utc):%Y%m%dT%H%M%S}-{uuid4().hex[:8]}"
+) -> dict[str, object]:
     with TemporaryDirectory(prefix="ukam-hybrid-") as temporary:
-        staging = Path(temporary)
-        built, scratch = staging / "built", staging / "scratch"
-        built.mkdir()
-        scratch.mkdir()
         build = _build_hybrid_index(
-            con, con.read_parquet(canonical_paths), built, scratch, config=config
+            con, con.read_parquet(canonical_paths), folder, Path(temporary), config=config
         )
-        paths: list[str | Path] = []
-        if remote:
-            for name, component in build["components"].items():
-                filename = f"{name}.parquet"
-                shards = sorted(built.glob(f"{name}*.parquet"))
-                target = join_remote_path(str(folder), f"{directory}/{filename}")
-                level = 9 if name == "dictionary" else 3
-                rows = _copy(
-                    con,
-                    f"FROM {_read(con, shards)}",
-                    target,
-                    options=f"COMPRESSION_LEVEL {level}",
-                )
-                component["files"] = {filename: {"rows": rows}}
-                paths.append(target)
-        else:
-            target = Path(folder) / directory
-            target.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                shutil.move(built, target)
-            except OSError:
-                shutil.rmtree(target, ignore_errors=True)
-                raise
-            paths = sorted(target.glob("*.parquet"))
     policies = config.components
     return {
         **build,
         "policy_id": _HYBRID_RETRIEVAL_POLICY,
-        "directory": directory,
+        "description": config.description,
         "hash_fingerprint": _hybrid_fingerprint(con, config),
         "query_policy": config.query_policy,
         "components": {
             name: report | {"policy": policies[name]}
             for name, report in build["components"].items()
         },
-    }, paths
+    }
 
 
 def _load_hybrid_sidecar(
@@ -650,16 +644,17 @@ def _load_hybrid_sidecar(
             "canonical_addresses"
         ):
             raise ValueError("built for a different canonical snapshot")
-        snapshot = block.get("snapshot_sha256", {})
-        files = manifest.get("files", {})
-        if (
-            not isinstance(snapshot, dict)
-            or not isinstance(files, dict)
-            or any(
-                files.get(name, {}).get("sha256") != sha
-                for name, sha in snapshot.items()
-                if sha is not None
-            )
+        files = manifest["files"]
+        if not isinstance(files, dict):
+            raise ValueError("invalid file inventory")
+        if "format_version" in manifest and (
+            block["properties"] != row_counts["properties"]
+            or block["snapshot_sha256"]
+            != {
+                name: entry["sha256"]
+                for name, entry in files.items()
+                if entry["role"] == "canonical_addresses"
+            }
         ):
             raise ValueError("built for a different canonical snapshot")
 
@@ -674,32 +669,50 @@ def _load_hybrid_sidecar(
                 for key in bounds
             ):
                 raise ValueError(f"stale {name} policy")
-            files = component["files"]
-            if not files:
-                raise ValueError(f"{name} has no files")
+            if "format_version" not in manifest and "directory" in block:
+                # Pre-2.0 development folders used numbered files per strategy.
+                entries = component["files"]
+                paths = [f"{block['directory']}/{file}" for file in entries]
+                if not paths or any(
+                    ".." in path.split("/")
+                    or not path.startswith("ukam_hybrid/")
+                    or "\\" in path
+                    for path in paths
+                ):
+                    raise ValueError("invalid legacy hybrid path")
+                if not remote and any(
+                    (Path(folder) / path).stat().st_size != entry["size_bytes"]
+                    for path, entry in zip(paths, entries.values(), strict=True)
+                ):
+                    raise ValueError(f"{name} size mismatch")
+                relation = con.read_parquet(
+                    [join_remote_path(str(folder), path) for path in paths]
+                )
+                expected_rows = sum(entry["rows"] for entry in entries.values())
+            else:
+                metadata = files[_HYBRID_FILES[name]]
+                path = _hybrid_path(folder, name)
+                if not remote and Path(path).stat().st_size != metadata["size_bytes"]:
+                    raise ValueError(f"{name} size mismatch")
+                stored = con.read_parquet(path)
+                if (
+                    stored.columns != metadata["columns"]
+                    or list(map(str, stored.types)) != metadata["types"]
+                ):
+                    raise ValueError(f"{name} schema mismatch")
+                relation = _component(stored, name)
+                expected_rows = metadata["rows"]
             schema = (
                 [("g", "UINTEGER"), ("v", "USMALLINT")]
                 if name == "dictionary"
                 else [("ids", f"{block['property_type']}[]"), ("ks", "UINTEGER[]")]
             )
-            paths = []
-            for filename, metadata in sorted(files.items()):
-                relative = f"{block['directory']}/{filename}"
-                path = (
-                    join_remote_path(str(folder), relative)
-                    if remote
-                    else str(Path(folder) / relative)
-                )
-                if not remote and Path(path).stat().st_size != metadata["size_bytes"]:
-                    raise ValueError(f"{filename} size mismatch")
-                relation = con.read_parquet(path)
-                if (
-                    list(zip(relation.columns, map(str, relation.types))) != schema
-                    or relation.count("*").fetchall()[0][0] != metadata["rows"]
-                ):
-                    raise ValueError(f"{filename} schema or row count mismatch")
-                paths.append(path)
-            relations[name] = con.read_parquet(paths)
+            if (
+                list(zip(relation.columns, map(str, relation.types))) != schema
+                or relation.count("*").fetchall()[0][0] != expected_rows
+            ):
+                raise ValueError(f"{name} schema or row count mismatch")
+            relations[name] = relation
     except (OSError, DuckDBError, KeyError, TypeError, ValueError) as exc:
         raise ValueError(
             f"Character retrieval in '{folder}': {exc}. Re-run "
@@ -725,9 +738,10 @@ def _derive_hybrid(
         scratch.mkdir()
         _build_hybrid_index(con, canonical, output, scratch, config=config)
         sidecar = _HybridSidecar(
-            con.read_parquet(str(output / "dictionary.parquet")),
-            con.read_parquet(str(output / "prefix-*.parquet")),
-            con.read_parquet(str(output / "bands-*.parquet")),
+            *(
+                _component(con.read_parquet(_hybrid_path(output, name)), name)
+                for name in _HYBRID_FILES
+            ),
             config,
         )
         yield _cache_priorities(con, sidecar, workspace)
